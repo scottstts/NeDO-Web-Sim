@@ -1,0 +1,640 @@
+# NeDO Web Deformable Physics Library — Architecture & Design Document
+
+**Status:** Settled Architecture & Full-Build Specification (`nedo-web-sim`, Apache-2.0)  
+**Date:** 7 December 2026  
+**Upstream Reference:** [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0)  
+**Pretrained Checkpoint:** `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`)  
+**Three.js Reference Audited:** `three@0.187.0` (`WebGPURenderer`, `WebGPUBackend`, `WebGPUAttributeUtils`, `StorageBufferAttribute`)  
+
+---
+
+## 1. Executive Summary & Challenges to the Engineering Brief
+
+Based on an independent audit of the NeDO paper, official repository (`zhojyu/nedo`), pretrained checkpoint, live project-page WebGPU demo, community ports, and Three.js `0.187.0` internals, this document defines the technical architecture, public API, GPU pipeline, compatibility contract, and phased delivery plan for a reusable, production-grade web deformable physics library.
+
+### 1.1 Key Findings from Independent Research
+
+1. **The pretrained NeDO GNN is remarkably compact and clean (`113,574` FP32 params = `443.65 KiB`)**:
+   - Architecture (`width = 96`, `depth = 1`): 9-channel per-vertex normalized input → 2-layer `SiLU` encoder (`9→96→96`) → 1 `MeanGraphBlock` (`LayerNorm` + undirected mesh neighbor mean with self-loops + `96→96` projection + `LayerNorm` + `96→384→96` `GELU` MLP) → `LayerNorm` → `direction_head` (`96→96→3`, `tanh`) and globally mean-pooled `scale_head` (`96→96→3`, `2·tanh(·/2) - 1`).
+   - Only **one** graph message-passing hop per solver iteration. No attention, no multi-scale pooling, no recurrent hidden state beyond `(last_gradient, last_update, log_scale)`.
+2. **Official web demo cannot be reused**:
+   - `zhoujingyu.com/nedo/` ships minified Astro bundles (`demo-entry.js` + `solver.MN0bWkCB.js`) with **no license notice, no source repository, and no npm SDK**. Per license hygiene, we will **not** copy or derive code from the website.
+   - However, auditing its architecture confirms that handwritten raw WGSL compute shaders (no ONNX/TFJS runtime) executing under WebGPU's baseline `<= 8` storage buffers per shader stage is practical and fast on consumer GPUs.
+3. **No reusable Apache/MIT WebGPU npm SDK exists yet**:
+   - Community ports as of Dec 7, 2026 (`NeDO-Metal`, CUDA/C++ ports, Blender add-ons, one-off demos) target native Metal/CUDA or single-scene demos. A clean-room TypeScript + WGSL library ported directly from the Apache-2.0 upstream Python/Warp/Triton reference (`zhojyu/nedo` + Newton's Apache-2.0 DAT) is the right engineering path.
+4. **The checkpoint can be converted safely without `pickle.load` or PyTorch**:
+   - `2026-12-05.pt` is a standard ZIP archive containing 24 contiguous little-endian IEEE-754 `float32` blobs (`archive/data/0`..`23`) and `archive/data.pkl` metadata. An offline Python script using only stdlib (`zipfile`, `pickletools`, `hashlib`, `struct`) parses tensor names, shapes, and strides **without executing pickle**, verifies SHA-256, and emits our versioned binary `.nedw` + JSON manifest.
+
+### 1.2 Where This Design Refines or Challenges the Brief
+
+| Topic | Brief Proposal | Our Evidence-Based Decision | Rationale |
+| --- | --- | --- | --- |
+| **Multi-body normalization** | Brief assumes one world steps cloth + soft bodies together without addressing global scaling | **Per-solver-group `gradient_rms`, `pooled` mean, and `log_scale`** inside one unified GPU world | Upstream `LearnedOptimizer` computes one global `gradient_rms` and `log_scale` over all vertices. A 100 kPa jelly ball (`~50 N` gradients) mixed with 0.2 kg/m² silk (`~0.01 N` gradients) would crush cloth gradients by `5000×`. Per-group statistics keep single-body/multi-layer parity bit-identical while enabling heterogeneous cloth + soft-body worlds in one GPU pass. |
+| **Three.js WebGPU zero-copy** | Brief emphasizes TSL `StorageBufferAttribute` + `positionNode` | **Primary: GPU-to-GPU copy into standard `BufferAttribute` (`position` & `normal`). Secondary: optional TSL `StorageBufferAttribute` view** | Auditing `three@0.187.0` (`WebGPUBackend.js`, `WebGPUAttributeUtils.js`) shows that standard `position`/`normal` attributes already have `VERTEX \| COPY_DST`. A GPU-to-GPU `copyBufferToBuffer` (~1 µs for 10K verts) keeps `float32x3` layout, works with **every** Three.js material (`MeshStandardMaterial`, `MeshPhysicalMaterial`, custom `NodeMaterial`), preserves **all shadow/depth passes automatically**, and handles UV-seam vertex splitting + tet-to-render-mesh barycentric skinning cleanly. `positionNode` alone breaks standard materials and shadows unless patched. |
+| **WebGL-only fallback (no WebGPU)** | Brief leaves CPU/WASM fallback open | **No real-time WASM/WebGL2-compute backend in v1; ship WebGL renderer support via headless WebGPU + async ring readback, plus a small TS CPU Reference Runner for tests** | One NeDO iteration requires `~206K FLOPs/vert`. At 2K verts × 25 iters/frame × 60 FPS = `~618 GFLOPs/s`—over 100× single-threaded WASM capacity (~0.5 FPS). Shipping a slow WASM backend creates a false promise. Conversely, headless WebGPU + triple-buffered async `MAP_READ` gives Three.js `WebGLRenderer` apps real-time NeDO on every WebGPU browser (Chrome, Edge, Safari, Firefox), while a compact TS CPU reference powers deterministic Node.js CI parity tests. |
+| **Static elasticity scatter atomics** | Upstream uses CUDA/Warp `wp.atomic_add(vec3<f32>)` | **Element-buffer + static CSR vertex-gather for static elasticity; CAS `atomicAddF32` only for dynamic contacts** | Core WGSL lacks native float `atomicAdd`. Writing per-corner gradients (`3*F` or `4*T` slots) in an element pass and summing via static vertex CSR in a vertex pass has `1×` FLOPs, **zero atomic contention**, and **bit-for-bit determinism** (critical for numerical parity tests). |
+| **DAT contact refresh CPU stalls** | Upstream CUDA Graph uses conditional graph loops or host-side refresh | **100% GPU-driven conditional refresh via `dispatchWorkgroupsIndirect`** | Standard WebGPU `dispatchWorkgroupsIndirect` treats `(0, 1, 1)` as a GPU no-op. Encoding conditional spatial-hash rebuilds and pair-count-driven narrow-phase/DAT dispatches indirectly lets an entire frame's substeps × iterations submit in **one `GPUCommandEncoder` with zero CPU stalls**. |
+| **Colliders (full build)** | Upstream uses Warp BVH triangle mesh colliders only | **Both Analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, static & kinematic) AND GPU Flat-BVH Triangle Mesh colliders (`trimesh`, static & kinematic/deforming refit) with exact contact + friction + DAT** | Analytic SDFs cover floors, props, and character limbs in O(1), while GPU Flat-BVH `trimesh` handles arbitrary rigid/deforming collider meshes so the library is genuinely complete out of the box. |
+
+---
+
+## 2. Upstream Audit, Provenance & Component Map
+
+### 2.1 Provenance & Licensing
+
+| Source | Exact Identity | License | Usage Policy |
+| --- | --- | --- | --- |
+| `zhojyu/nedo` | Commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (2026-12-07) | Apache-2.0 | Primary algorithmic reference for clean-room TypeScript/WGSL port. Preserve Apache-2.0 license and copyright attribution in `NOTICE`. |
+| `checkpoints/2026-12-05.pt` | SHA-256 `2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f` (462,235 B) | Apache-2.0 (in `zhojyu/nedo`) | Converted deterministically to `.nedw` binary + manifest; redistributed with full upstream citation and Apache-2.0 attribution. |
+| `nedo/collision/{dat,separators,body}.py` | Adapted from `newton-physics/newton` (`Copyright (c) 2025-2026 The Newton Developers`) | Apache-2.0 | Ported to WGSL with SPDX attribution preserved in `NOTICE` and file headers. |
+| `zhoujingyu.com/nedo/` web demo | Minified Astro bundles | Unlicensed / proprietary | **Not reused or copied.** Audited only to confirm WebGPU feasibility. |
+| Example assets (`nedo-examples.zip`) | Mixed third-party research assets (Gaia, D-LAYERS, Codim-IPC, ContourCraft) | Research / mixed | **Not redistributed.** All demos and tests use our own procedural mesh generators (cloth grids, layered sheets, Kuhn-split tet boxes, subdivided icosphere tet meshes). |
+
+### 2.2 Upstream-to-Web Component Map
+
+| Upstream Module (`zhojyu/nedo`) | Web Library Equivalent | Notes / Omissions |
+| --- | --- | --- |
+| `nedo/nn/network.py` & `fused.py` | `src/core/gpu/nn/` (4 fused WGSL stages + TS CPU reference) | Exact parity with `LearnedOptimizer(96, 1)` + multi-group statistics generalization. |
+| `nedo/model.py` (`ModelBuilder`, `TetModelBuilder`) | `src/core/mesh/` (`buildClothTopology`, `buildTetTopology`, validators) | Adds strict validation, winding repair, UV-seam welding, and barycentric render-mesh embedding. |
+| `nedo/energy/kernels.py` (`stretching`, `bending`, `vertex_gradient`) | `src/core/gpu/energy/` (WGSL shaders) | Generalized from Y-only gravity to arbitrary 3D `gravity` vector + per-vertex external forces + per-body materials. |
+| `nedo/energy/tet.py` (Stable Neo-Hookean) | `src/core/gpu/energy/tet.wgsl` | Supports heterogeneous per-tet density/stiffness scales and simultaneous cloth + tet bodies in one world. |
+| `nedo/energy/contact.py` (`contact_potential`, `friction_work`) | `src/core/gpu/energy/contact.wgsl` | Exact C² cubic barrier + C¹ smoothed Coulomb friction for both analytic colliders and VT/EE self/inter-body pairs. |
+| `nedo/energy/stitch.py` (`StitchEnergy`) | `src/core/gpu/energy/constraints.wgsl` | Powers interactive grab/pull springs, soft attachments, and garment panel stitching. |
+| `nedo/collision/topology.py` | `src/core/mesh/filters.ts` | Computes `k`-ring VT/EE topological exclusion lists, optional rest-proximity exclusions, and optional Morton vertex reordering. |
+| `nedo/collision/hash.py` & `hash_kernels.py` | `src/core/gpu/collision/spatialHash.wgsl` | Replaced `torch.argsort` with 3-pass GPU Counting Sort + hierarchical Blelloch prefix sum; direct atomic pair emission with explicit overflow tracking. |
+| `nedo/collision/dat.py` & `separators.py` | `src/core/gpu/collision/dat.wgsl` | Ported VT + EE separating-plane DAT with bitcast `u32` `atomicMin` + sphere displacement budget + analytic collider plane truncation. |
+| `nedo/collision/body.py` & `joint.py` | `src/core/gpu/collision/colliders.wgsl` (v1 analytic SDFs; v1.1 GPU flat BVH) | Analytic plane/sphere/capsule/OBB in v1; BVH triangle-mesh collider + joint DAT scheduled for Phase 3/4. |
+| `nedo/solver/solver.py` & `graph.py` | `src/core/World.ts` & `src/core/gpu/GpuSolver.ts` | Decoupled fixed-step accumulator + single-command-encoder indirect-dispatch GPU stepping. |
+
+---
+
+## 3. Exact Mathematical & Algorithmic Specification
+
+All core physics uses **SI units** in a right-handed Cartesian coordinate system (meters `m`, seconds `s`, kilograms `kg`, Newtons `N`, Pascals `Pa = N/m²`):
+
+- Cloth `density`: areal mass density (`kg/m²`, e.g., `0.2` for silk/cotton, `0.4` for heavy cloth).
+- Cloth `triKe`, `triKa`: membrane shear/area stiffness (`N/m`, thickness-integrated, e.g., `10–20` / `20–40`).
+- Cloth `edgeKe`: dihedral bending stiffness (`N·m`, `E = 0.5 * edgeKe * L_0 * θ²`, e.g., `1e-3`).
+- Soft-body `density`: volumetric density (`kg/m³`, e.g., `1000` for water/jelly).
+- Soft-body `youngModulus` (`E`, Pa, e.g., `30_000` jelly, `100_000` rubber), `poissonRatio` (`ν ∈ (-1, 0.499)`, e.g., `0.4`–`0.45`), `lameShift` (boolean, default `true` per Smith et al. 2018: `μ = E/(2(1+ν))`, `λ = Eν/((1+ν)(1-2ν)) + μ`).
+
+### 3.1 Implicit Euler Incremental Potential
+
+At each fixed physics substep `dt` (default `1 / 300 s`), given current positions $x^n$, velocities $v^n$, and previous-step velocities $v^{n-1}$:
+
+1. **Inertial & Adaptive Target Prediction** (matching upstream commit `df8f894`):
+   - Damping factor: $d = \exp(-r_{\text{damp}} \cdot \Delta t)$ if $r_{\text{damp}} > 0$ else $1$.
+   - Inertial prediction: $\tilde{x}_i = x_i^n + (\Delta t \cdot d)\, v_i^n$.
+   - Adaptive initial candidate $x_i^{\text{init}}$ (configurable: `'adaptive' | 'inertial' | 'gravity'`):
+     - For `'adaptive'` (default) with gravity vector $\mathbf{g}$ and $\hat{g} = \mathbf{g}/\|\mathbf{g}\|$:
+       $$s_i = \mathrm{clamp}\!\left(\frac{(v_i^n - v_i^{n-1}) \cdot \hat{g}}{\|\mathbf{g}\|\,\Delta t},\, 0,\, 1\right), \quad x_i^{\text{init}} = \tilde{x}_i + s_i\,\Delta t^2\,\mathbf{g}$$
+     - Pinned vertices overwrite $\tilde{x}_i = x_i^{\text{init}} = p_i^{\text{target}}$.
+     - When DAT is active, $x^{(0)}$ is obtained by DAT-projecting $x^{\text{init}}$ from $x^n$ (up to 8 sub-projections if refresh triggers).
+
+2. **Incremental Potential $\Phi(x)$ and Analytical Gradient $\nabla \Phi(x)$**:
+   $$\Phi(x) = \sum_i \left[\frac{m_i}{2\Delta t^2}\|x_i - \tilde{x}_i\|^2 - m_i\,\mathbf{g}\cdot x_i - \mathbf{f}^{\text{ext}}_i \cdot x_i\right] + E_{\text{stretch}} + E_{\text{bend}} + E_{\text{tet}} + E_{\text{collider}} + E_{\text{contact}} + E_{\text{spring}}$$
+   - **Membrane Stretching ($E_{\text{stretch}}$)**: Per triangle $(i, j, k)$ with precomputed $2\times 2$ rest inverse $D_m^{-1}$ and rest area $A_0$:
+     - $F = [x_j - x_i,\, x_k - x_i]\,D_m^{-1} = [f_0, f_1]$, $c = f_0 \times f_1$, $\det = c \cdot c$, $J = \sqrt{\max(\det, 10^{-20})}$.
+     - $\mu = k_e$, $B = k_a + k_e$, $\text{slope} = \frac{B(10^{-10}-1)-\mu}{2\cdot 10^{-10}}$.
+     - $\Psi = \frac{1}{2}\mu(\|f_0\|^2 + \|f_1\|^2 - 2J) + \frac{1}{2}B(J-1)^2$ (+ linear $C^1$ extension below $\det < 10^{-20}$).
+   - **Dihedral Bending ($E_{\text{bend}}$)**: Per interior hinge $(i, j, k, l)$ with shared edge $(k, l)$ and weight $w = k_{\text{edge}} L_0$:
+     - $E = \frac{1}{2} w (\theta - \theta_0)^2$, $\theta = \mathrm{atan2}(\hat{e} \cdot (n_1 \times n_2), n_1 \cdot n_2)$, exact analytical gradients $(g_i, g_j, g_k, g_l)$ skipped when any triangle/edge norm $< 10^{-6}$.
+   - **Stable Neo-Hookean Tetrahedra ($E_{\text{tet}}$)**: Per tetrahedron $(i,j,k,l)$ with rest $3\times 3$ inverse $D_m^{-1}$ and volume $V_0$:
+     - $F = [x_j-x_i, x_k-x_i, x_l-x_i]\,D_m^{-1}$, cofactors $C = [f_1\times f_2, f_2\times f_0, f_0\times f_1]$, $J = f_0 \cdot c_0$, $\alpha = 1 + \mu/\lambda$.
+     - $P = \mu F + \lambda(J - \alpha)C$, $H = V_0 P D_m^{-T} = [g_j, g_k, g_l]$, $g_i = -g_j - g_k - g_l$.
+   - **Contact Barrier & Smoothed Coulomb Friction ($E_{\text{collider}}, E_{\text{contact}}$)**:
+     - For gap $d < r$: $p = r - d$, $\text{load} = k (p / r) p$, $E = \frac{1}{3}\text{load}\cdot p$, $\nabla E_{\text{normal}} = -\text{load}\,\mathbf{n}$.
+     - Tangential relative displacement $u_t = u - (u\cdot\mathbf{n})\mathbf{n}$, $s = \|u_t\|$, smoothing $\epsilon = \epsilon_{\text{fric}}\Delta t$:
+       - $f'(s) = \mu_f\,\text{load} \cdot \min(s/\epsilon, 1)(2 - \min(s/\epsilon, 1))$ for $s < \epsilon$, else $\mu_f\,\text{load}$.
+   - **Soft Springs / Grab / Stitching ($E_{\text{spring}}$)**:
+     - Point attachment: $E = \frac{1}{2} k \|x_i - p_{\text{target}}\|^2$, $\nabla_i E = k(x_i - p_{\text{target}})$.
+     - Edge stitch: $g = (x_i - x_j) - r(x_k - x_j)$, $E = \frac{1}{2} k \|g\|^2$.
+
+### 3.2 Exact NeDO Neural Optimizer Forward Pass (Multi-Group Generalized)
+
+For each solver iteration $k = 0 \dots K-1$, every vertex $i$ belongs to a solver group $g = \text{groupId}[i]$ (default: one group per body; optionally shared across coupled multi-layer cloth outfits):
+
+1. **Pin masking & Group RMS**:
+   - $g^{\text{raw}}_i = \text{pinned}_i ? \mathbf{0} : \nabla_i \Phi(x^{(k)})$.
+   - Per group $g$: compute overflow-safe peak-scaled RMS $\sigma_g = \mathrm{free\_rms}(\{g^{\text{raw}}_i : i \in g\})$, clamped to $\ge \text{TINY}_{\text{f32}}$ (`1.17549435e-38`).
+2. **9-Channel Normalized Input Feature**:
+   - $s_g = \max(\exp(\ell_g), \text{TINY}_{\text{f32}}) \in \mathbb{R}^3$ where $\ell_g = \text{log\_scale}[g]$.
+   - $f_i = \big[\,\mathrm{sc}(g^{\text{raw}}_i / \sigma_g),\; \mathrm{sc}(\tilde{g}^{\text{last}}_i / \sigma_g),\; \mathrm{sc}(\tilde{u}^{\text{last}}_i \oslash s_g)\,\big] \in \mathbb{R}^9$, with $\mathrm{sc}(z) = 10\tanh(z / 10)$ and pinned history entries zeroed.
+3. **Encoder + Norm1**:
+   - $h^{(0)}_i = W_2\,\mathrm{SiLU}(W_1 f_i + b_1) + b_2 \in \mathbb{R}^{96}$.
+   - $v_i = \mathrm{LayerNorm}_1(h^{(0)}_i) \in \mathbb{R}^{96}$ ($\varepsilon = 10^{-5}$).
+4. **Graph Neighbor Mean & Block MLP**:
+   - Graph adjacency: all undirected body mesh edges (triangle edges for cloth; all 6 unique tetrahedron edges per tet for volumetric bodies) **plus self-loops** $(i, i)$.
+   - $m_i = \frac{1}{|\mathcal{N}(i)|} \sum_{j \in \mathcal{N}(i)} v_j$.
+   - $r_i = h^{(0)}_i + (P m_i + b_P)$.
+   - $x_i = r_i + W_4\,\mathrm{GELU}(W_3\,\mathrm{LayerNorm}_2(r_i) + b_3) + b_4$ (using exact $\mathrm{erf}$-based GELU: $0.5 x (1 + \mathrm{erf}(x/\sqrt{2}))$ or verified max-error `< 1e-6` rational approximation in WGSL, since WGSL lacks built-in `erf`).
+   - $z_i = \mathrm{LayerNorm}_{\text{out}}(x_i) \in \mathbb{R}^{96}$.
+5. **Direction Head & Global Group Pool**:
+   - $d_i = \tanh(D_2\,\mathrm{SiLU}(D_1 z_i + b_{D1}) + b_{D2}) \in (-1, 1)^3$.
+   - $\bar{z}_g = \frac{1}{|g|} \sum_{i \in g} z_i \in \mathbb{R}^{96}$.
+6. **Scale Controller & Update**:
+   - $c_g = 2\tanh\!\big((S_2\,\mathrm{SiLU}(S_1 \bar{z}_g + b_{S1}) + b_{S2}) / 2\big) - 1 \in (-3, 1)^3$.
+   - $\ell^{\text{new}}_g = \max(\ell_g + c_g,\, -20.0)$.
+   - $\Delta x^{\text{proposed}}_i = \exp(\ell^{\text{new}}_g) \odot d_i$.
+7. **Pin Enforcement, DAT Truncation & History Commit**:
+   - Apply pins to $x^{(k)} + \Delta x^{\text{proposed}}$.
+   - Truncate displacement via DAT (VT + EE + analytic collider separating planes) and snapshot displacement-sphere budget ($R_{\text{budget}} = 0.5\,\gamma\,r_{\text{query}}$) to obtain $x^{(k+1)}$.
+   - Store **post-DAT accepted update** in history: $\text{last\_gradient}_i \leftarrow g^{\text{raw}}_i$, $\text{last\_update}_i \leftarrow x^{(k+1)}_i - x^{(k)}_i$, $\text{log\_scale}_g \leftarrow \ell^{\text{new}}_g$.
+   - If any vertex hit $R_{\text{budget}}$, refresh contact pairs from $x^{(k+1)}$ on GPU before the next iteration.
+8. **Step Finalization**:
+   - $v^{n-1} \leftarrow v^n$, $v^n \leftarrow (x^{(K)} - x^n) / \Delta t$, $x^{n+1} \leftarrow x^{(K)}$.
+   - History persists across steps (reset only on explicit `body.reset()` or topology change).
+
+---
+
+## 4. System Architecture & WebGPU Compute Pipeline
+
+### 4.1 Layered Architecture
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Renderer Adapters (optional subpath exports — zero core coupling)         │
+│  ┌──────────────────────────┐  ┌────────────────────────┐  ┌────────────┐ │
+│  │ package/three            │  │ package/webgl          │  │ Bare       │ │
+│  │ • WebGPURenderer (GPU2GPU│  │ • Headless WebGPU +    │  │ WebGPU     │ │
+│  │   + optional TSL nodes)  │  │   async triple-buffer  │  │ • GPUBuffer│ │
+│  │ • WebGLRenderer (async   │  │   staging ring         │  │   views &  │ │
+│  │   ring readback)         │  │   for raw WebGL2       │  │   encoder  │ │
+│  └────────────┬─────────────┘  └───────────┬────────────┘  └─────┬──────┘ │
+└───────────────┼────────────────────────────┼─────────────────────┼────────┘
+                └────────────────────────────┼─────────────────────┘
+                                             ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Public TypeScript Core API (renderer-independent, zero DOM required)      │
+│  • World, ClothBody, SoftBody, Collider, SpringConstraint, GrabHandle      │
+│  • Fixed-step accumulator, overload policies, structured diagnostics       │
+│  • Mesh builders, validators, welding, barycentric embedding, presets      │
+└────────────────────────────────────────────┬───────────────────────────────┘
+                                             ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Simulation Backend Interface (ISolverBackend)                             │
+│  ┌────────────────────────────────────┐  ┌──────────────────────────────┐ │
+│  │ WebGPUSolverBackend (Production)   │  │ CpuReferenceBackend (Tests)  │ │
+│  │ • Raw WGSL compute pipelines       │  │ • Exact FP32/FP64 TS mirror  │ │
+│  │ • <= 8 storage buffers / stage     │  │ • Node.js Vitest parity &    │ │
+│  │ • Indirect GPU dispatch loop       │  │   finite-difference checks   │ │
+│  │ • FP32 baseline + optional f16 GNN │  │                              │ │
+│  └────────────────────────────────────┘  └──────────────────────────────┘ │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 4.2 WebGPU Hardware Contract & Buffer Layout
+
+To run reliably across Apple Silicon (Metal/Dawn), NVIDIA/AMD/Intel (D3D12/Vulkan), and mobile GPUs **without requesting elevated device limits**:
+
+- **Strict `<= 8` storage buffers per compute shader** (WebGPU default `maxStorageBuffersPerShaderStage = 8`).
+- **All 113,574 GNN weights packed into 1 single flat `weights` storage buffer** (`454,296 B` FP32; optional `227,148 B` FP16 when `shader-f16` is supported and enabled). LayerNorm scales/biases can be folded into subsequent linear weights offline (as in upstream `FusedOptimizer`) OR evaluated directly in FP32 from the single buffer; we keep exact unfolded weights in `.nedw` and optionally fold at GPU upload time in FP64 on CPU for maximum precision!
+- **16-byte aligned `vec4<f32>` simulation buffers** (zero WGSL `vec3` stride bugs, 128-bit coalesced loads):
+  - `posMass[N]`: `xyz = x_curr`, `w = mass`
+  - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..15 = groupId`, `bits 16..31 = bodyId`)
+  - `velPrev[N]` / `velCurr[N]`: `xyz = velocity`, `w = damping_or_pad`
+  - `inertial[N]`: `xyz = x_inertial`, `w = 0`
+  - `gradBuf[N]`: `xyz = gradient` (written deterministically for elasticity; `atomic<u32>` overlay for dynamic contacts)
+  - `histGrad[N]`, `histUpd[N]`: `vec4<f32>` per vertex
+  - `groupState[G]`: `logScale: vec4<f32>`, `rms: f32`, `freeCount: u32`, `vertCount: u32`, `pad: u32`
+- **No `atomic<i64>` or native float `atomicAdd` required**:
+  - **Global mean pool**: 2-pass workgroup shared-memory reduction (`var<workgroup> smem[64]`) → partial buffer `poolPartials[numWorkgroups, 96]` → summed in `nn_finish` (1 workgroup of 96 threads per group). 100% standard WGSL, zero overflow.
+  - **Static elasticity gradients** (`stretching`, `bending`, `tet`):
+    - Element pass computes nodal gradients **once** (`1×` FLOPs) and writes to flat `elemCornerGrad` (zero atomics).
+    - Vertex pass gathers incident corners via precomputed static CSR lists and sums into `gradBuf` (**100% deterministic, zero atomic contention**).
+  - **Dynamic contact gradients** (VT/EE pairs + springs): sparse writes via lock-free WGSL `atomicCompareExchangeWeak` (`atomicAddF32`) on `gradBuf_u32`.
+  - **DAT truncation fractions** (`t ∈ [0, 1]`): non-negative IEEE-754 `f32` preserves order under `u32`, so `atomicMin(&frac_u32[v], bitcast<u32>(t))` is a **1-instruction hardware atomic**.
+
+### 4.3 Per-Substep Zero-Stall GPU Command Pipeline
+
+An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder`** with zero mid-step CPU synchronization:
+
+```text
+[Host] queue.writeBuffer(frameUniforms, colliderTransforms, pinTargets, forces)
+[GPU CommandEncoder]
+  For each substep (1..maxSubsteps):
+    1. predict_step            -> inertial, adaptive target (respecting pins)
+    2. If DAT enabled:
+         cond_detect_contacts  -> indirect dispatch (first step or refresh flag)
+         dat_project_init      -> up to 2–8 indirect-guarded DAT passes on target
+    3. For each solver iteration (0..K-1):
+         a. eval_elasticity_elements  (cloth stretch + bend; tet SNH) -> corner grads
+         b. eval_vertex_grad          (inertia + gravity + extForce + analytic colliders
+                                       + gather corner grads) -> gradBuf
+         c. eval_springs_and_contacts (stitches/grabs + indirect VT/EE contact & friction)
+         d. nn_reduce                 (mask pinned, per-group peak & sum_sq partials)
+         e. nn_encode                 (finalize group RMS, 9D features, 9->96->96 + norm1 -> h0, v)
+         f. nn_graph_update           (CSR neighbor mean, proj + norm2 + 96->384->96 GELU
+                                       + out_norm, direction head, workgroup pool partials)
+         g. nn_finish                 (finalize group pool, scale_head, update log_scale,
+                                       proposal = cand + exp(log_scale) * dir, apply pins)
+         h. If DAT enabled:
+              dat_init -> dat_prim_bounds -> indirect dat_vt & dat_ee -> dat_analytic_sdf
+              -> dat_apply_commit (commits x_cand, updates history.last_update = accepted dx,
+                                   sets refreshFlag + indirect args if sphere budget exceeded)
+              -> indirect_detect_contacts (0 workgroups if refreshFlag == 0!)
+            Else:
+              commit_iteration        (commits x_cand, updates history)
+    4. finalize_step           -> prevVel = vel; vel = (cand - pos) / dt; pos = cand
+  [End substeps]
+  5. render_export_and_normals -> maps sim pos -> render pos (1:1, seam-split, or tet barycentric)
+                                  + computes smooth GPU vertex normals + optional AABB reduction
+  6. [Three.js WebGPU adapter] copyBufferToBuffer(renderPos -> threePosBuf, renderNorm -> threeNormBuf)
+     [WebGL adapter]           copyBufferToBuffer(renderPos -> ringStagingBuf[slot]) (if slot free)
+[Host] device.queue.submit([encoder.finish()])
+```
+
+### 4.4 Spatial Hash & DAT Contact Pipeline Details
+
+- **Adaptive Spatial Hash Grid**: `32³ = 32,768` cells for scenes `< 8,000` primitives (only `128 KB` histogram, 64 scan workgroups = `~5 µs`), switching automatically to `64³ = 262,144` cells (`1 MB`) for larger scenes.
+- **GPU Counting Sort**: `clearBuffer(counts)` → `centers_extent` (bitcast `u32` `atomicMax`) → `keys_histogram` → 3-level workgroup Blelloch prefix sum → `scatter_order` → `pack_primitives` (coalesced SoA vertex coordinates).
+- **Direct Pair Emission + Explicit Overflow Reporting**:
+  - `query_vt` and `query_ee` iterate the 27 neighbor cells, test AABB gap + shared-vertex exclusion + exact point-triangle / segment-segment distance `< queryRadius` + binary-search static `k`-ring topological exclusion filter (`filter_rings = 2` default, plus optional `restExclusionRadius` for volumetric meshes).
+  - Active pairs are emitted directly via `slot = atomicAdd(&pairCounts[kind], 1u)`. If `slot >= capacity`, `atomicAdd(&overflowCounts[kind], 1u)` increments—never silently hidden.
+  - Async diagnostic poll after submit inspects `overflowCounts`: if non-zero, fires `world.on('contactOverflow', info)` AND automatically grows pair buffer capacity `2×` before the next frame!
+- **Analytic Collider DAT**:
+  - For every analytic collider (`plane`, `sphere`, `capsule`, `box`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
+
+### 4.5 Precision Policy (`fp32` vs `f16`)
+
+- **Default: `precision: 'fp32'`** — runs on 100% of WebGPU devices, guarantees numerical parity (`< 1e-5` relative error vs PyTorch FP32 reference).
+- **Optional: `precision: 'f16' | 'auto'`** — when `device.features.has('shader-f16')`, stores the 113K GNN weights and hidden activations (`h0`, `v`) in `f16` while keeping **all physics energies, gradients, RMS reductions, LayerNorm stats, `log_scale`, and DAT in `f32`**. Halves GNN bandwidth (~1.5–2× faster on Apple Silicon and desktop GPUs). Validated against FP32 parity suite before enabling `'auto'`.
+
+---
+
+## 5. Renderer Integration & Compatibility Matrix
+
+### 5.1 Compatibility Matrix
+
+| Host Environment | Backend Path | GPU-CPU Sync | Shadows / Materials | Latency | v1 Status |
+| --- | --- | --- | --- | --- | --- |
+| **Bare WebGPU** | Injected or internal `GPUDevice`; exposes `GPUBuffer` views + `encodeStep(encoder)` | None (0 copies) | Caller-controlled | 0 frames | **Full v1** |
+| **Three.js `WebGPURenderer`** (r180–r187+, TSL) | Shares `renderer.backend.device`; GPU-to-GPU `copyBufferToBuffer` into `geometry.attributes.position/normal` + optional TSL `StorageBufferAttribute` view | None (0 CPU readback) | **100% automatic** (all materials + shadows) | 0 frames | **Full v1** |
+| **Three.js `WebGLRenderer` / Raw WebGL** (on WebGPU-capable browser) | Headless internal WebGPU `GPUDevice` + triple-buffered async `MAP_READ` staging ring | Non-blocking async (`mapAsync` only on free slot) | 100% automatic via `BufferAttribute.needsUpdate` | 1 frame (documented) | **Full v1** |
+| **WebGL-only browser (no WebGPU)** | Throws structured `WebGPUUnavailableError` on `createWorld({ backend: 'webgpu' })`; optional `backend: 'cpu-ref'` for tiny meshes / tests | N/A | N/A | N/A | **Explicitly unsupported for real-time** |
+
+### 5.2 Three.js `WebGPURenderer` Interop Contract (Audited against `three@0.187.0`)
+
+Our audit of `three@0.187.0` revealed:
+1. `WebGPURenderer` accepts an external `GPUDevice` via `new WebGPURenderer({ device })` OR exposes its own device at `renderer.backend.device` after `await renderer.init()`.
+2. `WebGPUAttributeUtils.createAttribute` creates standard vertex `BufferAttribute`s with `GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST`.
+3. `WebGPUAttributeUtils.createStorageAttribute` creates `StorageBufferAttribute`s with `GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST` and pads `itemSize = 3` → `4` (`vec4<f32>`).
+4. Three.js does not yet expose a public `renderer.getAttributeGPUBuffer(attr)` method; accessing the `GPUBuffer` requires `renderer.backend.get(attr)?.buffer`.
+
+**Our Encapsulated Interop Design (`src/three/gpuBridge.ts`)**:
+- Isolate the **sole** Three.js backend touchpoint inside one 30-line version-tested bridge:
+  - Ensures `position` and `normal` `BufferAttribute`s have initialized GPU buffers (calling `backend.createAttribute(attr)` if not yet allocated).
+  - Retrieves `GPUBuffer` via `backend.get(attr)?.buffer`, validating `buffer instanceof GPUBuffer` and byte size.
+  - **Automatic graceful degradation**: if a future Three.js release changes `backend.get`, the bridge logs one clear warning and cleanly falls back to the async CPU staging ring instead of crashing!
+- **Bounding volumes & frustum culling**:
+  - Deforming meshes move outside their rest bounding sphere. By default, `createThreeBinding` either sets `mesh.frustumCulled = false` (configurable) OR updates `geometry.boundingSphere` periodically from lightweight GPU-reduced per-body AABBs (only 24 bytes/body!).
+- **Render-to-Simulation Topology Decoupling**:
+  - **Cloth**: Automatically builds a `renderToSimVertex: Uint32Array` map when a visual Three.js geometry has UV seams or split hard edges (welding coincident vertices for the simulation mesh while preserving UVs/tangents on the visual mesh!).
+  - **Volumetric Soft Body**: Supports **two** visual binding modes:
+    1. *Boundary surface mode*: extracts outward boundary triangles of the tet mesh directly.
+    2. *Barycentric embedding mode* (`bindEmbeddedMesh`): precomputes `(tetId, w0, w1, w2, w3)` for every vertex of an arbitrary high-res GLB/Three.js surface mesh relative to a coarser tetrahedral simulation cage (even clamping exterior vertices to the nearest tet!), then evaluates $x^{\text{render}}_k = \sum_{c=0}^3 w_c x^{\text{sim}}_{\text{tet}[c]}$ directly on the GPU every frame!
+
+### 5.3 WebGL Async Ring-Buffer Synchronization
+
+For Three.js `WebGLRenderer` and raw WebGL2 apps on WebGPU-capable browsers:
+- Maintain a **3-slot staging buffer ring** (`GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ`), each tracking `{ state: 'idle' | 'pending' | 'ready', seqId: number }`.
+- When `world.advance(dt)` finishes GPU submission, if an `'idle'` slot exists, encode `copyBufferToBuffer(renderPos, slot.posBuf)` (+ `renderNorm` if GPU normals enabled), submit, and immediately kick off `slot.mapAsync(GPUMapMode.READ)` without `await`ing it.
+- When `mapAsync` resolves in the microtask queue, copy into a reusable double-buffered `Float32Array` CPU snapshot, `unmap()`, mark slot `'idle'`, and bump `completedSeqId`.
+- `binding.update()` is **100% synchronous and zero-allocation**: if `completedSeqId > lastAppliedSeqId`, copies into `geometry.attributes.position.array` (and `normal.array`), sets `needsUpdate = true`, and returns `true`.
+- Never piles up > 1 in-flight readback; never stalls `requestAnimationFrame`.
+
+---
+
+## 6. Public TypeScript API & Agent-Facing Ergonomics
+
+### 6.1 Design Principles
+
+1. **Zero NeDO internals required**: Developers configure physical quantities (`youngModulus`, `poissonRatio`, `density`, `friction`, `gravity`) or named presets (`SoftBodyPresets.jelly`, `ClothPresets.cotton`), not GNN hyperparameters.
+2. **Explicit ownership & sync/async clarity**:
+   - Async only where WebGPU requires it: `createWorld()`, `world.readPositions()`, `world.readDiagnostics()`.
+   - Synchronous hot loop: `world.advance(frameDt)`, `world.step()`, `body.applyForce()`, `collider.setTransform()`, `binding.update()`.
+   - Device ownership: if caller passes `device`, `world.dispose()` **never** destroys it; if library created `device`, `world.dispose()` destroys it cleanly.
+3. **Zero per-frame heap allocations** in `advance()`, `step()`, `setTransform()`, `update()`.
+4. **Fail-fast validation with actionable errors** (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`) — invaluable for both humans and coding agents!
+
+### 6.2 Core API Surface (Target TypeScript Signatures)
+
+```ts
+// ── Package Entrypoints ──────────────────────────────────────────────────
+// 'nedo-web-sim'         : Renderer-independent core (World, Bodies, Colliders, Mesh utils, Presets)
+// 'nedo-web-sim/three'   : Three.js WebGPURenderer + WebGLRenderer adapter & TSL helpers
+// 'nedo-web-sim/webgl'   : Low-level async snapshot bridge for non-Three.js WebGL apps
+// 'nedo-web-sim/weights' : Optional inline bundled default weights for zero-config bundlers
+// 'nedo-web-sim/testing' : CPU reference runner & numerical verification helpers
+
+// ── Capabilities & World Creation ────────────────────────────────────────
+export async function probeCapabilities(): Promise<{
+  webgpu: boolean;
+  shaderF16: boolean;
+  maxStorageBuffersPerShaderStage: number;
+  adapterInfo?: GPUAdapterInfo;
+}>;
+
+export interface WorldOptions {
+  device?: GPUDevice;                     // Optional caller-owned WebGPU device
+  backend?: 'webgpu' | 'cpu-ref';         // Default: 'webgpu'
+  precision?: 'fp32' | 'f16' | 'auto';    // Default: 'fp32' (f16 gated on shader-f16)
+  weights?: ArrayBuffer | Uint8Array | string | URL; // Defaults to bundled 2026-12-05.nedw
+  gravity?: readonly [number, number, number]; // Default: [0, -9.81, 0] m/s²
+  fixedDt?: number;                       // Default: 1 / 300 s
+  maxSubsteps?: number;                   // Default: 6 (overload clamp per advance())
+  overloadPolicy?: 'drop' | 'slowdown';   // Default: 'drop' (prevents spiral of death)
+  solverIterations?: number;              // Default: 5 (1..50; higher = tighter residual)
+  initialization?: 'adaptive' | 'inertial' | 'gravity'; // Default: 'adaptive'
+  contact?: {
+    dat?: boolean;                        // Default: true (intersection-free truncation)
+    datGamma?: number;                    // Default: 0.85
+    selfContact?: boolean;                // Default: true
+    queryRadius?: number;                 // Default: 0.01 m
+    clothContactRadius?: number;          // Default: 0.002 m
+    clothContactStiffness?: number;       // Default: 1000
+    bodyContactRadius?: number;           // Default: 0.002 m
+    bodyContactStiffness?: number;        // Default: 1000
+    frictionEps?: number;                 // Default: 0.01 m/s
+  };
+}
+
+export async function createWorld(options?: WorldOptions): Promise<World>;
+
+// ── World Lifecycle & Stepping ───────────────────────────────────────────
+export interface World {
+  readonly device: GPUDevice | null;
+  readonly simTime: number;
+  readonly stepCount: number;
+  readonly fixedDt: number;
+  readonly isDisposed: boolean;
+
+  addCloth(desc: ClothDescriptor): ClothBody;
+  addSoftBody(desc: SoftBodyDescriptor): SoftBody;
+  addCollider(desc: ColliderDescriptor): Collider;
+  addSpring(desc: SpringDescriptor): SpringHandle;
+  addStitch(desc: StitchDescriptor): StitchHandle;
+
+  removeBody(body: DeformableBody): void;
+  removeCollider(collider: Collider): void;
+
+  /** Advances physics using fixed-step accumulator. Submits 1 GPU command buffer. Returns substeps run. */
+  advance(frameDt: number): number;
+  /** Runs exactly `count` fixed substeps synchronously onto the GPU queue. */
+  step(count?: number): void;
+  /** Bare WebGPU power-user hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting. */
+  encodeStep(encoder: GPUCommandEncoder, count?: number): void;
+
+  setGravity(g: readonly [number, number, number]): void;
+  setSolverIterations(iterations: number): void;
+
+  /** Non-blocking latest diagnostics (CPU counters + latest completed GPU telemetry). */
+  getStats(): WorldStats;
+  /** Async GPU readback of full diagnostics (Grad RMS, contact counts, inverted tets, overflow). */
+  readDiagnostics(): Promise<WorldDiagnostics>;
+
+  on<K extends keyof WorldEvents>(event: K, cb: (payload: WorldEvents[K]) => void): () => void;
+  dispose(): void;
+}
+
+// ── Bodies, Materials & Interaction ──────────────────────────────────────
+export interface DeformableBody {
+  readonly id: number;
+  readonly kind: 'cloth' | 'softbody';
+  readonly vertexCount: number;
+  readonly solverGroup: number;
+
+  pinVertex(vertexIndex: number, target?: readonly [number, number, number]): void;
+  unpinVertex(vertexIndex: number): void;
+  setPinTargets(indices: Uint32Array, targets: Float32Array): void;
+
+  /** Applies force in Newtons (N) for the next substep(s). Optional vertexIndex or uniform body distribution. */
+  applyForce(force: readonly [number, number, number], vertexIndex?: number): void;
+  /** Applies instantaneous impulse in N·s (Δv = J / m). */
+  applyImpulse(impulse: readonly [number, number, number], vertexIndex?: number): void;
+
+  /** Creates a soft spring grab handle at a vertex (ideal for pointer drag / character grab). */
+  grab(vertexIndex: number, target: readonly [number, number, number], stiffness?: number): GrabHandle;
+
+  /** GPU buffer views for bare WebGPU integration (valid until topology rebuild / dispose). */
+  getPositionBufferView(): GPUBufferViewSlice;
+  getNormalBufferView(): GPUBufferViewSlice;
+  /** Async CPU snapshot (uses reusable staging buffer; optional target Float32Array for zero-alloc). */
+  readPositions(out?: Float32Array): Promise<Float32Array>;
+
+  reset(positions?: Float32Array, velocities?: Float32Array): void;
+}
+
+export interface ClothBody extends DeformableBody {
+  readonly kind: 'cloth';
+  readonly triangleCount: number;
+  setMaterial(patch: Partial<ClothMaterial>): void;
+}
+
+export interface SoftBody extends DeformableBody {
+  readonly kind: 'softbody';
+  readonly tetCount: number;
+  readonly surfaceTriangleCount: number;
+  setMaterial(patch: Partial<SoftBodyMaterial>): void;
+}
+
+export type ColliderDescriptor =
+  | { type: 'plane'; normal: readonly [number, number, number]; offset: number; friction?: number }
+  | { type: 'sphere'; center: readonly [number, number, number]; radius: number; friction?: number }
+  | { type: 'capsule'; a: readonly [number, number, number]; b: readonly [number, number, number]; radius: number; friction?: number }
+  | { type: 'box'; center: readonly [number, number, number]; halfExtents: readonly [number, number, number]; rotation?: readonly [number, number, number, number]; friction?: number }
+  | { type: 'trimesh'; positions: Float32Array; indices: Uint32Array; friction?: number; maxQueryDist?: number };
+
+export interface Collider {
+  readonly id: number;
+  setTransform(position: readonly [number, number, number], rotation?: readonly [number, number, number, number]): void;
+  setEnabled(enabled: boolean): void;
+}
+```
+
+### 6.3 Three.js Integration Ergonomics (`package/three`)
+
+```ts
+import * as THREE from 'three/webgpu'; // or 'three' for WebGLRenderer!
+import { createWorld, createTetSphere, SoftBodyPresets } from 'nedo-web-sim';
+import { createThreeBinding, getWebGPUDevice } from 'nedo-web-sim/three';
+
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+await renderer.init();
+
+// Shares Three.js's GPUDevice (or creates headless WebGPU device automatically for WebGLRenderer)
+const world = await createWorld({ device: getWebGPUDevice(renderer), solverIterations: 5 });
+
+const tetMesh = createTetSphere({ radius: 0.15, subdivisions: 3 });
+const jelly = world.addSoftBody({ ...tetMesh, material: SoftBodyPresets.jelly });
+world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+// Automatically binds GPU-to-GPU (WebGPURenderer) or async staging ring (WebGLRenderer)!
+// Works with MeshPhysicalMaterial, MeshStandardMaterial, NodeMaterial, and shadow maps untouched.
+const binding = createThreeBinding({ renderer, world, body: jelly, mesh: visualMesh });
+
+function animate(dt: number) {
+  world.advance(dt);     // Encodes + submits compute step
+  binding.update();      // GPU-to-GPU copy (WebGPU) or applies latest async snapshot (WebGL)
+  renderer.render(scene, camera);
+}
+```
+
+### 6.4 Agent-Facing Usability Features
+
+- **Batteries-included procedural mesh & validation toolkit**:
+  - `createClothGrid({ width, height, segmentsX, segmentsY, position })`
+  - `createTetBox({ size, cells })` (Kuhn-split 6-tet/cell positive-volume generator)
+  - `createTetSphere({ radius, resolution })` (valid positive-volume tetrahedral sphere)
+  - `validateClothMesh(positions, indices)` & `validateTetMesh(positions, tets)` returning structured diagnostics (`degenerateIndices`, `invertedTets`, `nonManifoldEdges`, `unreferencedVertices`).
+  - `weldSurfaceMesh(positions, indices, tolerance)` returning `{ simPositions, simIndices, renderToSim }`.
+  - `computeBarycentricEmbedding(surfacePositions, tetPositions, tets)` for binding arbitrary high-res visual meshes to coarse tet cages!
+- **Named Physical Presets**: `ClothPresets` (`silk`, `cotton`, `denim`, `canvas`) and `SoftBodyPresets` (`jelly`, `rubber`, `foam`, `firmGel`).
+- **Mutation Batching & Dirty Rebuild Policy**: Adding/removing bodies marks GPU topology dirty and triggers a clean automatic rebuild at the start of the next `step()` / `advance()`—avoiding redundant N² buffer reallocations when spawning 10 bodies during scene setup.
+
+---
+
+## 7. Checkpoint Format & Reproducible Conversion Workflow
+
+- **Offline Conversion Script**: `scripts/convert-checkpoint.py` (pure Python 3 stdlib, zero PyTorch/pickle execution!):
+  1. Verifies input `.pt` SHA-256 (`2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`).
+  2. Parses `archive/data.pkl` opcodes via `pickletools.genops` to extract exact tensor names, shapes, strides, and storage IDs (`0..23`) plus `config.network`.
+  3. Validates exact tensor shapes against `LearnedOptimizer(width=96, depth=1)` (`113,574` params).
+  4. Emits:
+     - `assets/weights/nedo-2026-12-05.fp32.nedw` (32-byte header: magic `'NEDW'`, version `1`, dtype `fp32=0 / fp16=1`, `width=96`, `depth=1`, `paramCount=113574`, `initialScale=1e-4`, `crc32` + `454,296 B` raw contiguous tensors in canonical order).
+     - `assets/weights/nedo-2026-12-05.fp16.nedw` (IEEE-754 half-precision conversion for `shader-f16` fast path, `227,180 B`).
+     - `assets/weights/nedo-2026-12-05.manifest.json` (source URL, upstream commit hash, input/output SHA-256 hashes, exact tensor byte offsets, license & citation).
+- **Fixture Generation Script**: `scripts/generate-parity-fixtures.py` (uses `uv run --with torch --with numpy` offline on CPU — no CUDA required!) to run the **exact** upstream `nedo/nn/network.py::LearnedOptimizer` on deterministic test graphs (small cloth patch, tet cube, pinned vertices, extreme gradient scales) and save golden JSON/binary fixtures (`tests/fixtures/gnn-parity.json`) with intermediate tensors (`features`, `h0`, `v`, `mean`, `normalized`, `direction`, `log_scale`, `update`)!
+
+---
+
+## 8. Repository & Package Layout
+
+Single npm package with clean subpath exports and optional `three` peer dependency:
+
+```text
+nedo-web-sim/
+├── docs/
+│   ├── nedo-web-agent-brief.md         # Original engineering brief
+│   └── design.md                       # This architecture & ADR document
+├── scripts/
+│   ├── convert-checkpoint.py           # Safe stdlib .pt -> .nedw converter
+│   └── generate-parity-fixtures.py     # PyTorch CPU reference fixture generator
+├── assets/weights/
+│   ├── nedo-2026-12-05.fp32.nedw       # Bundled pretrained weights (444 KiB)
+│   ├── nedo-2026-12-05.fp16.nedw       # Optional f16 weights (222 KiB)
+│   └── nedo-2026-12-05.manifest.json   # Provenance, hashes & offsets
+├── src/
+│   ├── index.ts                        # Public core exports
+│   ├── core/
+│   │   ├── types.ts                    # Public interfaces, errors, presets
+│   │   ├── weights.ts                  # .nedw binary loader & validator
+│   │   ├── World.ts                    # Fixed-step scheduler, lifecycle, events
+│   │   ├── Body.ts                     # ClothBody & SoftBody handles
+│   │   ├── Collider.ts                 # Analytic SDF & future BVH colliders
+│   │   ├── mesh/
+│   │   │   ├── topology.ts             # Edges, hinges, boundary faces, CSR, Morton
+│   │   │   ├── filters.ts              # k-ring & rest-radius contact exclusion keys
+│   │   │   ├── validate.ts             # Strict mesh & parameter validators
+│   │   │   ├── embedding.ts            # Barycentric tet-to-visual embedding + welding
+│   │   │   └── primitives.ts           # Cloth grid, tet box, tet sphere generators
+│   │   ├── cpu/
+│   │   │   ├── CpuReferenceBackend.ts  # Exact FP32/FP64 TS reference solver (for CI tests)
+│   │   │   ├── nnRef.ts                # Reference GNN forward pass
+│   │   │   └── energyRef.ts            # Reference stretching, bending, tet, contact
+│   │   └── gpu/
+│   │       ├── GpuSolverBackend.ts     # WebGPU orchestration, buffer packing, indirect loop
+│   │       ├── shaders/                # Raw .wgsl modules imported via Vite ?raw
+│   │       │   ├── common.wgsl         # Structs, atomicAddF32, safe math, erf/gelu
+│   │       │   ├── predict.wgsl        # Adaptive init & finalize_step
+│   │       │   ├── energyCloth.wgsl    # Stretching + bending element pass + vertex gather
+│   │       │   ├── energyTet.wgsl      # Stable Neo-Hookean element pass
+│   │       │   ├── energyVertex.wgsl   # Inertia, gravity, forces, analytic SDF colliders
+│   │       │   ├── energyContact.wgsl  # VT/EE contact + friction + springs/stitches
+│   │       │   ├── nnReduce.wgsl       # Stage 1: pin mask + per-group RMS partials
+│   │       │   ├── nnEncode.wgsl       # Stage 2: 9D features + encoder + norm1
+│   │       │   ├── nnUpdate.wgsl       # Stage 3: neighbor mean + block + dir + pool partials
+│   │       │   ├── nnFinish.wgsl       # Stage 4: scale_head + proposal + pins
+│   │       │   ├── spatialHash.wgsl    # Counting sort + hierarchical prefix sum + VT/EE query
+│   │       │   ├── dat.wgsl            # VT/EE separating planes + analytic DAT + commit
+│   │       │   └── renderExport.wgsl   # Remap / barycentric skin + smooth GPU normals + AABB
+│   │       └── deviceUtils.ts          # Capability probing, device loss, ring staging
+│   ├── three/
+│   │   ├── index.ts                    # 'pkg/three' subpath entry
+│   │   ├── ThreeBinding.ts             # Auto-detects WebGPURenderer vs WebGLRenderer
+│   │   └── gpuBridge.ts                # Encapsulated Three.js r187 GPUBuffer interop
+│   ├── webgl/
+│   │   └── index.ts                    # 'pkg/webgl' async snapshot bridge
+│   └── weights/
+│       └── index.ts                    # 'pkg/weights' inline weight helper
+├── examples/                           # Independently structured integration demos
+│   ├── bare-webgpu/                    # Raw WebGPU cloth + squishy ball (zero Three.js)
+│   ├── three-webgpu/                   # Three.js WebGPURenderer (cloth + jelly + shadows + pull)
+│   └── three-webgl/                    # Three.js WebGLRenderer via headless WebGPU async ring
+├── tests/
+│   ├── unit/                           # Vitest Node tests (weights, parity, FD gradients, mesh)
+│   └── browser/                        # Playwright/browser WebGPU parity, contact & perf suite
+├── NOTICE                              # Apache-2.0 attribution for NeDO & Newton
+└── LICENSE                             # Owner-selected license (default proposal: Apache-2.0)
+```
+
+---
+
+## 9. Phased Implementation Plan & Acceptance Gates
+
+### Phase 1 — Numerical & Model Parity Baseline
+**Goal:** Provably exact GNN forward pass + physical energy gradients + simple cloth & tet stepping.
+- Implement `scripts/convert-checkpoint.py` and `scripts/generate-parity-fixtures.py`.
+- Implement `.nedw` binary loader + exact TypeScript `CpuReferenceBackend` (`nnRef.ts`, `energyRef.ts`).
+- Verify `CpuReferenceBackend` against PyTorch golden fixtures:
+  - **Gate 1A (Model Parity):** Every intermediate tensor (`features`, `h0`, `v`, `direction`, `log_scale`, `update`) matches PyTorch FP32 within `max_abs_err < 1e-5`.
+  - **Gate 1B (Gradient Parity):** Central finite-difference check on stretching, bending, Stable Neo-Hookean tet, analytic contact, friction, and spring energies matches analytical gradients within `< 1e-4` relative error.
+- Implement WebGPU compute shaders for the 4-stage GNN + elasticity + predict/finalize (`GpuSolverBackend` v0, no self-contact yet).
+- **Gate 1C (WebGPU Parity):** Browser WebGPU GNN output and 10-step free-fall / pinned cloth & tet trajectories match `CpuReferenceBackend` within `< 1e-4`.
+
+### Phase 2 — Full Contact Pipeline, DAT & Multi-Body Simulation
+**Goal:** Production-correct collision safety, self-contact, inter-body contact, and simultaneous cloth + soft bodies.
+- Implement analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, static & moving kinematic) with contact barrier, Coulomb friction, and analytic DAT truncation.
+- Implement GPU Spatial Hash (counting sort + 3-level Blelloch scan + direct pair emission with overflow detection) + `k`-ring & rest-radius exclusion filters.
+- Implement full VT + EE separating-plane DAT + displacement-sphere budget + `dispatchWorkgroupsIndirect` zero-stall contact refresh.
+- Implement soft spring grabs (`body.grab()`) and panel stitches (`world.addStitch()`).
+- **Gate 2A (Contact Integrity):** Layered cloth drop onto rotating sphere (3 layers, 2,883 verts / 5,400 tris) and volumetric squishy ball drop (2K verts / ~6K tets) complete with **0 triangle-triangle self-intersections**, **0 inverted tets**, and **0 silent contact overflows** across 5, 10, and 20 iterations.
+- **Gate 2B (Heterogeneous World):** Simultaneous silk cloth (`0.2 kg/m²`) + soft jelly cube (`E = 30 kPa, 1000 kg/m³`) colliding with each other and a kinematic sphere with stable per-group `log_scale`.
+
+### Phase 3 — Library API, Mesh Tooling & Three Renderer Paths
+**Goal:** Complete public API, visual binding, and three clean standalone integration examples.
+- Finalize `World`, `ClothBody`, `SoftBody`, `Collider`, `GrabHandle`, presets, strict validators, `weldSurfaceMesh`, and `computeBarycentricEmbedding`.
+- Implement GPU `renderExport.wgsl` (1:1, seam-unweld remap, barycentric tet skinning, smooth vertex normals, per-body AABB).
+- Implement `src/three/` (`WebGPURenderer` GPU-to-GPU sync + optional TSL `StorageBufferAttribute` export + `WebGLRenderer` async triple-buffered staging ring) and `src/webgl/`.
+- Build 3 minimal, independent integration demos:
+  1. `examples/bare-webgpu/` (zero Three.js)
+  2. `examples/three-webgpu/` (Cloth + Jelly Soft Body + Interactive Pull + Shadows + Three.js `MeshPhysicalMaterial`)
+  3. `examples/three-webgl/` (Three.js `WebGLRenderer` driven by headless WebGPU async readback)
+- Configure npm library build (Vite library mode + `vite-plugin-dts` / `tsc` declarations, strict `package.json` `exports`, optional `three` peer dependency) and verify installation from `npm pack` tarball.
+- **Gate 3A:** All 3 demos run cleanly; dynamic add/remove/reset/dispose + simulated WebGPU `device.lost` recovery tested with zero resource leaks.
+
+### Phase 4 — Performance Optimization, `shader-f16`, Benchmarks & Release Hardening
+**Goal:** Verified real-time performance, optional `f16` fast path, optional triangle-mesh BVH collider, and publication-ready docs.
+- Add optional `precision: 'f16'` GNN shaders (verified against FP32 trajectory drift tolerances) and profile/optimize WGSL workgroup sizes, memory coalescing, and dispatch counts.
+- Evaluate & add Phase-4 GPU Flat-BVH Triangle Mesh Collider (`type: 'trimesh'`) if budget/scope approves.
+- Run comprehensive benchmark suite on Apple M5 macOS (Chrome + Safari) reporting: simulation ms/substep, full frame p50/p95 FPS, real-time factor, memory footprint, and WebGL readback latency across mesh sizes (2K, 5K, 15K verts). Report untested platforms (Windows/NVIDIA, mobile) explicitly as untested.
+- Write production `README.md`, `NOTICE`, API docs, and agent-friendly quick-start recipes.
+
+---
+
+## 10. Risks, Mitigations & Open Owner Decisions
+
+### Key Technical Risks
+
+1. **WGSL `erf()` accuracy for GELU**: Standard WGSL lacks `erf()`. We will use Abramowitz & Stegun 7.1.26 (`max error < 1.5e-7`) or minimax rational approximation and assert `< 1e-6` error against PyTorch `nn.GELU()` in Gate 1A.
+2. **Spatial hash cell explosion under extreme stretching**: If one degenerate triangle stretches to 10 m, `cell = radius + extent` becomes huge and collapses all primitives into 1 cell! Mitigation: clamp `cell` or warn/cap huge primitives (just as upstream `BodyDAT` separates oversized collider triangles from fine cloth primitives) + expose `maxCellOccupancy` in diagnostics.
+3. **Three.js `WebGPUBackend` internal drift**: Because Three.js `0.187.0` does not yet expose a public `getGPUBuffer(attr)`, `gpuBridge.ts` pins and tests against `three@^0.180.0` with runtime feature checks and automatic fallback to async staging if an unknown future Three.js version changes `backend.get`.
+4. **300 Hz substep budget on lower-end GPUs**: At 300 Hz × 5 iterations = 25 optimizer calls per 60 FPS frame. On Apple M5 this is comfortably real-time for 2K–10K vertices; on weaker GPUs, users can cleanly configure `fixedDt: 1 / 180` or `1 / 240`, `solverIterations: 4–5`, `precision: 'f16'`, and `maxSubsteps` with documented physical stability tradeoffs.
+
+### Settled Project Decisions
+
+1. **Package name**: `nedo-web-sim`.
+2. **Project license**: **Apache-2.0** (`LICENSE` + `NOTICE` attributing `zhojyu/nedo` and Newton's DAT).
+3. **Full build scope**: Built out completely — analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, static + kinematic), GPU Flat-BVH `trimesh` colliders (static + kinematic refit), full VT/EE spatial hash + separating-plane DAT, `fp32` + `shader-f16` GNN paths, all 3 renderer integrations (bare WebGPU, Three.js WebGPU, Three.js WebGL), full Node + browser WebGPU test suites, Apple M5 benchmarks, and verified npm tarball packaging.
+4. **Three.js peer version**: `three >= 0.180.0` (verified on `0.187.0`).
+5. **Internal build milestones**: Sections 9's stages serve solely as internal engineering verification gates (commit at each green gate) on the way to the complete delivered library.
