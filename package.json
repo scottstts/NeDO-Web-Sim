@@ -49,11 +49,12 @@
     "build": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly",
     "preview": "vite preview",
     "test:unit": "vitest run tests/unit",
-    "test:browser": "playwright test",
-    "bench": "playwright test tests/browser/benchmark.spec.ts",
+    "test:browser": "node scripts/run-browser-tests.mjs",
+    "bench": "playwright test --workers=1 tests/browser/benchmark.spec.ts",
     "verify:pkg": "node scripts/verify-pkg.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@types/node": "^26.6.11",
     "@types/three": "^0.187.0",
     "@vitejs/devtools": "^0.8.3",
