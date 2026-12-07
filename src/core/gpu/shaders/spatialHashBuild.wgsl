@@ -1,6 +1,10 @@
-// Spatial hash counting-sort builder for 32^3 = 32,768 cells (triangles OR edges).
+// Spatial hash counting-sort builder for 32x32x31 = 31,744 grid cells + bucket 32,767 for oversized primitives.
+// Guarantees 100% conservative detection at ANY mesh scale without collapsing the hash grid on mixed-scale scenes.
 // Supports GPU-resident conditional execution via dispatchWorkgroupsIndirect.
 // Storage buffers: 7 (<= 8 WebGPU baseline limit).
+
+const OVERSIZED_EXTENT_CAP: f32 = 1.0;
+const OVERSIZED_BUCKET: u32 = 32767u;
 
 struct HashBuildParams {
   numPrims: u32,
@@ -12,11 +16,16 @@ struct HashBuildParams {
 @group(0) @binding(0) var<uniform> params: HashBuildParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> primsU32: array<u32>; // 4 u32/face OR 2 u32/edge
-@group(0) @binding(3) var<storage, read_write> centers: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> centers: array<vec4<f32>>; // xyz = AABB center, w = max axis extent
 @group(0) @binding(4) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(5) var<storage, read_write> countsOrCursors: array<atomic<u32>>; // length 32768
 @group(0) @binding(6) var<storage, read_write> metaU32: array<atomic<u32>>;         // [0]=maxExtentU32, [1]=cellSizeU32
 @group(0) @binding(7) var<storage, read_write> orderOut: array<u32>;
+
+fn mod31(v: i32) -> u32 {
+  let r = v % 31;
+  return u32(select(r, r + 31, r < 0));
+}
 
 @compute @workgroup_size(64)
 fn hash_centers_extent(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -38,12 +47,13 @@ fn hash_centers_extent(@builtin(global_invocation_id) gid: vec3<u32>) {
     hi = max(a, b);
   }
 
-  centers[p] = vec4<f32>(0.5 * (lo + hi), 0.0);
   let ext = max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z));
-  // Clamp pathological outlier extent to prevent cell collapse while preserving valid primitives
-  let clampedExt = min(ext, 1.0);
-  if (clampedExt > 0.0) {
-    atomicMax(&metaU32[0], bitcast<u32>(clampedExt));
+  centers[p] = vec4<f32>(0.5 * (lo + hi), ext);
+
+  // Only normal-sized primitives (ext <= OVERSIZED_EXTENT_CAP) size the hash grid;
+  // larger primitives are routed into OVERSIZED_BUCKET so no valid contact is ever missed.
+  if (ext > 0.0 && ext <= OVERSIZED_EXTENT_CAP) {
+    atomicMax(&metaU32[0], bitcast<u32>(ext));
   }
 }
 
@@ -58,11 +68,15 @@ fn hash_keys_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   if (p >= params.numPrims) { return; }
 
-  let c = centers[p].xyz;
-  let kx = u32(i32(floor(c.x / cell)) & 31);
-  let ky = u32(i32(floor(c.y / cell)) & 31);
-  let kz = u32(i32(floor(c.z / cell)) & 31);
-  let key = kx + 32u * ky + 1024u * kz;
+  let cExt = centers[p];
+  var key = OVERSIZED_BUCKET;
+  if (cExt.w <= OVERSIZED_EXTENT_CAP) {
+    let c = cExt.xyz;
+    let kx = u32(i32(floor(c.x / cell)) & 31);
+    let ky = u32(i32(floor(c.y / cell)) & 31);
+    let kz = mod31(i32(floor(c.z / cell)));
+    key = kx + 32u * ky + 1024u * kz; // strictly in [0, 31743], disjoint from OVERSIZED_BUCKET
+  }
   keys[p] = key;
   atomicAdd(&countsOrCursors[key], 1u);
 }

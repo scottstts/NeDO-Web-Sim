@@ -56,6 +56,8 @@ import {
   type GpuStepUniforms,
   type GpuTriMeshColliderResource,
   type PackedWorldData,
+  type SurvivingBodyCopy,
+  type SurvivingGroupCopy,
 } from './gpu/GpuSolverBackend.ts';
 
 const _f32Bits = new Float32Array(1);
@@ -88,6 +90,11 @@ interface InternalBodyRecord {
   vertOffset: number;
   tetOffset: number;
   disposed: boolean;
+  /** True once this body's state has been uploaded into live GPU or CPU solver buffers. */
+  hasLiveState: boolean;
+  /** Inclusive local vertex range with pending external force updates. */
+  extForceDirtyMin: number;
+  extForceDirtyMax: number;
   restPositions: Float32Array;
   positions: Float32Array;
   velocities: Float32Array;
@@ -102,6 +109,19 @@ interface InternalBodyRecord {
   tetDensity?: Float32Array;
   tetStiffnessScale?: Float32Array;
 }
+
+interface PendingRangeImpulse {
+  body: InternalBodyRecord;
+  dvx: number;
+  dvy: number;
+  dvz: number;
+}
+
+const PATCH_OP_SET_PIN_EXPLICIT = 0;
+const PATCH_OP_SET_PIN_CAPTURE = 1;
+const PATCH_OP_UNPIN = 2;
+const PATCH_OP_ADD_IMPULSE_VERT = 3;
+const PATCH_OP_SET_MASS = 4;
 
 interface InternalAnalyticCollider {
   id: number;
@@ -175,6 +195,8 @@ export class NedoWorld implements World {
   private _lastSubstepCount = 0;
   private _lastEncodeMs = 0;
   private _contactOverflowCount = 0;
+  private _overflowStepToken = 0;
+  private _consumedOverflowToken = -1;
 
   private gravity: [number, number, number];
   private maxSubsteps: number;
@@ -192,10 +214,19 @@ export class NedoWorld implements World {
   private stitches: InternalStitch[] = [];
 
   private topologyDirty = false;
-  private vertexStateDirty = false;
+  private extForceDirty = false;
   private materialDirty = false;
   private collidersDirty = false;
   private constraintsDirty = false;
+
+  // Coalesced zero-alloc GPU vertex-patch queue (pins, impulses, density mass updates)
+  private patchOpsU32 = new Uint32Array(256 * 8);
+  private patchOpsF32 = new Float32Array(this.patchOpsU32.buffer);
+  private pendingPatchCount = 0;
+  private pendingPinSlot = new Map<number, number>();
+  private pendingImpulseSlot = new Map<number, number>();
+  private pendingMassSlot = new Map<number, number>();
+  private pendingRangeImpulses: PendingRangeImpulse[] = [];
 
   // CPU mirror state (used when backend === 'cpu-ref')
   private cpuState: CpuSceneState | null = null;
@@ -203,6 +234,11 @@ export class NedoWorld implements World {
   private lastCpuLogScale: [number, number, number][] = [];
 
   // Reusable packed CPU upload staging arrays (zero per-frame alloc)
+  private extForceScratch = new Float32Array(256 * 4);
+  private vertPropsScratch = new Float32Array(0);
+  private clothMatScratch = new Float32Array(0);
+  private hingeMatScratch = new Float32Array(0);
+  private tetDataScratch = new Float32Array(0);
   private analyticScratch = new Float32Array(16 * 28);
   private springScratch = new Float32Array(64 * 8);
   private stitchScratch = new Float32Array(64 * 8);
@@ -282,6 +318,26 @@ export class NedoWorld implements World {
     };
   }
 
+  /** Internal helper for renderer bindings needing local tetrahedra indices for CPU/WebGL barycentric skinning. */
+  _getBodyTetrahedra(body: DeformableBody): Uint32Array | null {
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec || rec.disposed || !rec.tetTopo) return null;
+    return rec.tetTopo.tets;
+  }
+
+  /** Internal synchronous position copy for CPU-ref renderer bindings. */
+  _readBodyPositionsSync(body: DeformableBody, out: Float32Array): Float32Array {
+    this.ensureTopologyBuilt();
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec || rec.disposed) throw new ConfigValidationError('Body does not belong to this World or was disposed.');
+    if (this.cpuState) {
+      out.set(this.cpuState.positions.subarray(rec.vertOffset * 3, (rec.vertOffset + rec.vertexCount) * 3));
+    } else {
+      out.set(rec.positions);
+    }
+    return out;
+  }
+
   private assertNotDisposed(): void {
     if (this._isDisposed) {
       throw new ConfigValidationError('Cannot operate on a disposed World.');
@@ -318,6 +374,135 @@ export class NedoWorld implements World {
       throw new ConfigValidationError(`solverIterations must be an integer in [1, 100] (got ${iterations}).`);
     }
     this.solverIterations = iterations;
+  }
+
+  growContactCapacities(vtCapacity: number, eeCapacity: number): { vtCapacity: number; eeCapacity: number } {
+    this.assertNotDisposed();
+    if (!Number.isFinite(vtCapacity) || vtCapacity < 1 || !Number.isFinite(eeCapacity) || eeCapacity < 1) {
+      throw new ConfigValidationError(`Contact capacities must be finite positive numbers (got vt=${vtCapacity}, ee=${eeCapacity}).`);
+    }
+    const targetVt = Math.max(this.contact.vtPairCapacity, Math.floor(vtCapacity));
+    const targetEe = Math.max(this.contact.eePairCapacity, Math.floor(eeCapacity));
+    if (this.gpu) {
+      const maxCap = this.gpu.getMaxPairCapacity();
+      const clampedVt = Math.min(targetVt, maxCap);
+      const clampedEe = Math.min(targetEe, maxCap);
+      this.contact.vtPairCapacity = clampedVt;
+      this.contact.eePairCapacity = clampedEe;
+      if (this.gpu.hasTopology) {
+        return this.gpu.growPairBuffers(clampedVt, clampedEe);
+      }
+      return { vtCapacity: clampedVt, eeCapacity: clampedEe };
+    }
+    this.contact.vtPairCapacity = targetVt;
+    this.contact.eePairCapacity = targetEe;
+    return { vtCapacity: targetVt, eeCapacity: targetEe };
+  }
+
+  private allocPatchSlot(): number {
+    const slot = this.pendingPatchCount;
+    if ((slot + 1) * 8 > this.patchOpsU32.length) {
+      const nextU32 = new Uint32Array(this.patchOpsU32.length * 2);
+      nextU32.set(this.patchOpsU32);
+      this.patchOpsU32 = nextU32;
+      this.patchOpsF32 = new Float32Array(nextU32.buffer);
+    }
+    this.pendingPatchCount = slot + 1;
+    return slot;
+  }
+
+  private queuePinPatch(globalVert: number, op: number, x = 0, y = 0, z = 0): void {
+    let slot = this.pendingPinSlot.get(globalVert);
+    if (slot === undefined) {
+      slot = this.allocPatchSlot();
+      this.pendingPinSlot.set(globalVert, slot);
+    }
+    const o = slot * 8;
+    this.patchOpsU32[o] = op;
+    this.patchOpsU32[o + 1] = globalVert;
+    this.patchOpsU32[o + 2] = 0;
+    this.patchOpsU32[o + 3] = 0;
+    this.patchOpsF32[o + 4] = x;
+    this.patchOpsF32[o + 5] = y;
+    this.patchOpsF32[o + 6] = z;
+    this.patchOpsF32[o + 7] = 0;
+  }
+
+  private queueImpulsePatch(globalVert: number, dvx: number, dvy: number, dvz: number): void {
+    let slot = this.pendingImpulseSlot.get(globalVert);
+    if (slot === undefined) {
+      slot = this.allocPatchSlot();
+      this.pendingImpulseSlot.set(globalVert, slot);
+      const o = slot * 8;
+      this.patchOpsU32[o] = PATCH_OP_ADD_IMPULSE_VERT;
+      this.patchOpsU32[o + 1] = globalVert;
+      this.patchOpsU32[o + 2] = 0;
+      this.patchOpsU32[o + 3] = 0;
+      this.patchOpsF32[o + 4] = dvx;
+      this.patchOpsF32[o + 5] = dvy;
+      this.patchOpsF32[o + 6] = dvz;
+      this.patchOpsF32[o + 7] = 0;
+    } else {
+      const o = slot * 8;
+      this.patchOpsF32[o + 4] += dvx;
+      this.patchOpsF32[o + 5] += dvy;
+      this.patchOpsF32[o + 6] += dvz;
+    }
+  }
+
+  private queueMassPatch(globalVert: number, mass: number): void {
+    let slot = this.pendingMassSlot.get(globalVert);
+    if (slot === undefined) {
+      slot = this.allocPatchSlot();
+      this.pendingMassSlot.set(globalVert, slot);
+    }
+    const o = slot * 8;
+    this.patchOpsU32[o] = PATCH_OP_SET_MASS;
+    this.patchOpsU32[o + 1] = globalVert;
+    this.patchOpsU32[o + 2] = 0;
+    this.patchOpsU32[o + 3] = 0;
+    this.patchOpsF32[o + 4] = 0;
+    this.patchOpsF32[o + 5] = 0;
+    this.patchOpsF32[o + 6] = 0;
+    this.patchOpsF32[o + 7] = mass;
+  }
+
+  private clearPendingPatches(): void {
+    this.pendingPatchCount = 0;
+    this.pendingPinSlot.clear();
+    this.pendingImpulseSlot.clear();
+    this.pendingMassSlot.clear();
+    this.pendingRangeImpulses.length = 0;
+  }
+
+  private flushPendingPatchesToEncoder(encoder: GPUCommandEncoder): void {
+    if (!this.gpu || !this.gpu.hasTopology) return;
+    if (this.pendingPatchCount > 0) {
+      this.gpu.encodeVertexPatches(encoder, this.patchOpsU32, this.pendingPatchCount);
+    }
+    for (let i = 0; i < this.pendingRangeImpulses.length; i++) {
+      const imp = this.pendingRangeImpulses[i];
+      if (!imp.body.disposed && imp.body.hasLiveState) {
+        this.gpu.encodeRangeImpulse(
+          encoder,
+          imp.body.vertOffset,
+          imp.body.vertexCount,
+          true,
+          imp.dvx,
+          imp.dvy,
+          imp.dvz,
+        );
+      }
+    }
+    this.clearPendingPatches();
+  }
+
+  private flushPendingPatchesImmediate(): void {
+    if (!this.gpu || !this.device || !this.gpu.hasTopology) return;
+    if (this.pendingPatchCount === 0 && this.pendingRangeImpulses.length === 0) return;
+    const enc = this.device.createCommandEncoder({ label: 'nedo-flush-patches' });
+    this.flushPendingPatchesToEncoder(enc);
+    this.device.queue.submit([enc.finish()]);
   }
 
   // ── Body Creation ───────────────────────────────────────────────────────
@@ -362,6 +547,9 @@ export class NedoWorld implements World {
       vertOffset: 0,
       tetOffset: 0,
       disposed: false,
+      hasLiveState: false,
+      extForceDirtyMin: Infinity,
+      extForceDirtyMax: -1,
       restPositions: rest,
       positions: initPos,
       velocities: initVel,
@@ -440,6 +628,9 @@ export class NedoWorld implements World {
       vertOffset: 0,
       tetOffset: 0,
       disposed: false,
+      hasLiveState: false,
+      extForceDirtyMin: Infinity,
+      extForceDirtyMax: -1,
       restPositions: rest,
       positions: initPos,
       velocities: initVel,
@@ -472,7 +663,7 @@ export class NedoWorld implements World {
       get isDisposed() { return rec.disposed || world._isDisposed; },
 
       pinVertex(vertexIndex: number, target?: Vec3Tuple) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
         if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
           throw new ConfigValidationError(`pinVertex index ${vertexIndex} out of bounds (< ${rec.vertexCount}).`);
         }
@@ -481,36 +672,81 @@ export class NedoWorld implements World {
           rec.pinTargets[vertexIndex * 3] = target[0];
           rec.pinTargets[vertexIndex * 3 + 1] = target[1];
           rec.pinTargets[vertexIndex * 3 + 2] = target[2];
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              world.queuePinPatch(rec.vertOffset + vertexIndex, PATCH_OP_SET_PIN_EXPLICIT, target[0], target[1], target[2]);
+            } else if (world.cpuState) {
+              const gv = rec.vertOffset + vertexIndex;
+              world.cpuState.pinned[gv] = 1;
+              world.cpuState.pinTargets[gv * 3] = target[0];
+              world.cpuState.pinTargets[gv * 3 + 1] = target[1];
+              world.cpuState.pinTargets[gv * 3 + 2] = target[2];
+            }
+          }
+        } else if (rec.hasLiveState) {
+          if (world.gpu) {
+            world.queuePinPatch(rec.vertOffset + vertexIndex, PATCH_OP_SET_PIN_CAPTURE);
+          } else if (world.cpuState) {
+            const gv = rec.vertOffset + vertexIndex;
+            const px = world.cpuState.positions[gv * 3];
+            const py = world.cpuState.positions[gv * 3 + 1];
+            const pz = world.cpuState.positions[gv * 3 + 2];
+            rec.pinTargets[vertexIndex * 3] = px;
+            rec.pinTargets[vertexIndex * 3 + 1] = py;
+            rec.pinTargets[vertexIndex * 3 + 2] = pz;
+            world.cpuState.pinned[gv] = 1;
+            world.cpuState.pinTargets[gv * 3] = px;
+            world.cpuState.pinTargets[gv * 3 + 1] = py;
+            world.cpuState.pinTargets[gv * 3 + 2] = pz;
+          }
         } else {
           rec.pinTargets[vertexIndex * 3] = rec.positions[vertexIndex * 3];
           rec.pinTargets[vertexIndex * 3 + 1] = rec.positions[vertexIndex * 3 + 1];
           rec.pinTargets[vertexIndex * 3 + 2] = rec.positions[vertexIndex * 3 + 2];
         }
-        world.vertexStateDirty = true;
       },
 
       unpinVertex(vertexIndex: number) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
         if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
         rec.pinned[vertexIndex] = 0;
-        world.vertexStateDirty = true;
+        if (rec.hasLiveState) {
+          if (world.gpu) {
+            world.queuePinPatch(rec.vertOffset + vertexIndex, PATCH_OP_UNPIN);
+          } else if (world.cpuState) {
+            world.cpuState.pinned[rec.vertOffset + vertexIndex] = 0;
+          }
+        }
       },
 
       setPinTargets(indices: Uint32Array | number[], targets: Float32Array) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
         for (let k = 0; k < indices.length; k++) {
           const v = indices[k];
           if (v >= rec.vertexCount) continue;
+          const tx = targets[k * 3];
+          const ty = targets[k * 3 + 1];
+          const tz = targets[k * 3 + 2];
           rec.pinned[v] = 1;
-          rec.pinTargets[v * 3] = targets[k * 3];
-          rec.pinTargets[v * 3 + 1] = targets[k * 3 + 1];
-          rec.pinTargets[v * 3 + 2] = targets[k * 3 + 2];
+          rec.pinTargets[v * 3] = tx;
+          rec.pinTargets[v * 3 + 1] = ty;
+          rec.pinTargets[v * 3 + 2] = tz;
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              world.queuePinPatch(rec.vertOffset + v, PATCH_OP_SET_PIN_EXPLICIT, tx, ty, tz);
+            } else if (world.cpuState) {
+              const gv = rec.vertOffset + v;
+              world.cpuState.pinned[gv] = 1;
+              world.cpuState.pinTargets[gv * 3] = tx;
+              world.cpuState.pinTargets[gv * 3 + 1] = ty;
+              world.cpuState.pinTargets[gv * 3 + 2] = tz;
+            }
+          }
         }
-        world.vertexStateDirty = true;
       },
 
       applyForce(force: Vec3Tuple, vertexIndex?: number) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
         if (vertexIndex !== undefined) {
           if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
             throw new ConfigValidationError(`applyForce vertexIndex ${vertexIndex} out of bounds.`);
@@ -518,6 +754,8 @@ export class NedoWorld implements World {
           rec.extForces[vertexIndex * 3] += force[0];
           rec.extForces[vertexIndex * 3 + 1] += force[1];
           rec.extForces[vertexIndex * 3 + 2] += force[2];
+          if (vertexIndex < rec.extForceDirtyMin) rec.extForceDirtyMin = vertexIndex;
+          if (vertexIndex > rec.extForceDirtyMax) rec.extForceDirtyMax = vertexIndex;
         } else {
           let totalMass = 0;
           for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
@@ -528,20 +766,41 @@ export class NedoWorld implements World {
             rec.extForces[i * 3 + 1] += force[1] * w;
             rec.extForces[i * 3 + 2] += force[2] * w;
           }
+          rec.extForceDirtyMin = 0;
+          rec.extForceDirtyMax = rec.vertexCount - 1;
         }
-        world.vertexStateDirty = true;
+        world.extForceDirty = true;
       },
 
       applyImpulse(impulse: Vec3Tuple, vertexIndex?: number) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
+        if (vertexIndex !== undefined && (vertexIndex < 0 || vertexIndex >= rec.vertexCount)) {
+          throw new ConfigValidationError(`applyImpulse vertexIndex ${vertexIndex} out of bounds.`);
+        }
+        if (impulse[0] === 0 && impulse[1] === 0 && impulse[2] === 0) return;
+
         if (vertexIndex !== undefined) {
-          if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
-            throw new ConfigValidationError(`applyImpulse vertexIndex ${vertexIndex} out of bounds.`);
-          }
           const invM = 1.0 / Math.max(rec.masses[vertexIndex], 1e-12);
-          rec.velocities[vertexIndex * 3] += impulse[0] * invM;
-          rec.velocities[vertexIndex * 3 + 1] += impulse[1] * invM;
-          rec.velocities[vertexIndex * 3 + 2] += impulse[2] * invM;
+          const dvx = impulse[0] * invM;
+          const dvy = impulse[1] * invM;
+          const dvz = impulse[2] * invM;
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              world.queueImpulsePatch(rec.vertOffset + vertexIndex, dvx, dvy, dvz);
+            } else if (world.cpuState) {
+              const g3 = (rec.vertOffset + vertexIndex) * 3;
+              world.cpuState.velocities[g3] += dvx;
+              world.cpuState.velocities[g3 + 1] += dvy;
+              world.cpuState.velocities[g3 + 2] += dvz;
+              rec.velocities[vertexIndex * 3] = world.cpuState.velocities[g3];
+              rec.velocities[vertexIndex * 3 + 1] = world.cpuState.velocities[g3 + 1];
+              rec.velocities[vertexIndex * 3 + 2] = world.cpuState.velocities[g3 + 2];
+            }
+          } else {
+            rec.velocities[vertexIndex * 3] += dvx;
+            rec.velocities[vertexIndex * 3 + 1] += dvy;
+            rec.velocities[vertexIndex * 3 + 2] += dvz;
+          }
         } else {
           let totalMass = 0;
           for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
@@ -549,37 +808,44 @@ export class NedoWorld implements World {
           const dvx = impulse[0] * invM;
           const dvy = impulse[1] * invM;
           const dvz = impulse[2] * invM;
-          for (let i = 0; i < rec.vertexCount; i++) {
-            if (rec.pinned[i]) continue;
-            rec.velocities[i * 3] += dvx;
-            rec.velocities[i * 3 + 1] += dvy;
-            rec.velocities[i * 3 + 2] += dvz;
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              world.pendingRangeImpulses.push({ body: rec, dvx, dvy, dvz });
+            } else if (world.cpuState) {
+              for (let i = 0; i < rec.vertexCount; i++) {
+                if (rec.pinned[i]) continue;
+                const g3 = (rec.vertOffset + i) * 3;
+                world.cpuState.velocities[g3] += dvx;
+                world.cpuState.velocities[g3 + 1] += dvy;
+                world.cpuState.velocities[g3 + 2] += dvz;
+                rec.velocities[i * 3] = world.cpuState.velocities[g3];
+                rec.velocities[i * 3 + 1] = world.cpuState.velocities[g3 + 1];
+                rec.velocities[i * 3 + 2] = world.cpuState.velocities[g3 + 2];
+              }
+            }
+          } else {
+            for (let i = 0; i < rec.vertexCount; i++) {
+              if (rec.pinned[i]) continue;
+              rec.velocities[i * 3] += dvx;
+              rec.velocities[i * 3 + 1] += dvy;
+              rec.velocities[i * 3 + 2] += dvz;
+            }
           }
-        }
-        // Note: on GPU, sync current velocities cleanly via topology/state upload
-        if (world.gpu && !world.topologyDirty && world.gpu.hasTopology) {
-          const vel4 = new Float32Array(rec.vertexCount * 4);
-          for (let i = 0; i < rec.vertexCount; i++) {
-            vel4[i * 4] = rec.velocities[i * 3];
-            vel4[i * 4 + 1] = rec.velocities[i * 3 + 1];
-            vel4[i * 4 + 2] = rec.velocities[i * 3 + 2];
-          }
-          world.device!.queue.writeBuffer(
-            (world.gpu as unknown as { res: { velCurr: GPUBuffer } }).res.velCurr,
-            rec.vertOffset * 16,
-            vel4,
-          );
-        } else if (world.cpuState) {
-          world.cpuState.velocities.set(rec.velocities, rec.vertOffset * 3);
         }
       },
 
       clearForces() {
+        if (rec.disposed || world._isDisposed) return;
         rec.extForces.fill(0);
-        world.vertexStateDirty = true;
+        rec.extForceDirtyMin = 0;
+        rec.extForceDirtyMax = rec.vertexCount - 1;
+        world.extForceDirty = true;
       },
 
       grab(vertexIndex: number, target: Vec3Tuple, stiffness = 500): GrabHandle {
+        if (rec.disposed || world._isDisposed) {
+          throw new ConfigValidationError('Cannot grab a disposed body.');
+        }
         const sp = world.addSpring({ body: base, vertexIndex, target, stiffness });
         return {
           id: sp.id,
@@ -590,18 +856,27 @@ export class NedoWorld implements World {
       },
 
       getPositionBufferView(): GPUBufferViewSlice {
+        if (rec.disposed || world._isDisposed) {
+          throw new ConfigValidationError('Cannot access GPU buffers of a disposed body.');
+        }
         world.ensureTopologyBuilt();
         if (!world.gpu) throw new ConfigValidationError('GPU buffers are unavailable in cpu-ref backend.');
         return world.gpu.getPositionBufferSlice(rec.vertOffset, rec.vertexCount);
       },
 
       getNormalBufferView(): GPUBufferViewSlice {
+        if (rec.disposed || world._isDisposed) {
+          throw new ConfigValidationError('Cannot access GPU buffers of a disposed body.');
+        }
         world.ensureTopologyBuilt();
         if (!world.gpu) throw new ConfigValidationError('GPU buffers are unavailable in cpu-ref backend.');
         return world.gpu.getNormalBufferSlice(rec.vertOffset, rec.vertexCount);
       },
 
       async readPositions(out?: Float32Array): Promise<Float32Array> {
+        if (rec.disposed || world._isDisposed) {
+          throw new ConfigValidationError('Cannot read positions of a disposed body.');
+        }
         world.ensureTopologyBuilt();
         if (world.gpu) {
           const res = await world.gpu.readBodyPositions(rec.vertOffset, rec.vertexCount, out);
@@ -618,8 +893,12 @@ export class NedoWorld implements World {
       },
 
       async readVelocities(out?: Float32Array): Promise<Float32Array> {
+        if (rec.disposed || world._isDisposed) {
+          throw new ConfigValidationError('Cannot read velocities of a disposed body.');
+        }
         world.ensureTopologyBuilt();
         if (world.gpu) {
+          world.flushPendingPatchesImmediate();
           const res = await world.gpu.readBodyVelocities(rec.vertOffset, rec.vertexCount, out);
           rec.velocities.set(res.subarray(0, rec.vertexCount * 3));
           return res;
@@ -634,12 +913,15 @@ export class NedoWorld implements World {
       },
 
       reset(positions?: Float32Array, velocities?: Float32Array) {
-        if (rec.disposed) return;
+        if (rec.disposed || world._isDisposed) return;
         rec.positions.set(positions ?? rec.restPositions);
         if (velocities) rec.velocities.set(velocities);
         else rec.velocities.fill(0);
         rec.extForces.fill(0);
-        if (!world.topologyDirty && world.gpu && world.gpu.hasTopology) {
+        rec.extForceDirtyMin = Infinity;
+        rec.extForceDirtyMax = -1;
+        if (!world.topologyDirty && rec.hasLiveState && world.gpu && world.gpu.hasTopology) {
+          world.flushPendingPatchesImmediate();
           const pm = new Float32Array(rec.vertexCount * 4);
           const v0 = new Float32Array(rec.vertexCount * 4);
           const cp = new Float32Array(rec.vertexCount * 4);
@@ -664,29 +946,34 @@ export class NedoWorld implements World {
             cp[i * 4 + 2] = rec.positions[i * 3 + 2];
             cp[i * 4 + 3] = u32AsF32(flags);
           }
-          const rawRes = (world.gpu as unknown as {
-            res: { posMass: GPUBuffer; velCurr: GPUBuffer; velPrev: GPUBuffer; candPin: GPUBuffer };
-          }).res;
-          world.device!.queue.writeBuffer(rawRes.posMass, rec.vertOffset * 16, pm);
-          world.device!.queue.writeBuffer(rawRes.velCurr, rec.vertOffset * 16, v0);
-          world.device!.queue.writeBuffer(rawRes.velPrev, rec.vertOffset * 16, v0);
-          world.device!.queue.writeBuffer(rawRes.candPin, rec.vertOffset * 16, cp);
-          world.gpu.resetHistoryForRange(rec.vertOffset, rec.vertexCount, rec.solverGroup);
-          const enc = world.device!.createCommandEncoder({ label: 'nedo-reset-export' });
-          world.gpu.encodeRenderExport(enc);
-          world.device!.queue.submit([enc.finish()]);
+          world.gpu.resetBodyState(rec.vertOffset, rec.vertexCount, rec.solverGroup, pm, v0, cp);
+        } else if (!world.topologyDirty && rec.hasLiveState && world.cpuState) {
+          const vo3 = rec.vertOffset * 3;
+          world.cpuState.positions.set(rec.positions, vo3);
+          world.cpuState.velocities.set(rec.velocities, vo3);
+          world.cpuState.prevVelocities.set(rec.velocities, vo3);
+          world.cpuState.externalForces.fill(0, vo3, vo3 + rec.vertexCount * 3);
+          world.cpuState.history.lastGradient.fill(0, vo3, vo3 + rec.vertexCount * 3);
+          world.cpuState.history.lastUpdate.fill(0, vo3, vo3 + rec.vertexCount * 3);
+          const logInit = Math.log(world.weights.initialScale);
+          const g3 = rec.solverGroup * 3;
+          world.cpuState.history.logScale[g3] = logInit;
+          world.cpuState.history.logScale[g3 + 1] = logInit;
+          world.cpuState.history.logScale[g3 + 2] = logInit;
         } else {
+          rec.hasLiveState = false;
           world.topologyDirty = true;
         }
       },
     };
 
     if (rec.kind === 'cloth') {
-      return Object.assign(base, {
+      return Object.defineProperties(base, Object.getOwnPropertyDescriptors({
         kind: 'cloth' as const,
         triangleCount: rec.clothTopo!.numFaces,
         get material() { return rec.clothMat!; },
         setMaterial(patch: Partial<ClothMaterial>) {
+          if (rec.disposed || world._isDisposed) return;
           const next = { ...rec.clothMat!, ...patch };
           validateClothMaterial(next);
           const densityChanged = next.density !== rec.clothMat!.density;
@@ -695,20 +982,28 @@ export class NedoWorld implements World {
             for (let i = 0; i < rec.vertexCount; i++) {
               rec.masses[i] = rec.clothTopo!.vertexArea[i] * next.density;
             }
-            world.topologyDirty = true;
-          } else {
-            world.materialDirty = true;
+            if (rec.hasLiveState) {
+              if (world.gpu) {
+                for (let i = 0; i < rec.vertexCount; i++) {
+                  world.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+                }
+              } else if (world.cpuState) {
+                world.cpuState.masses.set(rec.masses, rec.vertOffset);
+              }
+            }
           }
+          world.materialDirty = true;
         },
-      });
+      })) as ClothBody;
     }
 
-    return Object.assign(base, {
+    return Object.defineProperties(base, Object.getOwnPropertyDescriptors({
       kind: 'softbody' as const,
       tetCount: rec.tetTopo!.numTets,
       surfaceTriangleCount: rec.tetTopo!.numSurfaceFaces,
       get material() { return rec.tetMat!; },
       setMaterial(patch: Partial<SoftBodyMaterial>) {
+        if (rec.disposed || world._isDisposed) return;
         const next = { ...rec.tetMat!, ...patch };
         validateSoftBodyMaterial(next);
         const densityChanged = next.density !== rec.tetMat!.density && !rec.tetDensity;
@@ -717,12 +1012,19 @@ export class NedoWorld implements World {
           for (let i = 0; i < rec.vertexCount; i++) {
             rec.masses[i] = rec.tetTopo!.vertexVolume[i] * next.density;
           }
-          world.topologyDirty = true;
-        } else {
-          world.materialDirty = true;
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              for (let i = 0; i < rec.vertexCount; i++) {
+                world.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+              }
+            } else if (world.cpuState) {
+              world.cpuState.masses.set(rec.masses, rec.vertOffset);
+            }
+          }
         }
+        world.materialDirty = true;
       },
-    });
+    })) as SoftBody;
   }
 
   removeBody(body: DeformableBody): void {
@@ -973,7 +1275,19 @@ export class NedoWorld implements World {
       this.packedClothFaceCount = 0;
       this.packedHingeCount = 0;
       this.packedTetCount = 0;
+      this.clearPendingPatches();
       return;
+    }
+
+    // Flush any pending impulses/pins/mass patches onto the existing GPU topology BEFORE migrating
+    if (this.gpu && this.gpu.hasTopology) {
+      this.flushPendingPatchesImmediate();
+    }
+
+    // Snapshot previous offsets & solverGroup IDs of surviving bodies so live state is preserved
+    const prevBodyMeta = new Map<InternalBodyRecord, { vertOffset: number; solverGroup: number; hasLiveState: boolean }>();
+    for (const b of this.bodies) {
+      prevBodyMeta.set(b, { vertOffset: b.vertOffset, solverGroup: b.solverGroup, hasLiveState: b.hasLiveState });
     }
 
     // Assign compact contiguous solverGroup IDs (0..numGroups-1)
@@ -1187,6 +1501,43 @@ export class NedoWorld implements World {
     }
 
     if (this.gpu) {
+      const survivingBodies: SurvivingBodyCopy[] = [];
+      const survivingGroupMap = new Map<number, number>(); // newGroup -> oldGroup
+      if (this.gpu.hasTopology) {
+        for (const b of this.bodies) {
+          const prev = prevBodyMeta.get(b);
+          if (!prev || !prev.hasLiveState) continue;
+          let updatedFlags: Uint32Array | undefined;
+          if (b.solverGroup !== prev.solverGroup) {
+            updatedFlags = new Uint32Array(b.vertexCount);
+            let surfFlags: Uint8Array | null = null;
+            if (b.tetTopo) {
+              surfFlags = new Uint8Array(b.vertexCount);
+              for (let k = 0; k < b.tetTopo.surfaceVertexIds.length; k++) {
+                surfFlags[b.tetTopo.surfaceVertexIds[k]] = 1;
+              }
+            }
+            for (let i = 0; i < b.vertexCount; i++) {
+              const surfBit = surfFlags ? (surfFlags[i] ? 0x80000000 : 0) : 0x80000000;
+              updatedFlags[i] = (surfBit | ((b.solverGroup & 0x3fffffff) << 1) | (b.pinned[i] ? 1 : 0)) >>> 0;
+            }
+          }
+          survivingBodies.push({
+            oldVertOffset: prev.vertOffset,
+            newVertOffset: b.vertOffset,
+            vertexCount: b.vertexCount,
+            updatedFlags,
+          });
+          if (!survivingGroupMap.has(b.solverGroup)) {
+            survivingGroupMap.set(b.solverGroup, prev.solverGroup);
+          }
+        }
+      }
+      const survivingGroups: SurvivingGroupCopy[] = [];
+      for (const [newGroup, oldGroup] of survivingGroupMap) {
+        survivingGroups.push({ oldGroup, newGroup });
+      }
+
       const packed: PackedWorldData = {
         numVerts, numGroups, numClothFaces, numHinges, numTets, numSurfFaces, numSurfEdges,
         posMass, velCurr, velPrev, candPin, pinTargets, extForce, vertProps,
@@ -1194,9 +1545,16 @@ export class NedoWorld implements World {
         tets, tetData, surfFaces, surfEdges, graphEdges,
         filterRings: this.contact.filterRings,
       };
-      this.gpu.rebuildTopology(packed, this.contact.vtPairCapacity, this.contact.eePairCapacity);
+      this.gpu.rebuildTopology(
+        packed,
+        this.contact.vtPairCapacity,
+        this.contact.eePairCapacity,
+        survivingBodies,
+        survivingGroups,
+      );
     } else {
-      // Build CPU Reference Scene State
+      // Build CPU Reference Scene State (preserving live state of surviving bodies)
+      const oldCpu = this.cpuState;
       const positions = new Float32Array(numVerts * 3);
       const velocities = new Float32Array(numVerts * 3);
       const prevVelocities = new Float32Array(numVerts * 3);
@@ -1207,15 +1565,37 @@ export class NedoWorld implements World {
       const groupIds = new Uint32Array(numVerts);
       const dampingRates = new Float32Array(numVerts);
       const frictionCoefs = new Float32Array(numVerts);
+      const history = createInitialHistory(numVerts, this.weights.initialScale, numGroups);
+      const copiedGroups = new Set<number>();
 
       for (const b of this.bodies) {
         const vo = b.vertOffset;
-        positions.set(b.positions, vo * 3);
-        velocities.set(b.velocities, vo * 3);
-        prevVelocities.set(b.velocities, vo * 3);
+        const prev = prevBodyMeta.get(b);
+        if (oldCpu && prev && prev.hasLiveState) {
+          const old3 = prev.vertOffset * 3;
+          const end3 = old3 + b.vertexCount * 3;
+          positions.set(oldCpu.positions.subarray(old3, end3), vo * 3);
+          velocities.set(oldCpu.velocities.subarray(old3, end3), vo * 3);
+          prevVelocities.set(oldCpu.prevVelocities.subarray(old3, end3), vo * 3);
+          cpuPinTargets.set(oldCpu.pinTargets.subarray(old3, end3), vo * 3);
+          history.lastGradient.set(oldCpu.history.lastGradient.subarray(old3, end3), vo * 3);
+          history.lastUpdate.set(oldCpu.history.lastUpdate.subarray(old3, end3), vo * 3);
+          if (!copiedGroups.has(b.solverGroup)) {
+            copiedGroups.add(b.solverGroup);
+            const og3 = prev.solverGroup * 3;
+            const ng3 = b.solverGroup * 3;
+            history.logScale[ng3] = oldCpu.history.logScale[og3];
+            history.logScale[ng3 + 1] = oldCpu.history.logScale[og3 + 1];
+            history.logScale[ng3 + 2] = oldCpu.history.logScale[og3 + 2];
+          }
+        } else {
+          positions.set(b.positions, vo * 3);
+          velocities.set(b.velocities, vo * 3);
+          prevVelocities.set(b.velocities, vo * 3);
+          cpuPinTargets.set(b.pinTargets, vo * 3);
+        }
         masses.set(b.masses, vo);
         pinned.set(b.pinned, vo);
-        cpuPinTargets.set(b.pinTargets, vo * 3);
         externalForces.set(b.extForces, vo * 3);
         const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
         const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
@@ -1291,12 +1671,18 @@ export class NedoWorld implements World {
         springs: [],
         stitches: [],
         colliders: [],
-        history: createInitialHistory(numVerts, this.weights.initialScale, numGroups),
+        history,
       };
     }
 
+    for (const b of this.bodies) {
+      b.hasLiveState = true;
+      b.extForceDirtyMin = Infinity;
+      b.extForceDirtyMax = -1;
+    }
+
     this.topologyDirty = false;
-    this.vertexStateDirty = false;
+    this.extForceDirty = false;
     this.materialDirty = false;
     this.collidersDirty = true;
     this.constraintsDirty = true;
@@ -1307,52 +1693,73 @@ export class NedoWorld implements World {
     });
   }
 
-  private syncDynamicStateToBackend(): void {
+  private syncDynamicStateToBackend(encoder?: GPUCommandEncoder): void {
     if (this.bodies.length === 0) return;
 
-    if (this.vertexStateDirty) {
-      if (this.gpu) {
-        const pinTargets = new Float32Array(this.packedVertCount * 4);
-        const extForce = new Float32Array(this.packedVertCount * 4);
-        // Update pin flags in candPin? Only update pinTargets & extForce + pin flags via targeted buffer writes
-        // Note: writing candPin.xyz would overwrite simulated positions! So only update pinTargets & extForce
-        // and update individual pinned flag words (4 bytes each) for changed pins!
-        const rawRes = (this.gpu as unknown as { res: { candPin: GPUBuffer } }).res;
-        for (const b of this.bodies) {
-          const vo = b.vertOffset;
-          const surfSet = b.tetTopo ? new Set(b.tetTopo.surfaceVertexIds) : null;
-          for (let i = 0; i < b.vertexCount; i++) {
-            const g4 = (vo + i) * 4;
-            pinTargets[g4] = b.pinTargets[i * 3];
-            pinTargets[g4 + 1] = b.pinTargets[i * 3 + 1];
-            pinTargets[g4 + 2] = b.pinTargets[i * 3 + 2];
-            extForce[g4] = b.extForces[i * 3];
-            extForce[g4 + 1] = b.extForces[i * 3 + 1];
-            extForce[g4 + 2] = b.extForces[i * 3 + 2];
-            const surfBit = surfSet ? (surfSet.has(i) ? 0x80000000 : 0) : 0x80000000;
-            const flags = (surfBit | ((b.solverGroup & 0x3fffffff) << 1) | (b.pinned[i] ? 1 : 0)) >>> 0;
-            // Write only the 4-byte .w flag word so simulated xyz is untouched!
-            this.device!.queue.writeBuffer(rawRes.candPin, (vo + i) * 16 + 12, new Uint32Array([flags]));
-          }
-        }
-        this.gpu.uploadVertexSubranges(undefined, undefined, undefined, undefined, pinTargets, extForce, undefined);
-      } else if (this.cpuState) {
-        for (const b of this.bodies) {
-          const vo = b.vertOffset;
-          this.cpuState.pinned.set(b.pinned, vo);
-          this.cpuState.pinTargets.set(b.pinTargets, vo * 3);
-          this.cpuState.externalForces.set(b.extForces, vo * 3);
-        }
-      }
-      this.vertexStateDirty = false;
+    // 1. Batched live GPU vertex patches (pins, targetless pin captures, impulses, density mass updates)
+    if (this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0)) {
+      this.flushPendingPatchesToEncoder(encoder);
     }
 
+    // 2. Granular dirty external force uploads (O(dirty range), zero per-frame allocations)
+    if (this.extForceDirty) {
+      if (this.gpu && encoder) {
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (b.extForceDirtyMin > b.extForceDirtyMax) continue;
+          const lo = b.extForceDirtyMin;
+          const count = b.extForceDirtyMax - lo + 1;
+          if (count * 4 > this.extForceScratch.length) {
+            this.extForceScratch = new Float32Array(Math.max(count, 256) * 4);
+          }
+          for (let k = 0; k < count; k++) {
+            const v3 = (lo + k) * 3;
+            const d4 = k * 4;
+            this.extForceScratch[d4] = b.extForces[v3];
+            this.extForceScratch[d4 + 1] = b.extForces[v3 + 1];
+            this.extForceScratch[d4 + 2] = b.extForces[v3 + 2];
+            this.extForceScratch[d4 + 3] = 0;
+          }
+          this.gpu.encodeUploadExtForceRange(encoder, b.vertOffset + lo, this.extForceScratch, count);
+          b.extForceDirtyMin = Infinity;
+          b.extForceDirtyMax = -1;
+        }
+      } else if (this.cpuState) {
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (b.extForceDirtyMin > b.extForceDirtyMax) continue;
+          const lo = b.extForceDirtyMin;
+          const hi = b.extForceDirtyMax + 1;
+          this.cpuState.externalForces.set(
+            b.extForces.subarray(lo * 3, hi * 3),
+            (b.vertOffset + lo) * 3,
+          );
+          b.extForceDirtyMin = Infinity;
+          b.extForceDirtyMax = -1;
+        }
+      }
+      this.extForceDirty = false;
+    }
+
+    // 3. Material updates (reusable scratch buffers, both GPU and CPU backends!)
     if (this.materialDirty) {
-      if (this.gpu) {
-        const clothMat = new Float32Array(this.packedClothFaceCount * 4);
-        const hingeMat = new Float32Array(this.packedHingeCount * 4);
-        const tetData = new Float32Array(this.packedTetCount * 12);
-        const vertProps = new Float32Array(this.packedVertCount * 4);
+      if (this.gpu && encoder) {
+        if (this.vertPropsScratch.length < this.packedVertCount * 4) {
+          this.vertPropsScratch = new Float32Array(this.packedVertCount * 4);
+        }
+        if (this.clothMatScratch.length < this.packedClothFaceCount * 4) {
+          this.clothMatScratch = new Float32Array(this.packedClothFaceCount * 4);
+        }
+        if (this.hingeMatScratch.length < this.packedHingeCount * 4) {
+          this.hingeMatScratch = new Float32Array(this.packedHingeCount * 4);
+        }
+        if (this.tetDataScratch.length < this.packedTetCount * 12) {
+          this.tetDataScratch = new Float32Array(this.packedTetCount * 12);
+        }
+        const vertProps = this.vertPropsScratch.subarray(0, this.packedVertCount * 4);
+        const clothMat = this.clothMatScratch.subarray(0, this.packedClothFaceCount * 4);
+        const hingeMat = this.hingeMatScratch.subarray(0, this.packedHingeCount * 4);
+        const tetData = this.tetDataScratch.subarray(0, this.packedTetCount * 12);
         let cfOff = 0, hOff = 0, tOff = 0;
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
@@ -1391,15 +1798,47 @@ export class NedoWorld implements World {
             }
           }
         }
-        this.gpu.uploadVertexSubranges(undefined, undefined, undefined, undefined, undefined, undefined, vertProps);
-        this.gpu.uploadBodyMaterialBuffers(clothMat, hingeMat, tetData);
+        this.gpu.encodeUploadMaterialBuffers(encoder, vertProps, clothMat, hingeMat, tetData);
+      } else if (this.cpuState) {
+        let cfOff = 0, hOff = 0, tOff = 0;
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
+          const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
+          for (let i = 0; i < b.vertexCount; i++) {
+            this.cpuState.dampingRates[b.vertOffset + i] = damp;
+            this.cpuState.frictionCoefs[b.vertOffset + i] = fric;
+          }
+          if (b.clothTopo && b.clothMat) {
+            const { mu, bulk, slope } = computeStretchingCoefficients(b.clothMat.triKe, b.clothMat.triKa);
+            for (let f = 0; f < b.clothTopo.numFaces; f++) {
+              this.cpuState.faceMu[cfOff] = mu;
+              this.cpuState.faceBulk[cfOff] = bulk;
+              this.cpuState.faceSlope[cfOff] = slope;
+              cfOff++;
+            }
+            for (let h = 0; h < b.clothTopo.numHinges; h++) {
+              this.cpuState.hingeWeight[hOff] = b.clothMat.edgeKe * b.clothTopo.hingeRestLength[h];
+              hOff++;
+            }
+          } else if (b.tetTopo && b.tetMat) {
+            const { mu, lam } = computeLameParameters(
+              b.tetMat.youngModulus, b.tetMat.poissonRatio, b.tetMat.lameShift ?? true,
+            );
+            for (let t = 0; t < b.tetTopo.numTets; t++) {
+              this.cpuState.tetMu[tOff] = mu;
+              this.cpuState.tetLam[tOff] = lam;
+              tOff++;
+            }
+          }
+        }
       }
       this.materialDirty = false;
     }
 
     if (this.collidersDirty) {
       const nCol = this.analyticColliders.length;
-      if (this.gpu) {
+      if (this.gpu && encoder) {
         if (nCol * 28 > this.analyticScratch.length) {
           this.analyticScratch = new Float32Array(Math.max(nCol, 16) * 28);
         }
@@ -1418,7 +1857,7 @@ export class NedoWorld implements World {
           this.analyticScratch[o + 20] = c.quat[0]; this.analyticScratch[o + 21] = c.quat[1]; this.analyticScratch[o + 22] = c.quat[2]; this.analyticScratch[o + 23] = c.quat[3];
           this.analyticScratch[o + 24] = c.prevQuat[0]; this.analyticScratch[o + 25] = c.prevQuat[1]; this.analyticScratch[o + 26] = c.prevQuat[2]; this.analyticScratch[o + 27] = c.prevQuat[3];
         }
-        this.gpu.uploadAnalyticColliders(this.analyticScratch, nCol);
+        this.gpu.encodeUploadAnalyticColliders(encoder, this.analyticScratch, nCol);
       } else if (this.cpuState) {
         this.cpuState.colliders = this.analyticColliders.map<CpuAnalyticCollider>((c) => ({
           type: c.type,
@@ -1436,7 +1875,7 @@ export class NedoWorld implements World {
     if (this.constraintsDirty) {
       const nSp = this.springs.length;
       const nSt = this.stitches.length;
-      if (this.gpu) {
+      if (this.gpu && encoder) {
         if (nSp * 8 > this.springScratch.length) this.springScratch = new Float32Array(Math.max(nSp, 64) * 8);
         if (nSt * 8 > this.stitchScratch.length) this.stitchScratch = new Float32Array(Math.max(nSt, 64) * 8);
         const spU32 = new Uint32Array(this.springScratch.buffer);
@@ -1463,7 +1902,7 @@ export class NedoWorld implements World {
           this.stitchScratch[o + 5] = s.stiffness;
           this.stitchScratch[o + 6] = 0; this.stitchScratch[o + 7] = 0;
         }
-        this.gpu.uploadConstraints(this.springScratch, nSp, this.stitchScratch, nSt);
+        this.gpu.encodeUploadConstraints(encoder, this.springScratch, nSp, this.stitchScratch, nSt);
       } else if (this.cpuState) {
         this.cpuState.springs = this.springs
           .filter((s) => s.enabled)
@@ -1542,12 +1981,13 @@ export class NedoWorld implements World {
 
     const t0 = performance.now();
     this.ensureTopologyBuilt();
-    this.syncDynamicStateToBackend();
+    this.syncDynamicStateToBackend(encoder);
     this.gpu.encodeSubsteps(encoder, count, this.buildGpuStepUniforms());
     this.advanceColliderPrevPoses();
 
     this._stepCount += count;
     this._simTime += count * this.fixedDt;
+    this._overflowStepToken++;
     this._lastSubstepCount = count;
     this._lastEncodeMs = performance.now() - t0;
   }
@@ -1567,6 +2007,14 @@ export class NedoWorld implements World {
         this.encodeStep(encoder, batch);
         this.device.queue.submit([encoder.finish()]);
         remaining -= batch;
+      }
+      // Non-blocking background overflow watchdog so games that never poll readDiagnostics()
+      // still detect & recover from contact pair buffer overflow automatically.
+      if (this.contact.selfContact && this.gpu.hasTopology) {
+        const token = this._overflowStepToken;
+        this.gpu.pollOverflowAsync((vtOv, eeOv, vtCap, eeCap) => {
+          this.consumeOverflowIncident(token, vtOv, eeOv, vtCap, eeCap);
+        });
       }
       return;
     }
@@ -1665,29 +2113,83 @@ export class NedoWorld implements World {
     };
   }
 
+  private consumeOverflowIncident(
+    stepToken: number,
+    vtOverflow: number,
+    eeOverflow: number,
+    currentVtCap: number,
+    currentEeCap: number,
+  ): boolean {
+    if (this._isDisposed || !this.gpu || stepToken <= this._consumedOverflowToken) {
+      return false;
+    }
+    this._consumedOverflowToken = stepToken;
+    this.gpu.clearOverflowCounters();
+
+    const maxCap = this.gpu.getMaxPairCapacity();
+    const nextCapFor = (cur: number, ov: number): number => {
+      if (ov <= 0) return cur;
+      const needed = cur + ov;
+      let target = Math.max(cur * 2, needed);
+      // Round up to next power of 2 for smooth geometric growth, clamped to device limits
+      let p2 = 1;
+      while (p2 < target && p2 < maxCap) p2 *= 2;
+      return Math.min(maxCap, Math.max(cur, p2));
+    };
+
+    const reqVt = nextCapFor(Math.max(currentVtCap, this.contact.vtPairCapacity), vtOverflow);
+    const reqEe = nextCapFor(Math.max(currentEeCap, this.contact.eePairCapacity), eeOverflow);
+    const grown = this.gpu.growPairBuffers(reqVt, reqEe);
+    this.contact.vtPairCapacity = grown.vtCapacity;
+    this.contact.eePairCapacity = grown.eeCapacity;
+    this._contactOverflowCount += vtOverflow + eeOverflow;
+
+    this.emit('contactOverflow', {
+      vtOverflow,
+      eeOverflow,
+      newVtCapacity: grown.vtCapacity,
+      newEeCapacity: grown.eeCapacity,
+    });
+    return true;
+  }
+
   async readDiagnostics(): Promise<WorldDiagnostics> {
+    this.assertNotDisposed();
     const base = this.getStats();
     if (this.gpu) {
       this.ensureTopologyBuilt();
+      const stepToken = this._overflowStepToken;
       const d = await this.gpu.readDiagnostics();
+      let reportedVtOv = d.vtOverflow;
+      let reportedEeOv = d.eeOverflow;
+      let vtCap = d.vtCapacity;
+      let eeCap = d.eeCapacity;
+
       if (d.vtOverflow > 0 || d.eeOverflow > 0) {
-        this._contactOverflowCount += d.vtOverflow + d.eeOverflow;
-        const newVtCap = d.vtOverflow > 0 ? d.vtCapacity * 2 : d.vtCapacity;
-        const newEeCap = d.eeOverflow > 0 ? d.eeCapacity * 2 : d.eeCapacity;
-        this.contact.vtPairCapacity = newVtCap;
-        this.contact.eePairCapacity = newEeCap;
-        this.gpu.growPairBuffers(newVtCap, newEeCap);
-        this.emit('contactOverflow', {
-          vtOverflow: d.vtOverflow,
-          eeOverflow: d.eeOverflow,
-          newVtCapacity: newVtCap,
-          newEeCapacity: newEeCap,
-        });
+        const consumed = this.consumeOverflowIncident(stepToken, d.vtOverflow, d.eeOverflow, d.vtCapacity, d.eeCapacity);
+        if (consumed) {
+          vtCap = this.contact.vtPairCapacity;
+          eeCap = this.contact.eePairCapacity;
+        } else {
+          // Incident for this step was already consumed (e.g., by background poll or an earlier readDiagnostics call)
+          reportedVtOv = 0;
+          reportedEeOv = 0;
+          vtCap = this.contact.vtPairCapacity;
+          eeCap = this.contact.eePairCapacity;
+        }
       }
       if (d.nanDetected) {
         this.emit('nanDetected', { stepCount: this._stepCount, simTime: this._simTime });
       }
-      return { ...base, ...d, contactOverflowCount: this._contactOverflowCount };
+      return {
+        ...base,
+        ...d,
+        vtOverflow: reportedVtOv,
+        eeOverflow: reportedEeOv,
+        vtCapacity: vtCap,
+        eeCapacity: eeCap,
+        contactOverflowCount: this._contactOverflowCount,
+      };
     }
 
     // CPU reference diagnostics
@@ -1739,6 +2241,7 @@ export class NedoWorld implements World {
     this.triMeshColliders.clear();
     this.springs = [];
     this.stitches = [];
+    this.clearPendingPatches();
     this.cpuState = null;
     this.gpu?.dispose();
     if (this.ownsDevice && this.device) {

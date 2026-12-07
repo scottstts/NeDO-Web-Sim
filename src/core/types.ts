@@ -532,15 +532,29 @@ export interface World {
   advance(frameDt: number): number;
   /** Runs exactly `count` fixed substeps synchronously onto the GPU queue (or CPU reference). */
   step(count?: number): void;
-  /** Bare WebGPU hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting. */
+  /**
+   * Bare WebGPU hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting.
+   * Per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in
+   * command order so multiple `encodeStep()` calls on the same encoder preserve distinct settings.
+   * Note: `simTime` and `stepCount` advance immediately when encoded (even if the caller later discards the encoder).
+   */
   encodeStep(encoder: GPUCommandEncoder, count?: number): void;
 
   setGravity(gravity: Vec3Tuple): void;
   setSolverIterations(iterations: number): void;
 
+  /**
+   * Manually resize GPU VT and EE contact pair capacities (clamped to adapter storage-buffer limits).
+   * Returns the effective new capacities. Triggers a fresh spatial-hash snapshot on the next step.
+   */
+  growContactCapacities(vtCapacity: number, eeCapacity: number): { vtCapacity: number; eeCapacity: number };
+
   /** Synchronous non-blocking telemetry snapshot. */
   getStats(): WorldStats;
-  /** Async GPU readback of full solver/contact diagnostics. */
+  /**
+   * Async GPU readback of full solver/contact diagnostics.
+   * Consumes any unacknowledged overflow incident once (idempotent across repeated reads without stepping).
+   */
   readDiagnostics(): Promise<WorldDiagnostics>;
 
   on<K extends keyof WorldEvents>(event: K, listener: (payload: WorldEvents[K]) => void): () => void;

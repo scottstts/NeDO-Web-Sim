@@ -195,7 +195,6 @@ async function main(): Promise<void> {
   const snapshots = bodies.map((b) => new Float32Array(b.vertexCount * 3));
   snapshots.forEach((s, i) => s.set(restPos[i]));
   const pickBuffers = bodies.map((b) => new Float32Array(b.vertexCount * 3));
-  const scratchVel = bodies.map((b) => new Float32Array(b.vertexCount * 3));
 
   let sceneTime = 0;
   let turnAngle = 0;
@@ -470,11 +469,6 @@ async function main(): Promise<void> {
     if (busy || id === fabric) return;
     busy = true;
     try {
-      // Density differs between presets, which makes the World repack topology from its CPU
-      // mirrors; refresh them from the GPU first so nothing snaps back to the opening pose.
-      await Promise.all(
-        bodies.flatMap((b, i) => [b.readPositions(snapshots[i]), b.readVelocities(scratchVel[i])]),
-      );
       shirt.setMaterial({ ...ClothPresets[id] });
       shirtMat.apply(id);
       fabric = id;
