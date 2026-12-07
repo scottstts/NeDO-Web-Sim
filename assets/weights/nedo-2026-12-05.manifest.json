@@ -1,0 +1,285 @@
+{
+  "format": "NEDW",
+  "version": 1,
+  "checkpoint": "2026-12-05",
+  "license": "Apache-2.0",
+  "upstream": {
+    "repository": "https://github.com/zhojyu/nedo",
+    "commit": "df8f8945dabcc45cb35e5b664cddb71f00b40c61",
+    "sourcePath": "checkpoints/2026-12-05.pt",
+    "sourceSha256": "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f"
+  },
+  "network": {
+    "width": 96,
+    "depth": 1,
+    "initialScale": 0.0001,
+    "paramCount": 113574,
+    "layerNormEps": 1e-05,
+    "minLogScale": -20.0
+  },
+  "artifacts": {
+    "fp32": {
+      "file": "nedo-2026-12-05.fp32.nedw",
+      "byteLength": 454328,
+      "sha256": "3e6d141a712e698187c412a0b49b60dcc3007f7c4baed737f2a97cc9f780df56",
+      "payloadCrc32": 3376351934
+    },
+    "fp16": {
+      "file": "nedo-2026-12-05.fp16.nedw",
+      "byteLength": 227180,
+      "sha256": "4abacab7f3881456889c120e1a82a10215efbe62d7afbac4c0825a16bace48c2",
+      "payloadCrc32": 3248998080
+    }
+  },
+  "tensors": [
+    {
+      "name": "input_encoder.0.weight",
+      "shape": [
+        96,
+        9
+      ],
+      "numel": 864,
+      "elementOffset": 0,
+      "fp32ByteOffset": 32,
+      "fp16ByteOffset": 32
+    },
+    {
+      "name": "input_encoder.0.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 864,
+      "fp32ByteOffset": 3488,
+      "fp16ByteOffset": 1760
+    },
+    {
+      "name": "input_encoder.2.weight",
+      "shape": [
+        96,
+        96
+      ],
+      "numel": 9216,
+      "elementOffset": 960,
+      "fp32ByteOffset": 3872,
+      "fp16ByteOffset": 1952
+    },
+    {
+      "name": "input_encoder.2.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 10176,
+      "fp32ByteOffset": 40736,
+      "fp16ByteOffset": 20384
+    },
+    {
+      "name": "blocks.0.norm1.weight",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 10272,
+      "fp32ByteOffset": 41120,
+      "fp16ByteOffset": 20576
+    },
+    {
+      "name": "blocks.0.norm1.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 10368,
+      "fp32ByteOffset": 41504,
+      "fp16ByteOffset": 20768
+    },
+    {
+      "name": "blocks.0.projection.weight",
+      "shape": [
+        96,
+        96
+      ],
+      "numel": 9216,
+      "elementOffset": 10464,
+      "fp32ByteOffset": 41888,
+      "fp16ByteOffset": 20960
+    },
+    {
+      "name": "blocks.0.projection.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 19680,
+      "fp32ByteOffset": 78752,
+      "fp16ByteOffset": 39392
+    },
+    {
+      "name": "blocks.0.norm2.weight",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 19776,
+      "fp32ByteOffset": 79136,
+      "fp16ByteOffset": 39584
+    },
+    {
+      "name": "blocks.0.norm2.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 19872,
+      "fp32ByteOffset": 79520,
+      "fp16ByteOffset": 39776
+    },
+    {
+      "name": "blocks.0.mlp.0.weight",
+      "shape": [
+        384,
+        96
+      ],
+      "numel": 36864,
+      "elementOffset": 19968,
+      "fp32ByteOffset": 79904,
+      "fp16ByteOffset": 39968
+    },
+    {
+      "name": "blocks.0.mlp.0.bias",
+      "shape": [
+        384
+      ],
+      "numel": 384,
+      "elementOffset": 56832,
+      "fp32ByteOffset": 227360,
+      "fp16ByteOffset": 113696
+    },
+    {
+      "name": "blocks.0.mlp.2.weight",
+      "shape": [
+        96,
+        384
+      ],
+      "numel": 36864,
+      "elementOffset": 57216,
+      "fp32ByteOffset": 228896,
+      "fp16ByteOffset": 114464
+    },
+    {
+      "name": "blocks.0.mlp.2.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 94080,
+      "fp32ByteOffset": 376352,
+      "fp16ByteOffset": 188192
+    },
+    {
+      "name": "output_norm.weight",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 94176,
+      "fp32ByteOffset": 376736,
+      "fp16ByteOffset": 188384
+    },
+    {
+      "name": "output_norm.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 94272,
+      "fp32ByteOffset": 377120,
+      "fp16ByteOffset": 188576
+    },
+    {
+      "name": "direction_head.0.weight",
+      "shape": [
+        96,
+        96
+      ],
+      "numel": 9216,
+      "elementOffset": 94368,
+      "fp32ByteOffset": 377504,
+      "fp16ByteOffset": 188768
+    },
+    {
+      "name": "direction_head.0.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 103584,
+      "fp32ByteOffset": 414368,
+      "fp16ByteOffset": 207200
+    },
+    {
+      "name": "direction_head.2.weight",
+      "shape": [
+        3,
+        96
+      ],
+      "numel": 288,
+      "elementOffset": 103680,
+      "fp32ByteOffset": 414752,
+      "fp16ByteOffset": 207392
+    },
+    {
+      "name": "direction_head.2.bias",
+      "shape": [
+        3
+      ],
+      "numel": 3,
+      "elementOffset": 103968,
+      "fp32ByteOffset": 415904,
+      "fp16ByteOffset": 207968
+    },
+    {
+      "name": "scale_head.0.weight",
+      "shape": [
+        96,
+        96
+      ],
+      "numel": 9216,
+      "elementOffset": 103971,
+      "fp32ByteOffset": 415916,
+      "fp16ByteOffset": 207974
+    },
+    {
+      "name": "scale_head.0.bias",
+      "shape": [
+        96
+      ],
+      "numel": 96,
+      "elementOffset": 113187,
+      "fp32ByteOffset": 452780,
+      "fp16ByteOffset": 226406
+    },
+    {
+      "name": "scale_head.2.weight",
+      "shape": [
+        3,
+        96
+      ],
+      "numel": 288,
+      "elementOffset": 113283,
+      "fp32ByteOffset": 453164,
+      "fp16ByteOffset": 226598
+    },
+    {
+      "name": "scale_head.2.bias",
+      "shape": [
+        3
+      ],
+      "numel": 3,
+      "elementOffset": 113571,
+      "fp32ByteOffset": 454316,
+      "fp16ByteOffset": 227174
+    }
+  ]
+}

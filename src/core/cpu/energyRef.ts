@@ -1,0 +1,414 @@
+/**
+ * Exact TypeScript reference implementation of all NeDO physical energy potentials and
+ * analytical gradients:
+ * - Inertia + arbitrary 3D gravity + external forces
+ * - Cloth 2D membrane stretching (with C^1 linear extension at det < 1e-20)
+ * - Cloth dihedral bending (supports optional rest angle)
+ * - Stable Neo-Hookean tetrahedral elasticity (Smith et al. 2018)
+ * - C^2 cubic contact barrier & IPC-style C^1 smoothed Coulomb friction
+ * - Analytic SDF colliders (plane, sphere, capsule, oriented box)
+ * - Point springs (grab/attachment) & garment edge stitches
+ *
+ * Mirrors `zhojyu/nedo/nedo/energy/{kernels,tet,contact,stitch}.py`.
+ */
+
+export interface StretchingCoefficients {
+  readonly mu: number;
+  readonly bulk: number;
+  readonly slope: number;
+}
+
+export function computeStretchingCoefficients(triKe: number, triKa: number): StretchingCoefficients {
+  const bulk = triKa + triKe;
+  const slope = (bulk * (1e-10 - 1.0) - triKe) / 2e-10;
+  return { mu: triKe, bulk, slope };
+}
+
+export function computeLameParameters(
+  youngModulus: number,
+  poissonRatio: number,
+  lameShift = true,
+): { mu: number; lam: number } {
+  const mu = youngModulus / (2.0 * (1.0 + poissonRatio));
+  const lamRaw = (youngModulus * poissonRatio) / ((1.0 + poissonRatio) * (1.0 - 2.0 * poissonRatio));
+  return { mu, lam: lameShift ? lamRaw + mu : lamRaw };
+}
+
+/**
+ * Evaluate membrane stretching energy and add nodal gradients for triangle (i, j, k).
+ */
+export function evalTriangleStretching(
+  pos: Float32Array,
+  i: number,
+  j: number,
+  k: number,
+  dm00: number,
+  dm01: number,
+  dm10: number,
+  dm11: number,
+  area: number,
+  mu: number,
+  bulk: number,
+  slope: number,
+  gradOut?: Float32Array,
+): number {
+  const ax = pos[j * 3] - pos[i * 3];
+  const ay = pos[j * 3 + 1] - pos[i * 3 + 1];
+  const az = pos[j * 3 + 2] - pos[i * 3 + 2];
+  const bx = pos[k * 3] - pos[i * 3];
+  const by = pos[k * 3 + 1] - pos[i * 3 + 1];
+  const bz = pos[k * 3 + 2] - pos[i * 3 + 2];
+
+  const f0x = ax * dm00 + bx * dm10;
+  const f0y = ay * dm00 + by * dm10;
+  const f0z = az * dm00 + bz * dm10;
+  const f1x = ax * dm01 + bx * dm11;
+  const f1y = ay * dm01 + by * dm11;
+  const f1z = az * dm01 + bz * dm11;
+
+  const crx = f0y * f1z - f0z * f1y;
+  const cry = f0z * f1x - f0x * f1z;
+  const crz = f0x * f1y - f0y * f1x;
+  const det = crx * crx + cry * cry + crz * crz;
+  const ratio = Math.sqrt(Math.max(det, 1e-20));
+
+  const inv = f0x * f0x + f0y * f0y + f0z * f0z + f1x * f1x + f1y * f1y + f1z * f1z;
+  let density = 0.5 * mu * (inv - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0) * (ratio - 1.0);
+  if (det < 1e-20) {
+    density += slope * (det - 1e-20);
+  }
+  const energy = area * density;
+
+  if (gradOut) {
+    const deriv = det < 1e-20 ? slope : (bulk * (ratio - 1.0) - mu) / (2.0 * ratio);
+    // cross(f1, cross)
+    const c1x = f1y * crz - f1z * cry;
+    const c1y = f1z * crx - f1x * crz;
+    const c1z = f1x * cry - f1y * crx;
+    // cross(cross, f0)
+    const c0x = cry * f0z - crz * f0y;
+    const c0y = crz * f0x - crx * f0z;
+    const c0z = crx * f0y - cry * f0x;
+
+    const p0x = area * (mu * f0x + 2.0 * deriv * c1x);
+    const p0y = area * (mu * f0y + 2.0 * deriv * c1y);
+    const p0z = area * (mu * f0z + 2.0 * deriv * c1z);
+    const p1x = area * (mu * f1x + 2.0 * deriv * c0x);
+    const p1y = area * (mu * f1y + 2.0 * deriv * c0y);
+    const p1z = area * (mu * f1z + 2.0 * deriv * c0z);
+
+    const g1x = p0x * dm00 + p1x * dm01;
+    const g1y = p0y * dm00 + p1y * dm01;
+    const g1z = p0z * dm00 + p1z * dm01;
+    const g2x = p0x * dm10 + p1x * dm11;
+    const g2y = p0y * dm10 + p1y * dm11;
+    const g2z = p0z * dm10 + p1z * dm11;
+
+    gradOut[i * 3] += -g1x - g2x;
+    gradOut[i * 3 + 1] += -g1y - g2y;
+    gradOut[i * 3 + 2] += -g1z - g2z;
+    gradOut[j * 3] += g1x;
+    gradOut[j * 3 + 1] += g1y;
+    gradOut[j * 3 + 2] += g1z;
+    gradOut[k * 3] += g2x;
+    gradOut[k * 3 + 1] += g2y;
+    gradOut[k * 3 + 2] += g2z;
+  }
+
+  return energy;
+}
+
+/**
+ * Evaluate dihedral hinge bending energy and add nodal gradients for hinge (i0, i1, i2, i3).
+ * Shared edge is (i2, i3); opposite vertices are i0, i1.
+ */
+export function evalHingeBending(
+  pos: Float32Array,
+  i0: number,
+  i1: number,
+  i2: number,
+  i3: number,
+  weight: number,
+  restAngle = 0,
+  gradOut?: Float32Array,
+): number {
+  const x0x = pos[i0 * 3], x0y = pos[i0 * 3 + 1], x0z = pos[i0 * 3 + 2];
+  const x1x = pos[i1 * 3], x1y = pos[i1 * 3 + 1], x1z = pos[i1 * 3 + 2];
+  const x2x = pos[i2 * 3], x2y = pos[i2 * 3 + 1], x2z = pos[i2 * 3 + 2];
+  const x3x = pos[i3 * 3], x3y = pos[i3 * 3 + 1], x3z = pos[i3 * 3 + 2];
+
+  const ax = x2x - x0x, ay = x2y - x0y, az = x2z - x0z;
+  const bx = x3x - x0x, by = x3y - x0y, bz = x3z - x0z;
+  const cx = x3x - x1x, cy = x3y - x1y, cz = x3z - x1z;
+  const dx = x2x - x1x, dy = x2y - x1y, dz = x2z - x1z;
+
+  const f1x = ay * bz - az * by;
+  const f1y = az * bx - ax * bz;
+  const f1z = ax * by - ay * bx;
+  const f2x = cy * dz - cz * dy;
+  const f2y = cz * dx - cx * dz;
+  const f2z = cx * dy - cy * dx;
+  const ex = x3x - x2x, ey = x3y - x2y, ez = x3z - x2z;
+
+  const al = Math.hypot(f1x, f1y, f1z);
+  const bl = Math.hypot(f2x, f2y, f2z);
+  const el = Math.hypot(ex, ey, ez);
+  if (al < 1e-6 || bl < 1e-6 || el < 1e-6) return 0;
+
+  const n1x = f1x / al, n1y = f1y / al, n1z = f1z / al;
+  const n2x = f2x / bl, n2y = f2y / bl, n2z = f2z / bl;
+  const tx = ex / el, ty = ey / el, tz = ez / el;
+
+  const crx = n1y * n2z - n1z * n2y;
+  const cry = n1z * n2x - n1x * n2z;
+  const crz = n1x * n2y - n1y * n2x;
+  const cosA = n1x * n2x + n1y * n2y + n1z * n2z;
+  const sinA = tx * crx + ty * cry + tz * crz;
+  const angle = Math.atan2(sinA, cosA) - restAngle;
+  const energy = 0.5 * weight * angle * angle;
+
+  if (gradOut) {
+    const scale = (weight * angle) / (cosA * cosA + sinA * sinA);
+    const dc = -sinA * scale;
+    const ds = cosA * scale;
+
+    // g1 = normal_derivative(n1, al, dc*n2 + ds*cross(n2, t))
+    const raw1x = dc * n2x + ds * (n2y * tz - n2z * ty);
+    const raw1y = dc * n2y + ds * (n2z * tx - n2x * tz);
+    const raw1z = dc * n2z + ds * (n2x * ty - n2y * tx);
+    const d1 = n1x * raw1x + n1y * raw1y + n1z * raw1z;
+    const g1x = (raw1x - n1x * d1) / al;
+    const g1y = (raw1y - n1y * d1) / al;
+    const g1z = (raw1z - n1z * d1) / al;
+
+    // g2 = normal_derivative(n2, bl, dc*n1 + ds*cross(t, n1))
+    const raw2x = dc * n1x + ds * (ty * n1z - tz * n1y);
+    const raw2y = dc * n1y + ds * (tz * n1x - tx * n1z);
+    const raw2z = dc * n1z + ds * (tx * n1y - ty * n1x);
+    const d2 = n2x * raw2x + n2y * raw2y + n2z * raw2z;
+    const g2x = (raw2x - n2x * d2) / bl;
+    const g2y = (raw2y - n2y * d2) / bl;
+    const g2z = (raw2z - n2z * d2) / bl;
+
+    // ge = normal_derivative(t, el, ds * cross)
+    const rawEx = ds * crx, rawEy = ds * cry, rawEz = ds * crz;
+    const de = tx * rawEx + ty * rawEy + tz * rawEz;
+    const gex = (rawEx - tx * de) / el;
+    const gey = (rawEy - ty * de) / el;
+    const gez = (rawEz - tz * de) / el;
+
+    // ga = cross(b, g1), gb = cross(g1, a), gc = cross(d, g2), gd = cross(g2, c)
+    const gax = by * g1z - bz * g1y, gay = bz * g1x - bx * g1z, gaz = bx * g1y - by * g1x;
+    const gbx = g1y * az - g1z * ay, gby = g1z * ax - g1x * az, gbz = g1x * ay - g1y * ax;
+    const gcx = dy * g2z - dz * g2y, gcy = dz * g2x - dx * g2z, gcz = dx * g2y - dy * g2x;
+    const gdx = g2y * cz - g2z * cy, gdy = g2z * cx - g2x * cz, gdz = g2x * cy - g2y * cx;
+
+    gradOut[i0 * 3] += -gax - gbx;
+    gradOut[i0 * 3 + 1] += -gay - gby;
+    gradOut[i0 * 3 + 2] += -gaz - gbz;
+
+    gradOut[i1 * 3] += -gcx - gdx;
+    gradOut[i1 * 3 + 1] += -gcy - gdy;
+    gradOut[i1 * 3 + 2] += -gcz - gdz;
+
+    gradOut[i2 * 3] += gax + gdx - gex;
+    gradOut[i2 * 3 + 1] += gay + gdy - gey;
+    gradOut[i2 * 3 + 2] += gaz + gdz - gez;
+
+    gradOut[i3 * 3] += gbx + gcx + gex;
+    gradOut[i3 * 3 + 1] += gby + gcy + gey;
+    gradOut[i3 * 3 + 2] += gbz + gcz + gez;
+  }
+
+  return energy;
+}
+
+/**
+ * Evaluate Stable Neo-Hookean tetrahedral elasticity energy and add nodal gradients.
+ */
+export function evalTetStableNeoHookean(
+  pos: Float32Array,
+  i0: number,
+  i1: number,
+  i2: number,
+  i3: number,
+  dmInv: Float32Array,
+  dmOff: number,
+  volume: number,
+  mu: number,
+  lam: number,
+  gradOut?: Float32Array,
+): number {
+  const e0x = pos[i1 * 3] - pos[i0 * 3], e0y = pos[i1 * 3 + 1] - pos[i0 * 3 + 1], e0z = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
+  const e1x = pos[i2 * 3] - pos[i0 * 3], e1y = pos[i2 * 3 + 1] - pos[i0 * 3 + 1], e1z = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
+  const e2x = pos[i3 * 3] - pos[i0 * 3], e2y = pos[i3 * 3 + 1] - pos[i0 * 3 + 1], e2z = pos[i3 * 3 + 2] - pos[i0 * 3 + 2];
+
+  const d00 = dmInv[dmOff], d01 = dmInv[dmOff + 1], d02 = dmInv[dmOff + 2];
+  const d10 = dmInv[dmOff + 3], d11 = dmInv[dmOff + 4], d12 = dmInv[dmOff + 5];
+  const d20 = dmInv[dmOff + 6], d21 = dmInv[dmOff + 7], d22 = dmInv[dmOff + 8];
+
+  // F = [e0, e1, e2] * Dm_inv -> columns f0, f1, f2
+  const f0x = e0x * d00 + e1x * d10 + e2x * d20;
+  const f0y = e0y * d00 + e1y * d10 + e2y * d20;
+  const f0z = e0z * d00 + e1z * d10 + e2z * d20;
+
+  const f1x = e0x * d01 + e1x * d11 + e2x * d21;
+  const f1y = e0y * d01 + e1y * d11 + e2y * d21;
+  const f1z = e0z * d01 + e1z * d11 + e2z * d21;
+
+  const f2x = e0x * d02 + e1x * d12 + e2x * d22;
+  const f2y = e0y * d02 + e1y * d12 + e2y * d22;
+  const f2z = e0z * d02 + e1z * d12 + e2z * d22;
+
+  // Cofactor columns c0 = f1 x f2, c1 = f2 x f0, c2 = f0 x f1
+  const c0x = f1y * f2z - f1z * f2y, c0y = f1z * f2x - f1x * f2z, c0z = f1x * f2y - f1y * f2x;
+  const c1x = f2y * f0z - f2z * f0y, c1y = f2z * f0x - f2x * f0z, c1z = f2x * f0y - f2y * f0x;
+  const c2x = f0y * f1z - f0z * f1y, c2y = f0z * f1x - f0x * f1z, c2z = f0x * f1y - f0y * f1x;
+
+  const J = f0x * c0x + f0y * c0y + f0z * c0z;
+  const stretch = J - 1.0 - mu / lam;
+  const iC =
+    f0x * f0x + f0y * f0y + f0z * f0z +
+    f1x * f1x + f1y * f1y + f1z * f1z +
+    f2x * f2x + f2y * f2y + f2z * f2z;
+  const energy = volume * (0.5 * mu * (iC - 3.0) + 0.5 * lam * stretch * stretch - (0.5 * mu * mu) / lam);
+
+  if (gradOut) {
+    const pressure = lam * stretch;
+    // P columns p0, p1, p2
+    const p0x = mu * f0x + pressure * c0x, p0y = mu * f0y + pressure * c0y, p0z = mu * f0z + pressure * c0z;
+    const p1x = mu * f1x + pressure * c1x, p1y = mu * f1y + pressure * c1y, p1z = mu * f1z + pressure * c1z;
+    const p2x = mu * f2x + pressure * c2x, p2y = mu * f2y + pressure * c2y, p2z = mu * f2z + pressure * c2z;
+
+    // H = volume * P * Dm_inv^T -> column c of H is volume * (P * row c of Dm_inv)
+    const gjx = volume * (p0x * d00 + p1x * d01 + p2x * d02);
+    const gjy = volume * (p0y * d00 + p1y * d01 + p2y * d02);
+    const gjz = volume * (p0z * d00 + p1z * d01 + p2z * d02);
+
+    const gkx = volume * (p0x * d10 + p1x * d11 + p2x * d12);
+    const gky = volume * (p0y * d10 + p1y * d11 + p2y * d12);
+    const gkz = volume * (p0z * d10 + p1z * d11 + p2z * d12);
+
+    const glx = volume * (p0x * d20 + p1x * d21 + p2x * d22);
+    const gly = volume * (p0y * d20 + p1y * d21 + p2y * d22);
+    const glz = volume * (p0z * d20 + p1z * d21 + p2z * d22);
+
+    gradOut[i0 * 3] += -gjx - gkx - glx;
+    gradOut[i0 * 3 + 1] += -gjy - gky - gly;
+    gradOut[i0 * 3 + 2] += -gjz - gkz - glz;
+    gradOut[i1 * 3] += gjx;
+    gradOut[i1 * 3 + 1] += gjy;
+    gradOut[i1 * 3 + 2] += gjz;
+    gradOut[i2 * 3] += gkx;
+    gradOut[i2 * 3 + 1] += gky;
+    gradOut[i2 * 3 + 2] += gkz;
+    gradOut[i3 * 3] += glx;
+    gradOut[i3 * 3 + 1] += gly;
+    gradOut[i3 * 3 + 2] += glz;
+  }
+
+  return energy;
+}
+
+/** C^2 cubic contact barrier potential & normal load (exact match to upstream contact.py). */
+export function evalContactPotential(
+  distance: number,
+  radius: number,
+  stiffness: number,
+): { energy: number; load: number } {
+  const pen = Math.max(radius - distance, 0.0);
+  if (pen <= 0.0) return { energy: 0, load: 0 };
+  const load = stiffness * (pen / radius) * pen;
+  return { energy: (load * pen) / 3.0, load };
+}
+
+/** IPC-style C^1 smoothed Coulomb friction work & tangent gradient. */
+export function evalFrictionWork(
+  rx: number,
+  ry: number,
+  rz: number,
+  nx: number,
+  ny: number,
+  nz: number,
+  muLoad: number,
+  epsilon: number,
+): { energy: number; gx: number; gy: number; gz: number } {
+  const rn = rx * nx + ry * ny + rz * nz;
+  const tx = rx - rn * nx;
+  const ty = ry - rn * ny;
+  const tz = rz - rn * nz;
+  const dist = Math.hypot(tx, ty, tz);
+  if (dist <= 0 || muLoad <= 0) return { energy: 0, gx: 0, gy: 0, gz: 0 };
+
+  let energy: number;
+  let deriv: number;
+  if (dist < epsilon) {
+    const ratio = dist / epsilon;
+    energy = muLoad * dist * ratio * (1.0 - ratio / 3.0);
+    deriv = muLoad * ratio * (2.0 - ratio);
+  } else {
+    energy = muLoad * (dist - epsilon / 3.0);
+    deriv = muLoad;
+  }
+
+  const invD = deriv / dist;
+  let gx = tx * invD;
+  let gy = ty * invD;
+  let gz = tz * invD;
+  const gn = gx * nx + gy * ny + gz * nz;
+  gx -= gn * nx;
+  gy -= gn * ny;
+  gz -= gn * nz;
+  return { energy, gx, gy, gz };
+}
+
+/** Evaluate point spring E = 0.5 * k * ||x - target||^2 and accumulate gradient. */
+export function evalPointSpring(
+  pos: Float32Array,
+  vIdx: number,
+  tx: number,
+  ty: number,
+  tz: number,
+  stiffness: number,
+  gradOut?: Float32Array,
+): number {
+  const dx = pos[vIdx * 3] - tx;
+  const dy = pos[vIdx * 3 + 1] - ty;
+  const dz = pos[vIdx * 3 + 2] - tz;
+  if (gradOut) {
+    gradOut[vIdx * 3] += stiffness * dx;
+    gradOut[vIdx * 3 + 1] += stiffness * dy;
+    gradOut[vIdx * 3 + 2] += stiffness * dz;
+  }
+  return 0.5 * stiffness * (dx * dx + dy * dy + dz * dz);
+}
+
+/** Evaluate stitch constraint E = 0.5 * k * ||(x_i - x_j) - r * (x_k - x_j)||^2 and accumulate gradient. */
+export function evalStitchConstraint(
+  pos: Float32Array,
+  i: number,
+  j: number,
+  k: number,
+  ratio: number,
+  stiffness: number,
+  gradOut?: Float32Array,
+): number {
+  const gx = pos[i * 3] - pos[j * 3] - ratio * (pos[k * 3] - pos[j * 3]);
+  const gy = pos[i * 3 + 1] - pos[j * 3 + 1] - ratio * (pos[k * 3 + 1] - pos[j * 3 + 1]);
+  const gz = pos[i * 3 + 2] - pos[j * 3 + 2] - ratio * (pos[k * 3 + 2] - pos[j * 3 + 2]);
+  if (gradOut) {
+    const fx = stiffness * gx, fy = stiffness * gy, fz = stiffness * gz;
+    gradOut[i * 3] += fx;
+    gradOut[i * 3 + 1] += fy;
+    gradOut[i * 3 + 2] += fz;
+    const wj = -(1.0 - ratio);
+    gradOut[j * 3] += wj * fx;
+    gradOut[j * 3 + 1] += wj * fy;
+    gradOut[j * 3 + 2] += wj * fz;
+    const wk = -ratio;
+    gradOut[k * 3] += wk * fx;
+    gradOut[k * 3 + 1] += wk * fy;
+    gradOut[k * 3 + 2] += wk * fz;
+  }
+  return 0.5 * stiffness * (gx * gx + gy * gy + gz * gz);
+}

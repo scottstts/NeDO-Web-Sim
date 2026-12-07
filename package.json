@@ -1,18 +1,69 @@
 {
   "name": "nedo-web-sim",
-  "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "WebGPU-native deformable physics simulation library powered by the Neural Deformable Optimizer (NeDO) for Three.js, WebGPU, and WebGL.",
+  "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "assets/weights",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./three": {
+      "types": "./dist/three/index.d.ts",
+      "import": "./dist/three/index.js"
+    },
+    "./webgl": {
+      "types": "./dist/webgl/index.d.ts",
+      "import": "./dist/webgl/index.js"
+    },
+    "./weights": {
+      "types": "./dist/weights/index.d.ts",
+      "import": "./dist/weights/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
+    "./assets/weights/*": "./assets/weights/*"
+  },
+  "peerDependencies": {
+    "three": ">=0.180.0"
+  },
+  "peerDependenciesMeta": {
+    "three": {
+      "optional": true
+    }
+  },
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
+    "typecheck": "tsc --noEmit",
+    "build": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "preview": "vite preview",
+    "test:unit": "vitest run tests/unit",
+    "test:browser": "playwright test",
+    "bench": "playwright test tests/browser/benchmark.spec.ts",
+    "verify:pkg": "node scripts/verify-pkg.mjs"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/three": "^0.187.0",
     "@vitejs/devtools": "^0.8.3",
     "@vitejs/devtools-rolldown": "^0.8.3",
     "@vitejs/devtools-vite": "^0.8.3",
+    "@webgpu/types": "^0.1.69",
+    "playwright": "^1.59.1",
+    "three": "^0.187.0",
     "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.0",
+    "vitest": "^4.1.4"
   }
 }

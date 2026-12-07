@@ -1,0 +1,420 @@
+/**
+ * Exact TypeScript CPU Reference Solver for deterministic Node.js CI parity tests
+ * and small-mesh (< 200 vertex) verification without WebGPU.
+ */
+
+import type { ParsedNedoWeights } from '../weights.ts';
+import type { CSRGraph } from '../mesh/topology.ts';
+import {
+  computeLameParameters,
+  computeStretchingCoefficients,
+  evalContactPotential,
+  evalFrictionWork,
+  evalHingeBending,
+  evalPointSpring,
+  evalStitchConstraint,
+  evalTetStableNeoHookean,
+  evalTriangleStretching,
+} from './energyRef.ts';
+import {
+  createInitialHistory,
+  nedoForwardRef,
+  type OptimizerHistory,
+} from './nnRef.ts';
+
+export interface CpuAnalyticCollider {
+  type: 'plane' | 'sphere' | 'capsule' | 'box';
+  enabled: boolean;
+  friction: number;
+  // Current & previous pose parameters
+  p0: [number, number, number]; // plane normal / sphere center / capsule a / box center
+  p1: [number, number, number]; // capsule b / box halfExtents / [offset, 0, 0]
+  prevP0: [number, number, number];
+  prevP1: [number, number, number];
+  quat: [number, number, number, number];
+  prevQuat: [number, number, number, number];
+  radius: number;
+}
+
+export interface CpuSceneState {
+  numVertices: number;
+  numGroups: number;
+  positions: Float32Array;
+  velocities: Float32Array;
+  prevVelocities: Float32Array;
+  masses: Float32Array;
+  pinned: Uint8Array;
+  pinTargets: Float32Array;
+  externalForces: Float32Array;
+  groupIds: Uint32Array;
+  dampingRates: Float32Array; // per vertex
+  frictionCoefs: Float32Array; // per vertex
+  graph: CSRGraph;
+  // Cloth elements
+  faces: Uint32Array;
+  dmInv: Float32Array;
+  faceArea: Float32Array;
+  faceMu: Float32Array;
+  faceBulk: Float32Array;
+  faceSlope: Float32Array;
+  hinges: Uint32Array;
+  hingeWeight: Float32Array;
+  hingeRestAngle: Float32Array;
+  // Tet elements
+  tets: Uint32Array;
+  tetDmInv: Float32Array;
+  tetEffVolume: Float32Array; // volume * stiffnessScale
+  tetMu: Float32Array;
+  tetLam: Float32Array;
+  // Springs & stitches
+  springs: Array<{ v: number; tx: number; ty: number; tz: number; k: number }>;
+  stitches: Array<{ i: number; j: number; k: number; r: number; stiffness: number }>;
+  colliders: CpuAnalyticCollider[];
+  history: OptimizerHistory;
+}
+
+export interface CpuStepConfig {
+  dt: number;
+  gravity: readonly [number, number, number];
+  iterations: number;
+  initialization: 'adaptive' | 'inertial' | 'gravity';
+  bodyContactRadius: number;
+  bodyContactStiffness: number;
+  frictionEps: number;
+}
+
+function quatConj(q: readonly [number, number, number, number]): [number, number, number, number] {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+function quatRotate(
+  q: readonly [number, number, number, number],
+  vx: number,
+  vy: number,
+  vz: number,
+): [number, number, number] {
+  const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  return [
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+function evalAnalyticColliderSDF(
+  c: CpuAnalyticCollider,
+  px: number,
+  py: number,
+  pz: number,
+): { gap: number; nx: number; ny: number; nz: number; dispX: number; dispY: number; dispZ: number } {
+  if (c.type === 'plane') {
+    const nx = c.p0[0], ny = c.p0[1], nz = c.p0[2];
+    const gap = px * nx + py * ny + pz * nz - c.p1[0];
+    const dOff = c.p1[0] - c.prevP1[0];
+    return { gap, nx, ny, nz, dispX: nx * dOff, dispY: ny * dOff, dispZ: nz * dOff };
+  }
+  if (c.type === 'sphere') {
+    const dx = px - c.p0[0], dy = py - c.p0[1], dz = pz - c.p0[2];
+    const len = Math.hypot(dx, dy, dz);
+    const nx = len > 1e-7 ? dx / len : 0;
+    const ny = len > 1e-7 ? dy / len : 1;
+    const nz = len > 1e-7 ? dz / len : 0;
+    const gap = len - c.radius;
+    // Surface point in current local frame -> previous world frame for rotational + translational motion
+    const [lx, ly, lz] = quatRotate(quatConj(c.quat), nx * c.radius, ny * c.radius, nz * c.radius);
+    const [prevRx, prevRy, prevRz] = quatRotate(c.prevQuat, lx, ly, lz);
+    const dispX = (c.p0[0] + nx * c.radius) - (c.prevP0[0] + prevRx);
+    const dispY = (c.p0[1] + ny * c.radius) - (c.prevP0[1] + prevRy);
+    const dispZ = (c.p0[2] + nz * c.radius) - (c.prevP0[2] + prevRz);
+    return { gap, nx, ny, nz, dispX, dispY, dispZ };
+  }
+  if (c.type === 'capsule') {
+    const abx = c.p1[0] - c.p0[0], aby = c.p1[1] - c.p0[1], abz = c.p1[2] - c.p0[2];
+    const abLenSq = abx * abx + aby * aby + abz * abz;
+    let t = 0;
+    if (abLenSq > 1e-12) {
+      t = Math.max(0, Math.min(1, ((px - c.p0[0]) * abx + (py - c.p0[1]) * aby + (pz - c.p0[2]) * abz) / abLenSq));
+    }
+    const cx = c.p0[0] + t * abx, cy = c.p0[1] + t * aby, cz = c.p0[2] + t * abz;
+    const prevCx = c.prevP0[0] + t * (c.prevP1[0] - c.prevP0[0]);
+    const prevCy = c.prevP0[1] + t * (c.prevP1[1] - c.prevP0[1]);
+    const prevCz = c.prevP0[2] + t * (c.prevP1[2] - c.prevP0[2]);
+    const dx = px - cx, dy = py - cy, dz = pz - cz;
+    const len = Math.hypot(dx, dy, dz);
+    const nx = len > 1e-7 ? dx / len : 0;
+    const ny = len > 1e-7 ? dy / len : 1;
+    const nz = len > 1e-7 ? dz / len : 0;
+    return { gap: len - c.radius, nx, ny, nz, dispX: cx - prevCx, dispY: cy - prevCy, dispZ: cz - prevCz };
+  }
+  // Oriented box
+  const [lx, ly, lz] = quatRotate(quatConj(c.quat), px - c.p0[0], py - c.p0[1], pz - c.p0[2]);
+  const hx = c.p1[0], hy = c.p1[1], hz = c.p1[2];
+  const qx = Math.abs(lx) - hx, qy = Math.abs(ly) - hy, qz = Math.abs(lz) - hz;
+  let gap: number;
+  let lnx = 0, lny = 0, lnz = 0;
+  let clx = Math.max(-hx, Math.min(hx, lx));
+  let cly = Math.max(-hy, Math.min(hy, ly));
+  let clz = Math.max(-hz, Math.min(hz, lz));
+
+  if (qx > 0 || qy > 0 || qz > 0) {
+    const ox = Math.max(qx, 0), oy = Math.max(qy, 0), oz = Math.max(qz, 0);
+    gap = Math.hypot(ox, oy, oz);
+    const inv = gap > 1e-7 ? 1 / gap : 0;
+    lnx = (lx < 0 ? -ox : ox) * inv;
+    lny = (ly < 0 ? -oy : oy) * inv;
+    lnz = (lz < 0 ? -oz : oz) * inv;
+  } else {
+    if (qx >= qy && qx >= qz) {
+      gap = qx;
+      lnx = lx < 0 ? -1 : 1;
+      clx = lx < 0 ? -hx : hx;
+    } else if (qy >= qz) {
+      gap = qy;
+      lny = ly < 0 ? -1 : 1;
+      cly = ly < 0 ? -hy : hy;
+    } else {
+      gap = qz;
+      lnz = lz < 0 ? -1 : 1;
+      clz = lz < 0 ? -hz : hz;
+    }
+  }
+  const [nx, ny, nz] = quatRotate(c.quat, lnx, lny, lnz);
+  const [curWx, curWy, curWz] = quatRotate(c.quat, clx, cly, clz);
+  const [prevWx, prevWy, prevWz] = quatRotate(c.prevQuat, clx, cly, clz);
+  return {
+    gap,
+    nx,
+    ny,
+    nz,
+    dispX: (c.p0[0] + curWx) - (c.prevP0[0] + prevWx),
+    dispY: (c.p0[1] + curWy) - (c.prevP0[1] + prevWy),
+    dispZ: (c.p0[2] + curWz) - (c.prevP0[2] + prevWz),
+  };
+}
+
+/**
+ * Execute one exact NeDO implicit Euler substep on CPU (matches GPU solver equations).
+ */
+export function stepCpuReference(
+  state: CpuSceneState,
+  weights: ParsedNedoWeights,
+  cfg: CpuStepConfig,
+): { gradRms: Float32Array; logScale: Float32Array } {
+  const N = state.numVertices;
+  const dt = cfg.dt;
+  const invDt2 = 1.0 / (dt * dt);
+  const [gx, gy, gz] = cfg.gravity;
+  const gMag = Math.hypot(gx, gy, gz);
+  const gHatX = gMag > 0 ? gx / gMag : 0;
+  const gHatY = gMag > 0 ? gy / gMag : -1;
+  const gHatZ = gMag > 0 ? gz / gMag : 0;
+  const frictionSmooth = cfg.frictionEps * dt;
+
+  // 1. Predict inertial & adaptive initial candidate
+  const inertial = new Float32Array(N * 3);
+  const candidate = new Float32Array(N * 3);
+
+  for (let i = 0; i < N; i++) {
+    const o = i * 3;
+    if (state.pinned[i]) {
+      inertial[o] = state.pinTargets[o];
+      inertial[o + 1] = state.pinTargets[o + 1];
+      inertial[o + 2] = state.pinTargets[o + 2];
+      candidate[o] = state.pinTargets[o];
+      candidate[o + 1] = state.pinTargets[o + 1];
+      candidate[o + 2] = state.pinTargets[o + 2];
+      continue;
+    }
+    const damp = state.dampingRates[i] > 0 ? Math.exp(-state.dampingRates[i] * dt) : 1.0;
+    const vs = dt * damp;
+    const vx = state.velocities[o], vy = state.velocities[o + 1], vz = state.velocities[o + 2];
+    const ix = state.positions[o] + vs * vx;
+    const iy = state.positions[o + 1] + vs * vy;
+    const iz = state.positions[o + 2] + vs * vz;
+    inertial[o] = ix;
+    inertial[o + 1] = iy;
+    inertial[o + 2] = iz;
+
+    if (cfg.initialization === 'inertial' || gMag === 0) {
+      candidate[o] = ix;
+      candidate[o + 1] = iy;
+      candidate[o + 2] = iz;
+    } else if (cfg.initialization === 'gravity') {
+      candidate[o] = ix + gx * dt * dt;
+      candidate[o + 1] = iy + gy * dt * dt;
+      candidate[o + 2] = iz + gz * dt * dt;
+    } else {
+      // Adaptive VBD init generalized to arbitrary 3D gravity vector
+      const dvx = vx - state.prevVelocities[o];
+      const dvy = vy - state.prevVelocities[o + 1];
+      const dvz = vz - state.prevVelocities[o + 2];
+      const aProj = (dvx * gHatX + dvy * gHatY + dvz * gHatZ) / dt;
+      const scale = Math.max(0, Math.min(1, aProj / gMag));
+      candidate[o] = ix + scale * gx * dt * dt;
+      candidate[o + 1] = iy + scale * gy * dt * dt;
+      candidate[o + 2] = iz + scale * gz * dt * dt;
+    }
+  }
+
+  // 2. Iterative NeDO optimization loop
+  const grad = new Float32Array(N * 3);
+  let lastGradRms: Float32Array = new Float32Array(state.numGroups);
+
+  for (let iter = 0; iter < cfg.iterations; iter++) {
+    grad.fill(0);
+
+    // Vertex terms: inertia + gravity + external forces + analytic colliders
+    for (let i = 0; i < N; i++) {
+      const o = i * 3;
+      const m = state.masses[i];
+      const mInvDt2 = m * invDt2;
+      let totalX = mInvDt2 * (candidate[o] - inertial[o]) - m * gx - state.externalForces[o];
+      let totalY = mInvDt2 * (candidate[o + 1] - inertial[o + 1]) - m * gy - state.externalForces[o + 1];
+      let totalZ = mInvDt2 * (candidate[o + 2] - inertial[o + 2]) - m * gz - state.externalForces[o + 2];
+
+      if (cfg.bodyContactStiffness > 0) {
+        for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+          const col = state.colliders[cIdx];
+          if (!col.enabled) continue;
+          const sdf = evalAnalyticColliderSDF(col, candidate[o], candidate[o + 1], candidate[o + 2]);
+          const { load } = evalContactPotential(sdf.gap, cfg.bodyContactRadius, cfg.bodyContactStiffness);
+          if (load > 0) {
+            totalX -= load * sdf.nx;
+            totalY -= load * sdf.ny;
+            totalZ -= load * sdf.nz;
+            const muF = Math.min(state.frictionCoefs[i], col.friction);
+            if (muF > 0) {
+              const relX = candidate[o] - state.positions[o] - sdf.dispX;
+              const relY = candidate[o + 1] - state.positions[o + 1] - sdf.dispY;
+              const relZ = candidate[o + 2] - state.positions[o + 2] - sdf.dispZ;
+              const fr = evalFrictionWork(relX, relY, relZ, sdf.nx, sdf.ny, sdf.nz, muF * load, frictionSmooth);
+              totalX += fr.gx;
+              totalY += fr.gy;
+              totalZ += fr.gz;
+            }
+          }
+        }
+      }
+
+      grad[o] = totalX;
+      grad[o + 1] = totalY;
+      grad[o + 2] = totalZ;
+    }
+
+    // Cloth stretching
+    const numFaces = state.faces.length / 3;
+    for (let f = 0; f < numFaces; f++) {
+      evalTriangleStretching(
+        candidate,
+        state.faces[f * 3],
+        state.faces[f * 3 + 1],
+        state.faces[f * 3 + 2],
+        state.dmInv[f * 4],
+        state.dmInv[f * 4 + 1],
+        state.dmInv[f * 4 + 2],
+        state.dmInv[f * 4 + 3],
+        state.faceArea[f],
+        state.faceMu[f],
+        state.faceBulk[f],
+        state.faceSlope[f],
+        grad,
+      );
+    }
+
+    // Cloth bending
+    const numHinges = state.hinges.length / 4;
+    for (let h = 0; h < numHinges; h++) {
+      evalHingeBending(
+        candidate,
+        state.hinges[h * 4],
+        state.hinges[h * 4 + 1],
+        state.hinges[h * 4 + 2],
+        state.hinges[h * 4 + 3],
+        state.hingeWeight[h],
+        state.hingeRestAngle[h],
+        grad,
+      );
+    }
+
+    // Tetrahedral Stable Neo-Hookean
+    const numTets = state.tets.length / 4;
+    for (let t = 0; t < numTets; t++) {
+      evalTetStableNeoHookean(
+        candidate,
+        state.tets[t * 4],
+        state.tets[t * 4 + 1],
+        state.tets[t * 4 + 2],
+        state.tets[t * 4 + 3],
+        state.tetDmInv,
+        t * 9,
+        state.tetEffVolume[t],
+        state.tetMu[t],
+        state.tetLam[t],
+        grad,
+      );
+    }
+
+    // Springs & stitches
+    for (let s = 0; s < state.springs.length; s++) {
+      const sp = state.springs[s];
+      evalPointSpring(candidate, sp.v, sp.tx, sp.ty, sp.tz, sp.k, grad);
+    }
+    for (let s = 0; s < state.stitches.length; s++) {
+      const st = state.stitches[s];
+      evalStitchConstraint(candidate, st.i, st.j, st.k, st.r, st.stiffness, grad);
+    }
+
+    // NeDO neural optimizer forward
+    const nnOut = nedoForwardRef(
+      weights.fp32,
+      grad,
+      state.history,
+      state.pinned,
+      state.graph,
+      state.groupIds,
+      state.numGroups,
+    );
+    lastGradRms = nnOut.groupGradRms;
+
+    // Apply proposed update + enforce pins + record accepted displacement in history
+    for (let i = 0; i < N; i++) {
+      const o = i * 3;
+      const prevX = candidate[o], prevY = candidate[o + 1], prevZ = candidate[o + 2];
+      let nextX: number, nextY: number, nextZ: number;
+      if (state.pinned[i]) {
+        nextX = state.pinTargets[o];
+        nextY = state.pinTargets[o + 1];
+        nextZ = state.pinTargets[o + 2];
+      } else {
+        nextX = prevX + nnOut.update[o];
+        nextY = prevY + nnOut.update[o + 1];
+        nextZ = prevZ + nnOut.update[o + 2];
+      }
+      candidate[o] = nextX;
+      candidate[o + 1] = nextY;
+      candidate[o + 2] = nextZ;
+      state.history.lastGradient[o] = nnOut.rawGradient[o];
+      state.history.lastGradient[o + 1] = nnOut.rawGradient[o + 1];
+      state.history.lastGradient[o + 2] = nnOut.rawGradient[o + 2];
+      state.history.lastUpdate[o] = nextX - prevX;
+      state.history.lastUpdate[o + 1] = nextY - prevY;
+      state.history.lastUpdate[o + 2] = nextZ - prevZ;
+    }
+    state.history.logScale.set(nnOut.nextLogScale);
+  }
+
+  // 3. Finalize step
+  const invDt = 1.0 / dt;
+  for (let i = 0; i < N * 3; i++) {
+    state.prevVelocities[i] = state.velocities[i];
+    state.velocities[i] = (candidate[i] - state.positions[i]) * invDt;
+    state.positions[i] = candidate[i];
+  }
+
+  return { gradRms: lastGradRms, logScale: state.history.logScale.slice() };
+}
+
+export { computeLameParameters, computeStretchingCoefficients, createInitialHistory };
