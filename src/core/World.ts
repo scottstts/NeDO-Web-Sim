@@ -1,0 +1,1787 @@
+/**
+ * Public `World`, `ClothBody`, `SoftBody`, `Collider`, and `createWorld` implementation.
+ * Renderer-independent, zero DOM dependency, SI units, explicit resource ownership.
+ */
+
+import {
+  ClothPresets,
+  ConfigValidationError,
+  SoftBodyPresets,
+  type ClothBody,
+  type ClothDescriptor,
+  type ClothMaterial,
+  type Collider,
+  type ColliderDescriptor,
+  type ContactOptions,
+  type DeformableBody,
+  type GPUBufferViewSlice,
+  type GrabHandle,
+  type QuatTuple,
+  type SoftBody,
+  type SoftBodyDescriptor,
+  type SoftBodyMaterial,
+  type SpringDescriptor,
+  type SpringHandle,
+  type StitchDescriptor,
+  type StitchHandle,
+  type Vec3Tuple,
+  type World,
+  type WorldDiagnostics,
+  type WorldEvents,
+  type WorldOptions,
+  type WorldStats,
+} from './types.ts';
+import { resolveWeights, type ParsedNedoWeights } from './weights.ts';
+import { loadDefaultWeights } from '../weights/index.ts';
+import {
+  buildClothTopology,
+  buildMeshGraphCSR,
+  buildTetTopology,
+  type ClothTopologyData,
+  type TetTopologyData,
+} from './mesh/topology.ts';
+import { validateClothMaterial, validateSoftBodyMaterial } from './mesh/validate.ts';
+import {
+  computeLameParameters,
+  computeStretchingCoefficients,
+  createInitialHistory,
+  stepCpuReference,
+  type CpuAnalyticCollider,
+  type CpuSceneState,
+} from './cpu/CpuReferenceBackend.ts';
+import { requestInternalWebGPUDevice } from './gpu/deviceUtils.ts';
+import { buildFlatBvh } from './gpu/bvhBuilder.ts';
+import {
+  GpuSolverBackend,
+  type GpuStepUniforms,
+  type GpuTriMeshColliderResource,
+  type PackedWorldData,
+} from './gpu/GpuSolverBackend.ts';
+
+const _f32Bits = new Float32Array(1);
+const _u32Bits = new Uint32Array(_f32Bits.buffer);
+function u32AsF32(u: number): number {
+  _u32Bits[0] = u >>> 0;
+  return _f32Bits[0];
+}
+
+function normalizeQuat(q?: QuatTuple): [number, number, number, number] {
+  if (!q) return [0, 0, 0, 1];
+  const len = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (!(len > 1e-12)) return [0, 0, 0, 1];
+  return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+}
+
+function normalizeVec3(v: Vec3Tuple): [number, number, number] {
+  const len = Math.hypot(v[0], v[1], v[2]);
+  if (!(len > 1e-12)) throw new ConfigValidationError(`Expected non-zero normal vector, got [${v.join(', ')}].`);
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+interface InternalBodyRecord {
+  id: number;
+  kind: 'cloth' | 'softbody';
+  label?: string;
+  solverGroup: number;
+  userSolverGroup?: number;
+  vertexCount: number;
+  vertOffset: number;
+  tetOffset: number;
+  disposed: boolean;
+  restPositions: Float32Array;
+  positions: Float32Array;
+  velocities: Float32Array;
+  masses: Float32Array;
+  pinned: Uint8Array;
+  pinTargets: Float32Array;
+  extForces: Float32Array;
+  clothTopo?: ClothTopologyData;
+  clothMat?: ClothMaterial;
+  tetTopo?: TetTopologyData;
+  tetMat?: SoftBodyMaterial;
+  tetDensity?: Float32Array;
+  tetStiffnessScale?: Float32Array;
+}
+
+interface InternalAnalyticCollider {
+  id: number;
+  type: 'plane' | 'sphere' | 'capsule' | 'box';
+  label?: string;
+  enabled: boolean;
+  friction: number;
+  p0: [number, number, number];
+  p1: [number, number, number];
+  prevP0: [number, number, number];
+  prevP1: [number, number, number];
+  quat: [number, number, number, number];
+  prevQuat: [number, number, number, number];
+  radius: number;
+  // Base capsule endpoints in local frame for setTransform
+  baseCapA?: [number, number, number];
+  baseCapB?: [number, number, number];
+}
+
+interface InternalSpring {
+  id: number;
+  body: InternalBodyRecord;
+  localVert: number;
+  target: [number, number, number];
+  stiffness: number;
+  enabled: boolean;
+}
+
+interface InternalStitch {
+  id: number;
+  bodyA: InternalBodyRecord;
+  localA: number;
+  bodyB: InternalBodyRecord;
+  localB0: number;
+  localB1: number;
+  ratio: number;
+  stiffness: number;
+  enabled: boolean;
+}
+
+const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
+  dat: true,
+  datGamma: 0.85,
+  selfContact: true,
+  queryRadius: 0.01,
+  clothContactRadius: 0.002,
+  clothContactStiffness: 1000.0,
+  bodyContactRadius: 0.002,
+  bodyContactStiffness: 1000.0,
+  frictionEps: 0.01,
+  edgeEps: 1e-5,
+  filterRings: 2,
+  vtPairCapacity: 65_536,
+  eePairCapacity: 131_072,
+};
+
+export class NedoWorld implements World {
+  readonly device: GPUDevice | null;
+  readonly backend: 'webgpu' | 'cpu-ref';
+  readonly precision: 'fp32' | 'f16';
+  readonly fixedDt: number;
+
+  private readonly ownsDevice: boolean;
+  private readonly weights: ParsedNedoWeights;
+  private readonly gpu: GpuSolverBackend | null;
+
+  private _simTime = 0;
+  private _stepCount = 0;
+  private _accumulator = 0;
+  private _isDisposed = false;
+  private _lastSubstepCount = 0;
+  private _lastEncodeMs = 0;
+  private _contactOverflowCount = 0;
+
+  private gravity: [number, number, number];
+  private maxSubsteps: number;
+  private overloadPolicy: 'drop' | 'slowdown';
+  private solverIterations: number;
+  private initialization: 'adaptive' | 'inertial' | 'gravity';
+  private contact: Required<ContactOptions>;
+
+  private nextId = 1;
+  private bodies: InternalBodyRecord[] = [];
+  private bodyHandleMap = new WeakMap<DeformableBody, InternalBodyRecord>();
+  private analyticColliders: InternalAnalyticCollider[] = [];
+  private triMeshColliders = new Map<number, GpuTriMeshColliderResource>();
+  private springs: InternalSpring[] = [];
+  private stitches: InternalStitch[] = [];
+
+  private topologyDirty = false;
+  private vertexStateDirty = false;
+  private materialDirty = false;
+  private collidersDirty = false;
+  private constraintsDirty = false;
+
+  // CPU mirror state (used when backend === 'cpu-ref')
+  private cpuState: CpuSceneState | null = null;
+  private lastCpuGradRms: number[] = [];
+  private lastCpuLogScale: [number, number, number][] = [];
+
+  // Reusable packed CPU upload staging arrays (zero per-frame alloc)
+  private analyticScratch = new Float32Array(16 * 28);
+  private springScratch = new Float32Array(64 * 8);
+  private stitchScratch = new Float32Array(64 * 8);
+  private packedVertCount = 0;
+  private packedNumGroups = 1;
+  private packedClothFaceCount = 0;
+  private packedHingeCount = 0;
+  private packedTetCount = 0;
+
+  private listeners = new Map<keyof WorldEvents, Set<(payload: unknown) => void>>();
+
+  constructor(
+    device: GPUDevice | null,
+    ownsDevice: boolean,
+    backend: 'webgpu' | 'cpu-ref',
+    precision: 'fp32' | 'f16',
+    weights: ParsedNedoWeights,
+    options: WorldOptions,
+  ) {
+    this.device = device;
+    this.ownsDevice = ownsDevice;
+    this.backend = backend;
+    this.precision = precision;
+    this.weights = weights;
+
+    this.fixedDt = options.fixedDt ?? 1 / 300;
+    this.maxSubsteps = options.maxSubsteps ?? 6;
+    this.overloadPolicy = options.overloadPolicy ?? 'drop';
+    this.solverIterations = options.solverIterations ?? 5;
+    this.initialization = options.initialization ?? 'adaptive';
+    this.gravity = options.gravity ? [options.gravity[0], options.gravity[1], options.gravity[2]] : [0, -9.81, 0];
+    this.contact = { ...RESOLVED_CONTACT_DEFAULTS, ...(options.contact ?? {}) };
+
+    if (!(this.fixedDt > 0) || !Number.isFinite(this.fixedDt)) {
+      throw new ConfigValidationError(`fixedDt must be finite and > 0 (got ${this.fixedDt}).`);
+    }
+    if (this.solverIterations < 1 || this.solverIterations > 100) {
+      throw new ConfigValidationError(`solverIterations must be in [1, 100] (got ${this.solverIterations}).`);
+    }
+    if (this.maxSubsteps < 1) {
+      throw new ConfigValidationError(`maxSubsteps must be >= 1 (got ${this.maxSubsteps}).`);
+    }
+
+    this.gpu = backend === 'webgpu' && device ? new GpuSolverBackend(device, weights, precision) : null;
+
+    if (device) {
+      device.lost.then((info) => {
+        if (!this._isDisposed) {
+          this.emit('deviceLost', {
+            reason: info.reason ?? 'unknown',
+            message: info.message || 'WebGPU device lost.',
+          });
+        }
+      });
+    }
+  }
+
+  get simTime(): number { return this._simTime; }
+  get stepCount(): number { return this._stepCount; }
+  get isDisposed(): boolean { return this._isDisposed; }
+
+  /** Internal accessor for renderer adapters (`nedo-web-sim/three`, `nedo-web-sim/webgl`). */
+  get _gpuBackend(): GpuSolverBackend | null {
+    return this.gpu;
+  }
+
+  /** Internal helper to resolve a body's current global vertex/tet offsets (ensuring topology is built). */
+  _getBodyOffsets(body: DeformableBody): { vertOffset: number; tetOffset: number; vertexCount: number; tetCount: number } {
+    this.ensureTopologyBuilt();
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec || rec.disposed) throw new ConfigValidationError('Body does not belong to this World or was disposed.');
+    return {
+      vertOffset: rec.vertOffset,
+      tetOffset: rec.tetOffset,
+      vertexCount: rec.vertexCount,
+      tetCount: rec.tetTopo?.numTets ?? 0,
+    };
+  }
+
+  private assertNotDisposed(): void {
+    if (this._isDisposed) {
+      throw new ConfigValidationError('Cannot operate on a disposed World.');
+    }
+  }
+
+  on<K extends keyof WorldEvents>(event: K, listener: (payload: WorldEvents[K]) => void): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    const fn = listener as (payload: unknown) => void;
+    set.add(fn);
+    return () => set!.delete(fn);
+  }
+
+  private emit<K extends keyof WorldEvents>(event: K, payload: WorldEvents[K]): void {
+    const set = this.listeners.get(event);
+    if (!set) return;
+    for (const cb of set) cb(payload);
+  }
+
+  setGravity(gravity: Vec3Tuple): void {
+    this.assertNotDisposed();
+    this.gravity[0] = gravity[0];
+    this.gravity[1] = gravity[1];
+    this.gravity[2] = gravity[2];
+  }
+
+  setSolverIterations(iterations: number): void {
+    this.assertNotDisposed();
+    if (!Number.isInteger(iterations) || iterations < 1 || iterations > 100) {
+      throw new ConfigValidationError(`solverIterations must be an integer in [1, 100] (got ${iterations}).`);
+    }
+    this.solverIterations = iterations;
+  }
+
+  // ── Body Creation ───────────────────────────────────────────────────────
+
+  addCloth(desc: ClothDescriptor): ClothBody {
+    this.assertNotDisposed();
+    const mat: ClothMaterial = {
+      ...ClothPresets.cotton,
+      ...(desc.material ?? {}),
+    };
+    validateClothMaterial(mat);
+
+    const topo = buildClothTopology(desc.positions, desc.triangles, desc.preserveRestCurvature ?? false);
+    const N = topo.numVertices;
+    const rest = new Float32Array(desc.positions);
+    const initPos = desc.initialPositions ? new Float32Array(desc.initialPositions) : new Float32Array(rest);
+    const initVel = desc.initialVelocities ? new Float32Array(desc.initialVelocities) : new Float32Array(N * 3);
+    if (initPos.length !== N * 3 || initVel.length !== N * 3) {
+      throw new ConfigValidationError('initialPositions/initialVelocities length must equal vertexCount * 3.');
+    }
+
+    const masses = new Float32Array(N);
+    for (let i = 0; i < N; i++) masses[i] = topo.vertexArea[i] * mat.density;
+
+    const pinned = new Uint8Array(N);
+    const pinTargets = new Float32Array(initPos);
+    if (desc.pinnedVertices) {
+      for (let k = 0; k < desc.pinnedVertices.length; k++) {
+        const idx = desc.pinnedVertices[k];
+        if (idx >= N) throw new ConfigValidationError(`Pinned vertex index ${idx} out of bounds (< ${N}).`);
+        pinned[idx] = 1;
+      }
+    }
+
+    const rec: InternalBodyRecord = {
+      id: this.nextId++,
+      kind: 'cloth',
+      label: desc.label,
+      solverGroup: 0,
+      userSolverGroup: desc.solverGroup,
+      vertexCount: N,
+      vertOffset: 0,
+      tetOffset: 0,
+      disposed: false,
+      restPositions: rest,
+      positions: initPos,
+      velocities: initVel,
+      masses,
+      pinned,
+      pinTargets,
+      extForces: new Float32Array(N * 3),
+      clothTopo: topo,
+      clothMat: mat,
+    };
+
+    this.bodies.push(rec);
+    this.topologyDirty = true;
+
+    const handle = this.createBodyHandle(rec) as ClothBody;
+    this.bodyHandleMap.set(handle, rec);
+    return handle;
+  }
+
+  addSoftBody(desc: SoftBodyDescriptor): SoftBody {
+    this.assertNotDisposed();
+    const mat: SoftBodyMaterial = {
+      ...SoftBodyPresets.rubber,
+      ...(desc.material ?? {}),
+    };
+    validateSoftBodyMaterial(mat);
+
+    const topo = buildTetTopology(desc.positions, desc.tetrahedra, desc.fixInvertedRestTets ?? false);
+    const N = topo.numVertices;
+    const rest = new Float32Array(desc.positions);
+    const initPos = desc.initialPositions ? new Float32Array(desc.initialPositions) : new Float32Array(rest);
+    const initVel = desc.initialVelocities ? new Float32Array(desc.initialVelocities) : new Float32Array(N * 3);
+    if (initPos.length !== N * 3 || initVel.length !== N * 3) {
+      throw new ConfigValidationError('initialPositions/initialVelocities length must equal vertexCount * 3.');
+    }
+
+    const masses = new Float32Array(N);
+    if (desc.tetDensity) {
+      if (desc.tetDensity.length !== topo.numTets) {
+        throw new ConfigValidationError(`tetDensity length (${desc.tetDensity.length}) must equal tetCount (${topo.numTets}).`);
+      }
+      for (let t = 0; t < topo.numTets; t++) {
+        const tm = topo.tetVolume[t] * desc.tetDensity[t] * 0.25;
+        masses[topo.tets[t * 4]] += tm;
+        masses[topo.tets[t * 4 + 1]] += tm;
+        masses[topo.tets[t * 4 + 2]] += tm;
+        masses[topo.tets[t * 4 + 3]] += tm;
+      }
+    } else {
+      for (let i = 0; i < N; i++) masses[i] = topo.vertexVolume[i] * mat.density;
+    }
+
+    if (desc.tetStiffnessScale && desc.tetStiffnessScale.length !== topo.numTets) {
+      throw new ConfigValidationError(
+        `tetStiffnessScale length (${desc.tetStiffnessScale.length}) must equal tetCount (${topo.numTets}).`,
+      );
+    }
+
+    const pinned = new Uint8Array(N);
+    const pinTargets = new Float32Array(initPos);
+    if (desc.pinnedVertices) {
+      for (let k = 0; k < desc.pinnedVertices.length; k++) {
+        const idx = desc.pinnedVertices[k];
+        if (idx >= N) throw new ConfigValidationError(`Pinned vertex index ${idx} out of bounds (< ${N}).`);
+        pinned[idx] = 1;
+      }
+    }
+
+    const rec: InternalBodyRecord = {
+      id: this.nextId++,
+      kind: 'softbody',
+      label: desc.label,
+      solverGroup: 0,
+      userSolverGroup: desc.solverGroup,
+      vertexCount: N,
+      vertOffset: 0,
+      tetOffset: 0,
+      disposed: false,
+      restPositions: rest,
+      positions: initPos,
+      velocities: initVel,
+      masses,
+      pinned,
+      pinTargets,
+      extForces: new Float32Array(N * 3),
+      tetTopo: topo,
+      tetMat: mat,
+      tetDensity: desc.tetDensity ? new Float32Array(desc.tetDensity) : undefined,
+      tetStiffnessScale: desc.tetStiffnessScale ? new Float32Array(desc.tetStiffnessScale) : undefined,
+    };
+
+    this.bodies.push(rec);
+    this.topologyDirty = true;
+
+    const handle = this.createBodyHandle(rec) as SoftBody;
+    this.bodyHandleMap.set(handle, rec);
+    return handle;
+  }
+
+  private createBodyHandle(rec: InternalBodyRecord): ClothBody | SoftBody {
+    const world = this;
+    const base: DeformableBody = {
+      id: rec.id,
+      kind: rec.kind,
+      label: rec.label,
+      vertexCount: rec.vertexCount,
+      get solverGroup() { return rec.solverGroup; },
+      get isDisposed() { return rec.disposed || world._isDisposed; },
+
+      pinVertex(vertexIndex: number, target?: Vec3Tuple) {
+        if (rec.disposed) return;
+        if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
+          throw new ConfigValidationError(`pinVertex index ${vertexIndex} out of bounds (< ${rec.vertexCount}).`);
+        }
+        rec.pinned[vertexIndex] = 1;
+        if (target) {
+          rec.pinTargets[vertexIndex * 3] = target[0];
+          rec.pinTargets[vertexIndex * 3 + 1] = target[1];
+          rec.pinTargets[vertexIndex * 3 + 2] = target[2];
+        } else {
+          rec.pinTargets[vertexIndex * 3] = rec.positions[vertexIndex * 3];
+          rec.pinTargets[vertexIndex * 3 + 1] = rec.positions[vertexIndex * 3 + 1];
+          rec.pinTargets[vertexIndex * 3 + 2] = rec.positions[vertexIndex * 3 + 2];
+        }
+        world.vertexStateDirty = true;
+      },
+
+      unpinVertex(vertexIndex: number) {
+        if (rec.disposed) return;
+        if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
+        rec.pinned[vertexIndex] = 0;
+        world.vertexStateDirty = true;
+      },
+
+      setPinTargets(indices: Uint32Array | number[], targets: Float32Array) {
+        if (rec.disposed) return;
+        for (let k = 0; k < indices.length; k++) {
+          const v = indices[k];
+          if (v >= rec.vertexCount) continue;
+          rec.pinned[v] = 1;
+          rec.pinTargets[v * 3] = targets[k * 3];
+          rec.pinTargets[v * 3 + 1] = targets[k * 3 + 1];
+          rec.pinTargets[v * 3 + 2] = targets[k * 3 + 2];
+        }
+        world.vertexStateDirty = true;
+      },
+
+      applyForce(force: Vec3Tuple, vertexIndex?: number) {
+        if (rec.disposed) return;
+        if (vertexIndex !== undefined) {
+          if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
+            throw new ConfigValidationError(`applyForce vertexIndex ${vertexIndex} out of bounds.`);
+          }
+          rec.extForces[vertexIndex * 3] += force[0];
+          rec.extForces[vertexIndex * 3 + 1] += force[1];
+          rec.extForces[vertexIndex * 3 + 2] += force[2];
+        } else {
+          let totalMass = 0;
+          for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
+          const invM = totalMass > 0 ? 1 / totalMass : 1 / rec.vertexCount;
+          for (let i = 0; i < rec.vertexCount; i++) {
+            const w = rec.masses[i] * invM;
+            rec.extForces[i * 3] += force[0] * w;
+            rec.extForces[i * 3 + 1] += force[1] * w;
+            rec.extForces[i * 3 + 2] += force[2] * w;
+          }
+        }
+        world.vertexStateDirty = true;
+      },
+
+      applyImpulse(impulse: Vec3Tuple, vertexIndex?: number) {
+        if (rec.disposed) return;
+        if (vertexIndex !== undefined) {
+          if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
+            throw new ConfigValidationError(`applyImpulse vertexIndex ${vertexIndex} out of bounds.`);
+          }
+          const invM = 1.0 / Math.max(rec.masses[vertexIndex], 1e-12);
+          rec.velocities[vertexIndex * 3] += impulse[0] * invM;
+          rec.velocities[vertexIndex * 3 + 1] += impulse[1] * invM;
+          rec.velocities[vertexIndex * 3 + 2] += impulse[2] * invM;
+        } else {
+          let totalMass = 0;
+          for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
+          const invM = 1.0 / Math.max(totalMass, 1e-12);
+          const dvx = impulse[0] * invM;
+          const dvy = impulse[1] * invM;
+          const dvz = impulse[2] * invM;
+          for (let i = 0; i < rec.vertexCount; i++) {
+            if (rec.pinned[i]) continue;
+            rec.velocities[i * 3] += dvx;
+            rec.velocities[i * 3 + 1] += dvy;
+            rec.velocities[i * 3 + 2] += dvz;
+          }
+        }
+        // Note: on GPU, sync current velocities cleanly via topology/state upload
+        if (world.gpu && !world.topologyDirty && world.gpu.hasTopology) {
+          const vel4 = new Float32Array(rec.vertexCount * 4);
+          for (let i = 0; i < rec.vertexCount; i++) {
+            vel4[i * 4] = rec.velocities[i * 3];
+            vel4[i * 4 + 1] = rec.velocities[i * 3 + 1];
+            vel4[i * 4 + 2] = rec.velocities[i * 3 + 2];
+          }
+          world.device!.queue.writeBuffer(
+            (world.gpu as unknown as { res: { velCurr: GPUBuffer } }).res.velCurr,
+            rec.vertOffset * 16,
+            vel4,
+          );
+        } else if (world.cpuState) {
+          world.cpuState.velocities.set(rec.velocities, rec.vertOffset * 3);
+        }
+      },
+
+      clearForces() {
+        rec.extForces.fill(0);
+        world.vertexStateDirty = true;
+      },
+
+      grab(vertexIndex: number, target: Vec3Tuple, stiffness = 500): GrabHandle {
+        const sp = world.addSpring({ body: base, vertexIndex, target, stiffness });
+        return {
+          id: sp.id,
+          setTarget: (t) => sp.setTarget(t),
+          setStiffness: (k) => sp.setStiffness(k),
+          release: () => sp.dispose(),
+        };
+      },
+
+      getPositionBufferView(): GPUBufferViewSlice {
+        world.ensureTopologyBuilt();
+        if (!world.gpu) throw new ConfigValidationError('GPU buffers are unavailable in cpu-ref backend.');
+        return world.gpu.getPositionBufferSlice(rec.vertOffset, rec.vertexCount);
+      },
+
+      getNormalBufferView(): GPUBufferViewSlice {
+        world.ensureTopologyBuilt();
+        if (!world.gpu) throw new ConfigValidationError('GPU buffers are unavailable in cpu-ref backend.');
+        return world.gpu.getNormalBufferSlice(rec.vertOffset, rec.vertexCount);
+      },
+
+      async readPositions(out?: Float32Array): Promise<Float32Array> {
+        world.ensureTopologyBuilt();
+        if (world.gpu) {
+          const res = await world.gpu.readBodyPositions(rec.vertOffset, rec.vertexCount, out);
+          rec.positions.set(res.subarray(0, rec.vertexCount * 3));
+          return res;
+        }
+        const dst = out && out.length >= rec.vertexCount * 3 ? out : new Float32Array(rec.vertexCount * 3);
+        if (world.cpuState) {
+          dst.set(world.cpuState.positions.subarray(rec.vertOffset * 3, (rec.vertOffset + rec.vertexCount) * 3));
+        } else {
+          dst.set(rec.positions);
+        }
+        return dst;
+      },
+
+      async readVelocities(out?: Float32Array): Promise<Float32Array> {
+        world.ensureTopologyBuilt();
+        if (world.gpu) {
+          const res = await world.gpu.readBodyVelocities(rec.vertOffset, rec.vertexCount, out);
+          rec.velocities.set(res.subarray(0, rec.vertexCount * 3));
+          return res;
+        }
+        const dst = out && out.length >= rec.vertexCount * 3 ? out : new Float32Array(rec.vertexCount * 3);
+        if (world.cpuState) {
+          dst.set(world.cpuState.velocities.subarray(rec.vertOffset * 3, (rec.vertOffset + rec.vertexCount) * 3));
+        } else {
+          dst.set(rec.velocities);
+        }
+        return dst;
+      },
+
+      reset(positions?: Float32Array, velocities?: Float32Array) {
+        if (rec.disposed) return;
+        rec.positions.set(positions ?? rec.restPositions);
+        if (velocities) rec.velocities.set(velocities);
+        else rec.velocities.fill(0);
+        rec.extForces.fill(0);
+        if (!world.topologyDirty && world.gpu && world.gpu.hasTopology) {
+          const pm = new Float32Array(rec.vertexCount * 4);
+          const v0 = new Float32Array(rec.vertexCount * 4);
+          const cp = new Float32Array(rec.vertexCount * 4);
+          const isSurf = rec.kind === 'cloth' ? null : new Uint8Array(rec.vertexCount);
+          if (isSurf && rec.tetTopo) {
+            for (let k = 0; k < rec.tetTopo.surfaceVertexIds.length; k++) {
+              isSurf[rec.tetTopo.surfaceVertexIds[k]] = 1;
+            }
+          }
+          for (let i = 0; i < rec.vertexCount; i++) {
+            pm[i * 4] = rec.positions[i * 3];
+            pm[i * 4 + 1] = rec.positions[i * 3 + 1];
+            pm[i * 4 + 2] = rec.positions[i * 3 + 2];
+            pm[i * 4 + 3] = rec.masses[i];
+            v0[i * 4] = rec.velocities[i * 3];
+            v0[i * 4 + 1] = rec.velocities[i * 3 + 1];
+            v0[i * 4 + 2] = rec.velocities[i * 3 + 2];
+            const surfBit = isSurf ? (isSurf[i] ? 0x80000000 : 0) : 0x80000000;
+            const flags = (surfBit | ((rec.solverGroup & 0x3fffffff) << 1) | (rec.pinned[i] ? 1 : 0)) >>> 0;
+            cp[i * 4] = rec.positions[i * 3];
+            cp[i * 4 + 1] = rec.positions[i * 3 + 1];
+            cp[i * 4 + 2] = rec.positions[i * 3 + 2];
+            cp[i * 4 + 3] = u32AsF32(flags);
+          }
+          const rawRes = (world.gpu as unknown as {
+            res: { posMass: GPUBuffer; velCurr: GPUBuffer; velPrev: GPUBuffer; candPin: GPUBuffer };
+          }).res;
+          world.device!.queue.writeBuffer(rawRes.posMass, rec.vertOffset * 16, pm);
+          world.device!.queue.writeBuffer(rawRes.velCurr, rec.vertOffset * 16, v0);
+          world.device!.queue.writeBuffer(rawRes.velPrev, rec.vertOffset * 16, v0);
+          world.device!.queue.writeBuffer(rawRes.candPin, rec.vertOffset * 16, cp);
+          world.gpu.resetHistoryForRange(rec.vertOffset, rec.vertexCount, rec.solverGroup);
+          const enc = world.device!.createCommandEncoder({ label: 'nedo-reset-export' });
+          world.gpu.encodeRenderExport(enc);
+          world.device!.queue.submit([enc.finish()]);
+        } else {
+          world.topologyDirty = true;
+        }
+      },
+    };
+
+    if (rec.kind === 'cloth') {
+      return Object.assign(base, {
+        kind: 'cloth' as const,
+        triangleCount: rec.clothTopo!.numFaces,
+        get material() { return rec.clothMat!; },
+        setMaterial(patch: Partial<ClothMaterial>) {
+          const next = { ...rec.clothMat!, ...patch };
+          validateClothMaterial(next);
+          const densityChanged = next.density !== rec.clothMat!.density;
+          rec.clothMat = next;
+          if (densityChanged) {
+            for (let i = 0; i < rec.vertexCount; i++) {
+              rec.masses[i] = rec.clothTopo!.vertexArea[i] * next.density;
+            }
+            world.topologyDirty = true;
+          } else {
+            world.materialDirty = true;
+          }
+        },
+      });
+    }
+
+    return Object.assign(base, {
+      kind: 'softbody' as const,
+      tetCount: rec.tetTopo!.numTets,
+      surfaceTriangleCount: rec.tetTopo!.numSurfaceFaces,
+      get material() { return rec.tetMat!; },
+      setMaterial(patch: Partial<SoftBodyMaterial>) {
+        const next = { ...rec.tetMat!, ...patch };
+        validateSoftBodyMaterial(next);
+        const densityChanged = next.density !== rec.tetMat!.density && !rec.tetDensity;
+        rec.tetMat = next;
+        if (densityChanged) {
+          for (let i = 0; i < rec.vertexCount; i++) {
+            rec.masses[i] = rec.tetTopo!.vertexVolume[i] * next.density;
+          }
+          world.topologyDirty = true;
+        } else {
+          world.materialDirty = true;
+        }
+      },
+    });
+  }
+
+  removeBody(body: DeformableBody): void {
+    this.assertNotDisposed();
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec || rec.disposed) return;
+    rec.disposed = true;
+    this.bodies = this.bodies.filter((b) => b !== rec);
+    this.springs = this.springs.filter((s) => s.body !== rec);
+    this.stitches = this.stitches.filter((s) => s.bodyA !== rec && s.bodyB !== rec);
+    this.topologyDirty = true;
+    this.constraintsDirty = true;
+  }
+
+  // ── Colliders ───────────────────────────────────────────────────────────
+
+  addCollider(desc: ColliderDescriptor): Collider {
+    this.assertNotDisposed();
+    const id = this.nextId++;
+    const friction = desc.friction ?? 0.6;
+    if (!Number.isFinite(friction) || friction < 0) {
+      throw new ConfigValidationError(`Collider friction must be finite and >= 0 (got ${friction}).`);
+    }
+
+    if (desc.type === 'trimesh') {
+      if (!this.gpu) {
+        throw new ConfigValidationError('trimesh BVH colliders require the WebGPU backend.');
+      }
+      const bvh = buildFlatBvh(desc.positions, desc.indices);
+      const initPos: [number, number, number] = desc.position ? [...desc.position] : [0, 0, 0];
+      const initQuat = normalizeQuat(desc.rotation);
+      const tm = this.gpu.addTriMeshCollider(
+        id,
+        bvh,
+        friction,
+        desc.maxQueryDist ?? 0.05,
+        initPos,
+        initQuat,
+      );
+      this.triMeshColliders.set(id, tm);
+      const triIndices = new Uint32Array(desc.indices);
+      return {
+        id,
+        type: 'trimesh',
+        label: desc.label,
+        setTransform(position: Vec3Tuple, rotation?: QuatTuple) {
+          tm.pos[0] = position[0]; tm.pos[1] = position[1]; tm.pos[2] = position[2];
+          if (rotation) {
+            const q = normalizeQuat(rotation);
+            tm.quat[0] = q[0]; tm.quat[1] = q[1]; tm.quat[2] = q[2]; tm.quat[3] = q[3];
+          }
+        },
+        updateMeshPositions: (positions: Float32Array) => {
+          const updated = buildFlatBvh(positions, triIndices);
+          this.gpu!.updateTriMeshBvh(tm, updated);
+        },
+        setFriction(f: number) { tm.friction = Math.max(0, f); },
+        setEnabled(en: boolean) { tm.enabled = en; },
+      };
+    }
+
+    let col: InternalAnalyticCollider;
+    if (desc.type === 'plane') {
+      const n = normalizeVec3(desc.normal);
+      col = {
+        id, type: 'plane', label: desc.label, enabled: true, friction,
+        p0: n, p1: [desc.offset, 0, 0],
+        prevP0: [...n], prevP1: [desc.offset, 0, 0],
+        quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
+        radius: 0,
+      };
+    } else if (desc.type === 'sphere') {
+      if (!(desc.radius > 0)) throw new ConfigValidationError(`Sphere collider radius must be > 0.`);
+      col = {
+        id, type: 'sphere', label: desc.label, enabled: true, friction,
+        p0: [...desc.center], p1: [0, 0, 0],
+        prevP0: [...desc.center], prevP1: [0, 0, 0],
+        quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
+        radius: desc.radius,
+      };
+    } else if (desc.type === 'capsule') {
+      if (!(desc.radius > 0)) throw new ConfigValidationError(`Capsule collider radius must be > 0.`);
+      const mid: [number, number, number] = [
+        0.5 * (desc.a[0] + desc.b[0]),
+        0.5 * (desc.a[1] + desc.b[1]),
+        0.5 * (desc.a[2] + desc.b[2]),
+      ];
+      col = {
+        id, type: 'capsule', label: desc.label, enabled: true, friction,
+        p0: [...desc.a], p1: [...desc.b],
+        prevP0: [...desc.a], prevP1: [...desc.b],
+        quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
+        radius: desc.radius,
+        baseCapA: [desc.a[0] - mid[0], desc.a[1] - mid[1], desc.a[2] - mid[2]],
+        baseCapB: [desc.b[0] - mid[0], desc.b[1] - mid[1], desc.b[2] - mid[2]],
+      };
+    } else {
+      const q = normalizeQuat(desc.rotation);
+      col = {
+        id, type: 'box', label: desc.label, enabled: true, friction,
+        p0: [...desc.center], p1: [...desc.halfExtents],
+        prevP0: [...desc.center], prevP1: [...desc.halfExtents],
+        quat: q, prevQuat: [...q],
+        radius: 0,
+      };
+    }
+
+    this.analyticColliders.push(col);
+    this.collidersDirty = true;
+
+    const world = this;
+    return {
+      id,
+      type: col.type,
+      label: col.label,
+      setTransform(position: Vec3Tuple, rotation?: QuatTuple) {
+        if (col.type === 'plane') {
+          // Translate plane along its normal
+          col.p1[0] = position[0] * col.p0[0] + position[1] * col.p0[1] + position[2] * col.p0[2];
+        } else if (col.type === 'capsule' && col.baseCapA && col.baseCapB) {
+          const q = rotation ? normalizeQuat(rotation) : col.quat;
+          col.quat = q;
+          const rot = (v: [number, number, number]): [number, number, number] => {
+            const tx = 2 * (q[1] * v[2] - q[2] * v[1]);
+            const ty = 2 * (q[2] * v[0] - q[0] * v[2]);
+            const tz = 2 * (q[0] * v[1] - q[1] * v[0]);
+            return [
+              v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+              v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+              v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+            ];
+          };
+          const ra = rot(col.baseCapA);
+          const rb = rot(col.baseCapB);
+          col.p0 = [position[0] + ra[0], position[1] + ra[1], position[2] + ra[2]];
+          col.p1 = [position[0] + rb[0], position[1] + rb[1], position[2] + rb[2]];
+        } else {
+          col.p0[0] = position[0]; col.p0[1] = position[1]; col.p0[2] = position[2];
+          if (rotation) {
+            const q = normalizeQuat(rotation);
+            col.quat[0] = q[0]; col.quat[1] = q[1]; col.quat[2] = q[2]; col.quat[3] = q[3];
+          }
+        }
+        world.collidersDirty = true;
+      },
+      setFriction(f: number) {
+        col.friction = Math.max(0, f);
+        world.collidersDirty = true;
+      },
+      setEnabled(en: boolean) {
+        col.enabled = en;
+        world.collidersDirty = true;
+      },
+    };
+  }
+
+  removeCollider(collider: Collider): void {
+    this.assertNotDisposed();
+    if (this.triMeshColliders.has(collider.id)) {
+      this.gpu?.removeTriMeshCollider(collider.id);
+      this.triMeshColliders.delete(collider.id);
+      return;
+    }
+    this.analyticColliders = this.analyticColliders.filter((c) => c.id !== collider.id);
+    this.collidersDirty = true;
+  }
+
+  // ── Springs & Stitches ──────────────────────────────────────────────────
+
+  addSpring(desc: SpringDescriptor): SpringHandle {
+    this.assertNotDisposed();
+    const rec = this.bodyHandleMap.get(desc.body);
+    if (!rec || rec.disposed) throw new ConfigValidationError('Spring body does not belong to this World.');
+    if (desc.vertexIndex < 0 || desc.vertexIndex >= rec.vertexCount) {
+      throw new ConfigValidationError(`Spring vertexIndex ${desc.vertexIndex} out of bounds.`);
+    }
+    const sp: InternalSpring = {
+      id: this.nextId++,
+      body: rec,
+      localVert: desc.vertexIndex,
+      target: [desc.target[0], desc.target[1], desc.target[2]],
+      stiffness: desc.stiffness ?? 500,
+      enabled: true,
+    };
+    this.springs.push(sp);
+    this.constraintsDirty = true;
+    return {
+      id: sp.id,
+      setTarget: (t: Vec3Tuple) => {
+        sp.target[0] = t[0]; sp.target[1] = t[1]; sp.target[2] = t[2];
+        this.constraintsDirty = true;
+      },
+      setStiffness: (k: number) => {
+        sp.stiffness = Math.max(0, k);
+        this.constraintsDirty = true;
+      },
+      dispose: () => {
+        sp.enabled = false;
+        this.springs = this.springs.filter((s) => s !== sp);
+        this.constraintsDirty = true;
+      },
+    };
+  }
+
+  addStitch(desc: StitchDescriptor): StitchHandle {
+    this.assertNotDisposed();
+    const recA = this.bodyHandleMap.get(desc.bodyA);
+    const recB = this.bodyHandleMap.get(desc.bodyB);
+    if (!recA || recA.disposed || !recB || recB.disposed) {
+      throw new ConfigValidationError('Stitch bodies must belong to this World.');
+    }
+    const st: InternalStitch = {
+      id: this.nextId++,
+      bodyA: recA,
+      localA: desc.vertexA,
+      bodyB: recB,
+      localB0: desc.edgeVertexB0,
+      localB1: desc.edgeVertexB1,
+      ratio: desc.ratio ?? 0,
+      stiffness: desc.stiffness ?? 1000,
+      enabled: true,
+    };
+    this.stitches.push(st);
+    this.constraintsDirty = true;
+    return {
+      id: st.id,
+      setStiffness: (k: number) => {
+        st.stiffness = Math.max(0, k);
+        this.constraintsDirty = true;
+      },
+      dispose: () => {
+        st.enabled = false;
+        this.stitches = this.stitches.filter((s) => s !== st);
+        this.constraintsDirty = true;
+      },
+    };
+  }
+
+  // ── Topology Packing & Sync ─────────────────────────────────────────────
+
+  private ensureTopologyBuilt(): void {
+    if (!this.topologyDirty && (this.gpu?.hasTopology || this.cpuState !== null || this.bodies.length === 0)) {
+      return;
+    }
+    if (this.bodies.length === 0) {
+      this.topologyDirty = false;
+      this.packedVertCount = 0;
+      this.packedClothFaceCount = 0;
+      this.packedHingeCount = 0;
+      this.packedTetCount = 0;
+      return;
+    }
+
+    // Assign compact contiguous solverGroup IDs (0..numGroups-1)
+    const userGroupMap = new Map<number, number>();
+    let nextGroup = 0;
+    for (const b of this.bodies) {
+      if (b.userSolverGroup !== undefined) {
+        let mapped = userGroupMap.get(b.userSolverGroup);
+        if (mapped === undefined) {
+          mapped = nextGroup++;
+          userGroupMap.set(b.userSolverGroup, mapped);
+        }
+        b.solverGroup = mapped;
+      } else {
+        b.solverGroup = nextGroup++;
+      }
+    }
+    const numGroups = Math.max(1, nextGroup);
+
+    // Compute totals & offsets
+    let numVerts = 0;
+    let numClothFaces = 0;
+    let numHinges = 0;
+    let numTets = 0;
+    let numSurfFaces = 0;
+    let numSurfEdges = 0;
+    let numGraphEdges = 0;
+
+    for (const b of this.bodies) {
+      b.vertOffset = numVerts;
+      b.tetOffset = numTets;
+      numVerts += b.vertexCount;
+      if (b.clothTopo) {
+        numClothFaces += b.clothTopo.numFaces;
+        numHinges += b.clothTopo.numHinges;
+        numSurfFaces += b.clothTopo.numFaces;
+        numSurfEdges += b.clothTopo.numEdges;
+        numGraphEdges += b.clothTopo.graphEdges.length / 2;
+      } else if (b.tetTopo) {
+        numTets += b.tetTopo.numTets;
+        numSurfFaces += b.tetTopo.numSurfaceFaces;
+        numSurfEdges += b.tetTopo.numSurfaceEdges;
+        numGraphEdges += b.tetTopo.graphEdges.length / 2;
+      }
+    }
+
+    this.packedVertCount = numVerts;
+    this.packedNumGroups = numGroups;
+    this.packedClothFaceCount = numClothFaces;
+    this.packedHingeCount = numHinges;
+    this.packedTetCount = numTets;
+
+    const posMass = new Float32Array(numVerts * 4);
+    const velCurr = new Float32Array(numVerts * 4);
+    const velPrev = new Float32Array(numVerts * 4);
+    const candPin = new Float32Array(numVerts * 4);
+    const pinTargets = new Float32Array(numVerts * 4);
+    const extForce = new Float32Array(numVerts * 4);
+    const vertProps = new Float32Array(numVerts * 4);
+
+    const clothFaces = new Uint32Array(numClothFaces * 4);
+    const clothDmInv = new Float32Array(numClothFaces * 4);
+    const clothMat = new Float32Array(numClothFaces * 4);
+    const hinges = new Uint32Array(numHinges * 4);
+    const hingeMat = new Float32Array(numHinges * 4);
+
+    const tets = new Uint32Array(numTets * 4);
+    const tetData = new Float32Array(numTets * 12);
+
+    const surfFaces = new Uint32Array(numSurfFaces * 4);
+    const surfEdges = new Uint32Array(numSurfEdges * 2);
+    const graphEdges = new Uint32Array(numGraphEdges * 2);
+
+    let cfOff = 0, hOff = 0, tOff = 0, sfOff = 0, seOff = 0, geOff = 0;
+
+    for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+      const b = this.bodies[bIdx];
+      const vo = b.vertOffset;
+      const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
+      const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
+      const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
+
+      let surfFlags: Uint8Array | null = null;
+      if (b.tetTopo) {
+        surfFlags = new Uint8Array(b.vertexCount);
+        for (let k = 0; k < b.tetTopo.surfaceVertexIds.length; k++) {
+          surfFlags[b.tetTopo.surfaceVertexIds[k]] = 1;
+        }
+      }
+
+      for (let i = 0; i < b.vertexCount; i++) {
+        const g4 = (vo + i) * 4;
+        const p3 = i * 3;
+        posMass[g4] = b.positions[p3];
+        posMass[g4 + 1] = b.positions[p3 + 1];
+        posMass[g4 + 2] = b.positions[p3 + 2];
+        posMass[g4 + 3] = b.masses[i];
+
+        velCurr[g4] = b.velocities[p3];
+        velCurr[g4 + 1] = b.velocities[p3 + 1];
+        velCurr[g4 + 2] = b.velocities[p3 + 2];
+        velPrev[g4] = b.velocities[p3];
+        velPrev[g4 + 1] = b.velocities[p3 + 1];
+        velPrev[g4 + 2] = b.velocities[p3 + 2];
+
+        const surfBit = surfFlags ? (surfFlags[i] ? 0x80000000 : 0) : 0x80000000;
+        const flags = (surfBit | ((b.solverGroup & 0x3fffffff) << 1) | (b.pinned[i] ? 1 : 0)) >>> 0;
+        candPin[g4] = b.positions[p3];
+        candPin[g4 + 1] = b.positions[p3 + 1];
+        candPin[g4 + 2] = b.positions[p3 + 2];
+        candPin[g4 + 3] = u32AsF32(flags);
+
+        pinTargets[g4] = b.pinTargets[p3];
+        pinTargets[g4 + 1] = b.pinTargets[p3 + 1];
+        pinTargets[g4 + 2] = b.pinTargets[p3 + 2];
+
+        extForce[g4] = b.extForces[p3];
+        extForce[g4 + 1] = b.extForces[p3 + 1];
+        extForce[g4 + 2] = b.extForces[p3 + 2];
+
+        vertProps[g4] = damp;
+        vertProps[g4 + 1] = fric;
+        vertProps[g4 + 2] = cFric;
+        vertProps[g4 + 3] = bIdx;
+      }
+
+      if (b.clothTopo && b.clothMat) {
+        const ct = b.clothTopo;
+        const { mu, bulk, slope } = computeStretchingCoefficients(b.clothMat.triKe, b.clothMat.triKa);
+        for (let f = 0; f < ct.numFaces; f++) {
+          clothFaces[cfOff * 4] = ct.faces[f * 3] + vo;
+          clothFaces[cfOff * 4 + 1] = ct.faces[f * 3 + 1] + vo;
+          clothFaces[cfOff * 4 + 2] = ct.faces[f * 3 + 2] + vo;
+          clothFaces[cfOff * 4 + 3] = bIdx;
+
+          clothDmInv[cfOff * 4] = ct.dmInv[f * 4];
+          clothDmInv[cfOff * 4 + 1] = ct.dmInv[f * 4 + 1];
+          clothDmInv[cfOff * 4 + 2] = ct.dmInv[f * 4 + 2];
+          clothDmInv[cfOff * 4 + 3] = ct.dmInv[f * 4 + 3];
+
+          clothMat[cfOff * 4] = ct.faceArea[f];
+          clothMat[cfOff * 4 + 1] = mu;
+          clothMat[cfOff * 4 + 2] = bulk;
+          clothMat[cfOff * 4 + 3] = slope;
+
+          surfFaces[sfOff * 4] = ct.faces[f * 3] + vo;
+          surfFaces[sfOff * 4 + 1] = ct.faces[f * 3 + 1] + vo;
+          surfFaces[sfOff * 4 + 2] = ct.faces[f * 3 + 2] + vo;
+          surfFaces[sfOff * 4 + 3] = bIdx;
+
+          cfOff++;
+          sfOff++;
+        }
+        for (let h = 0; h < ct.numHinges; h++) {
+          hinges[hOff * 4] = ct.hinges[h * 4] + vo;
+          hinges[hOff * 4 + 1] = ct.hinges[h * 4 + 1] + vo;
+          hinges[hOff * 4 + 2] = ct.hinges[h * 4 + 2] + vo;
+          hinges[hOff * 4 + 3] = ct.hinges[h * 4 + 3] + vo;
+          hingeMat[hOff * 4] = b.clothMat.edgeKe * ct.hingeRestLength[h];
+          hingeMat[hOff * 4 + 1] = ct.hingeRestAngle[h];
+          hOff++;
+        }
+        for (let e = 0; e < ct.numEdges; e++) {
+          surfEdges[seOff * 2] = ct.edges[e * 2] + vo;
+          surfEdges[seOff * 2 + 1] = ct.edges[e * 2 + 1] + vo;
+          graphEdges[geOff * 2] = ct.edges[e * 2] + vo;
+          graphEdges[geOff * 2 + 1] = ct.edges[e * 2 + 1] + vo;
+          seOff++;
+          geOff++;
+        }
+      } else if (b.tetTopo && b.tetMat) {
+        const tt = b.tetTopo;
+        const { mu, lam } = computeLameParameters(
+          b.tetMat.youngModulus,
+          b.tetMat.poissonRatio,
+          b.tetMat.lameShift ?? true,
+        );
+        for (let t = 0; t < tt.numTets; t++) {
+          tets[tOff * 4] = tt.tets[t * 4] + vo;
+          tets[tOff * 4 + 1] = tt.tets[t * 4 + 1] + vo;
+          tets[tOff * 4 + 2] = tt.tets[t * 4 + 2] + vo;
+          tets[tOff * 4 + 3] = tt.tets[t * 4 + 3] + vo;
+
+          const effVol = tt.tetVolume[t] * (b.tetStiffnessScale ? b.tetStiffnessScale[t] : 1.0);
+          const d9 = t * 9;
+          const o12 = tOff * 12;
+          tetData[o12] = tt.tetDmInv[d9]; tetData[o12 + 1] = tt.tetDmInv[d9 + 1]; tetData[o12 + 2] = tt.tetDmInv[d9 + 2]; tetData[o12 + 3] = effVol;
+          tetData[o12 + 4] = tt.tetDmInv[d9 + 3]; tetData[o12 + 5] = tt.tetDmInv[d9 + 4]; tetData[o12 + 6] = tt.tetDmInv[d9 + 5]; tetData[o12 + 7] = mu;
+          tetData[o12 + 8] = tt.tetDmInv[d9 + 6]; tetData[o12 + 9] = tt.tetDmInv[d9 + 7]; tetData[o12 + 10] = tt.tetDmInv[d9 + 8]; tetData[o12 + 11] = lam;
+          tOff++;
+        }
+        for (let f = 0; f < tt.numSurfaceFaces; f++) {
+          surfFaces[sfOff * 4] = tt.surfaceFaces[f * 3] + vo;
+          surfFaces[sfOff * 4 + 1] = tt.surfaceFaces[f * 3 + 1] + vo;
+          surfFaces[sfOff * 4 + 2] = tt.surfaceFaces[f * 3 + 2] + vo;
+          surfFaces[sfOff * 4 + 3] = bIdx;
+          sfOff++;
+        }
+        for (let e = 0; e < tt.numSurfaceEdges; e++) {
+          surfEdges[seOff * 2] = tt.surfaceEdges[e * 2] + vo;
+          surfEdges[seOff * 2 + 1] = tt.surfaceEdges[e * 2 + 1] + vo;
+          seOff++;
+        }
+        const nGe = tt.graphEdges.length / 2;
+        for (let e = 0; e < nGe; e++) {
+          graphEdges[geOff * 2] = tt.graphEdges[e * 2] + vo;
+          graphEdges[geOff * 2 + 1] = tt.graphEdges[e * 2 + 1] + vo;
+          geOff++;
+        }
+      }
+    }
+
+    if (this.gpu) {
+      const packed: PackedWorldData = {
+        numVerts, numGroups, numClothFaces, numHinges, numTets, numSurfFaces, numSurfEdges,
+        posMass, velCurr, velPrev, candPin, pinTargets, extForce, vertProps,
+        clothFaces, clothDmInv, clothMat, hinges, hingeMat,
+        tets, tetData, surfFaces, surfEdges, graphEdges,
+        filterRings: this.contact.filterRings,
+      };
+      this.gpu.rebuildTopology(packed, this.contact.vtPairCapacity, this.contact.eePairCapacity);
+    } else {
+      // Build CPU Reference Scene State
+      const positions = new Float32Array(numVerts * 3);
+      const velocities = new Float32Array(numVerts * 3);
+      const prevVelocities = new Float32Array(numVerts * 3);
+      const masses = new Float32Array(numVerts);
+      const pinned = new Uint8Array(numVerts);
+      const cpuPinTargets = new Float32Array(numVerts * 3);
+      const externalForces = new Float32Array(numVerts * 3);
+      const groupIds = new Uint32Array(numVerts);
+      const dampingRates = new Float32Array(numVerts);
+      const frictionCoefs = new Float32Array(numVerts);
+
+      for (const b of this.bodies) {
+        const vo = b.vertOffset;
+        positions.set(b.positions, vo * 3);
+        velocities.set(b.velocities, vo * 3);
+        prevVelocities.set(b.velocities, vo * 3);
+        masses.set(b.masses, vo);
+        pinned.set(b.pinned, vo);
+        cpuPinTargets.set(b.pinTargets, vo * 3);
+        externalForces.set(b.extForces, vo * 3);
+        const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
+        const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
+        for (let i = 0; i < b.vertexCount; i++) {
+          groupIds[vo + i] = b.solverGroup;
+          dampingRates[vo + i] = damp;
+          frictionCoefs[vo + i] = fric;
+        }
+      }
+
+      const faces3 = new Uint32Array(numClothFaces * 3);
+      const faceArea = new Float32Array(numClothFaces);
+      const faceMu = new Float32Array(numClothFaces);
+      const faceBulk = new Float32Array(numClothFaces);
+      const faceSlope = new Float32Array(numClothFaces);
+      for (let f = 0; f < numClothFaces; f++) {
+        faces3[f * 3] = clothFaces[f * 4];
+        faces3[f * 3 + 1] = clothFaces[f * 4 + 1];
+        faces3[f * 3 + 2] = clothFaces[f * 4 + 2];
+        faceArea[f] = clothMat[f * 4];
+        faceMu[f] = clothMat[f * 4 + 1];
+        faceBulk[f] = clothMat[f * 4 + 2];
+        faceSlope[f] = clothMat[f * 4 + 3];
+      }
+      const hingeWeight = new Float32Array(numHinges);
+      const hingeRestAngle = new Float32Array(numHinges);
+      for (let h = 0; h < numHinges; h++) {
+        hingeWeight[h] = hingeMat[h * 4];
+        hingeRestAngle[h] = hingeMat[h * 4 + 1];
+      }
+      const tetDmInv = new Float32Array(numTets * 9);
+      const tetEffVolume = new Float32Array(numTets);
+      const tetMu = new Float32Array(numTets);
+      const tetLam = new Float32Array(numTets);
+      for (let t = 0; t < numTets; t++) {
+        const o12 = t * 12;
+        tetDmInv[t * 9] = tetData[o12]; tetDmInv[t * 9 + 1] = tetData[o12 + 1]; tetDmInv[t * 9 + 2] = tetData[o12 + 2];
+        tetDmInv[t * 9 + 3] = tetData[o12 + 4]; tetDmInv[t * 9 + 4] = tetData[o12 + 5]; tetDmInv[t * 9 + 5] = tetData[o12 + 6];
+        tetDmInv[t * 9 + 6] = tetData[o12 + 8]; tetDmInv[t * 9 + 7] = tetData[o12 + 9]; tetDmInv[t * 9 + 8] = tetData[o12 + 10];
+        tetEffVolume[t] = tetData[o12 + 3];
+        tetMu[t] = tetData[o12 + 7];
+        tetLam[t] = tetData[o12 + 11];
+      }
+
+      this.cpuState = {
+        numVertices: numVerts,
+        numGroups,
+        positions,
+        velocities,
+        prevVelocities,
+        masses,
+        pinned,
+        pinTargets: cpuPinTargets,
+        externalForces,
+        groupIds,
+        dampingRates,
+        frictionCoefs,
+        graph: buildMeshGraphCSR(graphEdges, numVerts),
+        faces: faces3,
+        dmInv: clothDmInv,
+        faceArea,
+        faceMu,
+        faceBulk,
+        faceSlope,
+        hinges,
+        hingeWeight,
+        hingeRestAngle,
+        tets,
+        tetDmInv,
+        tetEffVolume,
+        tetMu,
+        tetLam,
+        springs: [],
+        stitches: [],
+        colliders: [],
+        history: createInitialHistory(numVerts, this.weights.initialScale, numGroups),
+      };
+    }
+
+    this.topologyDirty = false;
+    this.vertexStateDirty = false;
+    this.materialDirty = false;
+    this.collidersDirty = true;
+    this.constraintsDirty = true;
+    this.emit('topologyRebuilt', {
+      vertexCount: numVerts,
+      triangleCount: numSurfFaces,
+      tetCount: numTets,
+    });
+  }
+
+  private syncDynamicStateToBackend(): void {
+    if (this.bodies.length === 0) return;
+
+    if (this.vertexStateDirty) {
+      if (this.gpu) {
+        const pinTargets = new Float32Array(this.packedVertCount * 4);
+        const extForce = new Float32Array(this.packedVertCount * 4);
+        // Update pin flags in candPin? Only update pinTargets & extForce + pin flags via targeted buffer writes
+        // Note: writing candPin.xyz would overwrite simulated positions! So only update pinTargets & extForce
+        // and update individual pinned flag words (4 bytes each) for changed pins!
+        const rawRes = (this.gpu as unknown as { res: { candPin: GPUBuffer } }).res;
+        for (const b of this.bodies) {
+          const vo = b.vertOffset;
+          const surfSet = b.tetTopo ? new Set(b.tetTopo.surfaceVertexIds) : null;
+          for (let i = 0; i < b.vertexCount; i++) {
+            const g4 = (vo + i) * 4;
+            pinTargets[g4] = b.pinTargets[i * 3];
+            pinTargets[g4 + 1] = b.pinTargets[i * 3 + 1];
+            pinTargets[g4 + 2] = b.pinTargets[i * 3 + 2];
+            extForce[g4] = b.extForces[i * 3];
+            extForce[g4 + 1] = b.extForces[i * 3 + 1];
+            extForce[g4 + 2] = b.extForces[i * 3 + 2];
+            const surfBit = surfSet ? (surfSet.has(i) ? 0x80000000 : 0) : 0x80000000;
+            const flags = (surfBit | ((b.solverGroup & 0x3fffffff) << 1) | (b.pinned[i] ? 1 : 0)) >>> 0;
+            // Write only the 4-byte .w flag word so simulated xyz is untouched!
+            this.device!.queue.writeBuffer(rawRes.candPin, (vo + i) * 16 + 12, new Uint32Array([flags]));
+          }
+        }
+        this.gpu.uploadVertexSubranges(undefined, undefined, undefined, undefined, pinTargets, extForce, undefined);
+      } else if (this.cpuState) {
+        for (const b of this.bodies) {
+          const vo = b.vertOffset;
+          this.cpuState.pinned.set(b.pinned, vo);
+          this.cpuState.pinTargets.set(b.pinTargets, vo * 3);
+          this.cpuState.externalForces.set(b.extForces, vo * 3);
+        }
+      }
+      this.vertexStateDirty = false;
+    }
+
+    if (this.materialDirty) {
+      if (this.gpu) {
+        const clothMat = new Float32Array(this.packedClothFaceCount * 4);
+        const hingeMat = new Float32Array(this.packedHingeCount * 4);
+        const tetData = new Float32Array(this.packedTetCount * 12);
+        const vertProps = new Float32Array(this.packedVertCount * 4);
+        let cfOff = 0, hOff = 0, tOff = 0;
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
+          const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
+          const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
+          for (let i = 0; i < b.vertexCount; i++) {
+            const g4 = (b.vertOffset + i) * 4;
+            vertProps[g4] = damp; vertProps[g4 + 1] = fric; vertProps[g4 + 2] = cFric; vertProps[g4 + 3] = bIdx;
+          }
+          if (b.clothTopo && b.clothMat) {
+            const { mu, bulk, slope } = computeStretchingCoefficients(b.clothMat.triKe, b.clothMat.triKa);
+            for (let f = 0; f < b.clothTopo.numFaces; f++) {
+              clothMat[cfOff * 4] = b.clothTopo.faceArea[f];
+              clothMat[cfOff * 4 + 1] = mu;
+              clothMat[cfOff * 4 + 2] = bulk;
+              clothMat[cfOff * 4 + 3] = slope;
+              cfOff++;
+            }
+            for (let h = 0; h < b.clothTopo.numHinges; h++) {
+              hingeMat[hOff * 4] = b.clothMat.edgeKe * b.clothTopo.hingeRestLength[h];
+              hingeMat[hOff * 4 + 1] = b.clothTopo.hingeRestAngle[h];
+              hOff++;
+            }
+          } else if (b.tetTopo && b.tetMat) {
+            const { mu, lam } = computeLameParameters(
+              b.tetMat.youngModulus, b.tetMat.poissonRatio, b.tetMat.lameShift ?? true,
+            );
+            for (let t = 0; t < b.tetTopo.numTets; t++) {
+              const effVol = b.tetTopo.tetVolume[t] * (b.tetStiffnessScale ? b.tetStiffnessScale[t] : 1.0);
+              const d9 = t * 9, o12 = tOff * 12;
+              tetData[o12] = b.tetTopo.tetDmInv[d9]; tetData[o12 + 1] = b.tetTopo.tetDmInv[d9 + 1]; tetData[o12 + 2] = b.tetTopo.tetDmInv[d9 + 2]; tetData[o12 + 3] = effVol;
+              tetData[o12 + 4] = b.tetTopo.tetDmInv[d9 + 3]; tetData[o12 + 5] = b.tetTopo.tetDmInv[d9 + 4]; tetData[o12 + 6] = b.tetTopo.tetDmInv[d9 + 5]; tetData[o12 + 7] = mu;
+              tetData[o12 + 8] = b.tetTopo.tetDmInv[d9 + 6]; tetData[o12 + 9] = b.tetTopo.tetDmInv[d9 + 7]; tetData[o12 + 10] = b.tetTopo.tetDmInv[d9 + 8]; tetData[o12 + 11] = lam;
+              tOff++;
+            }
+          }
+        }
+        this.gpu.uploadVertexSubranges(undefined, undefined, undefined, undefined, undefined, undefined, vertProps);
+        this.gpu.uploadBodyMaterialBuffers(clothMat, hingeMat, tetData);
+      }
+      this.materialDirty = false;
+    }
+
+    if (this.collidersDirty) {
+      const nCol = this.analyticColliders.length;
+      if (this.gpu) {
+        if (nCol * 28 > this.analyticScratch.length) {
+          this.analyticScratch = new Float32Array(Math.max(nCol, 16) * 28);
+        }
+        const typeCode = { plane: 0, sphere: 1, capsule: 2, box: 3 } as const;
+        for (let i = 0; i < nCol; i++) {
+          const c = this.analyticColliders[i];
+          const o = i * 28;
+          this.analyticScratch[o] = typeCode[c.type];
+          this.analyticScratch[o + 1] = c.enabled ? 1 : 0;
+          this.analyticScratch[o + 2] = c.friction;
+          this.analyticScratch[o + 3] = c.radius;
+          this.analyticScratch[o + 4] = c.p0[0]; this.analyticScratch[o + 5] = c.p0[1]; this.analyticScratch[o + 6] = c.p0[2]; this.analyticScratch[o + 7] = 0;
+          this.analyticScratch[o + 8] = c.p1[0]; this.analyticScratch[o + 9] = c.p1[1]; this.analyticScratch[o + 10] = c.p1[2]; this.analyticScratch[o + 11] = 0;
+          this.analyticScratch[o + 12] = c.prevP0[0]; this.analyticScratch[o + 13] = c.prevP0[1]; this.analyticScratch[o + 14] = c.prevP0[2]; this.analyticScratch[o + 15] = 0;
+          this.analyticScratch[o + 16] = c.prevP1[0]; this.analyticScratch[o + 17] = c.prevP1[1]; this.analyticScratch[o + 18] = c.prevP1[2]; this.analyticScratch[o + 19] = 0;
+          this.analyticScratch[o + 20] = c.quat[0]; this.analyticScratch[o + 21] = c.quat[1]; this.analyticScratch[o + 22] = c.quat[2]; this.analyticScratch[o + 23] = c.quat[3];
+          this.analyticScratch[o + 24] = c.prevQuat[0]; this.analyticScratch[o + 25] = c.prevQuat[1]; this.analyticScratch[o + 26] = c.prevQuat[2]; this.analyticScratch[o + 27] = c.prevQuat[3];
+        }
+        this.gpu.uploadAnalyticColliders(this.analyticScratch, nCol);
+      } else if (this.cpuState) {
+        this.cpuState.colliders = this.analyticColliders.map<CpuAnalyticCollider>((c) => ({
+          type: c.type,
+          enabled: c.enabled,
+          friction: c.friction,
+          p0: [...c.p0], p1: [...c.p1],
+          prevP0: [...c.prevP0], prevP1: [...c.prevP1],
+          quat: [...c.quat], prevQuat: [...c.prevQuat],
+          radius: c.radius,
+        }));
+      }
+      this.collidersDirty = false;
+    }
+
+    if (this.constraintsDirty) {
+      const nSp = this.springs.length;
+      const nSt = this.stitches.length;
+      if (this.gpu) {
+        if (nSp * 8 > this.springScratch.length) this.springScratch = new Float32Array(Math.max(nSp, 64) * 8);
+        if (nSt * 8 > this.stitchScratch.length) this.stitchScratch = new Float32Array(Math.max(nSt, 64) * 8);
+        const spU32 = new Uint32Array(this.springScratch.buffer);
+        for (let i = 0; i < nSp; i++) {
+          const s = this.springs[i];
+          const o = i * 8;
+          this.springScratch[o] = s.target[0];
+          this.springScratch[o + 1] = s.target[1];
+          this.springScratch[o + 2] = s.target[2];
+          this.springScratch[o + 3] = s.stiffness;
+          spU32[o + 4] = s.body.vertOffset + s.localVert;
+          spU32[o + 5] = s.enabled ? 1 : 0;
+          spU32[o + 6] = 0; spU32[o + 7] = 0;
+        }
+        const stU32 = new Uint32Array(this.stitchScratch.buffer);
+        for (let i = 0; i < nSt; i++) {
+          const s = this.stitches[i];
+          const o = i * 8;
+          stU32[o] = s.bodyA.vertOffset + s.localA;
+          stU32[o + 1] = s.bodyB.vertOffset + s.localB0;
+          stU32[o + 2] = s.bodyB.vertOffset + s.localB1;
+          stU32[o + 3] = s.enabled ? 1 : 0;
+          this.stitchScratch[o + 4] = s.ratio;
+          this.stitchScratch[o + 5] = s.stiffness;
+          this.stitchScratch[o + 6] = 0; this.stitchScratch[o + 7] = 0;
+        }
+        this.gpu.uploadConstraints(this.springScratch, nSp, this.stitchScratch, nSt);
+      } else if (this.cpuState) {
+        this.cpuState.springs = this.springs
+          .filter((s) => s.enabled)
+          .map((s) => ({
+            v: s.body.vertOffset + s.localVert,
+            tx: s.target[0], ty: s.target[1], tz: s.target[2],
+            k: s.stiffness,
+          }));
+        this.cpuState.stitches = this.stitches
+          .filter((s) => s.enabled)
+          .map((s) => ({
+            i: s.bodyA.vertOffset + s.localA,
+            j: s.bodyB.vertOffset + s.localB0,
+            k: s.bodyB.vertOffset + s.localB1,
+            r: s.ratio,
+            stiffness: s.stiffness,
+          }));
+      }
+      this.constraintsDirty = false;
+    }
+  }
+
+  private advanceColliderPrevPoses(): void {
+    let anyMoved = false;
+    for (const c of this.analyticColliders) {
+      if (
+        c.prevP0[0] !== c.p0[0] || c.prevP0[1] !== c.p0[1] || c.prevP0[2] !== c.p0[2] ||
+        c.prevP1[0] !== c.p1[0] || c.prevP1[1] !== c.p1[1] || c.prevP1[2] !== c.p1[2] ||
+        c.prevQuat[0] !== c.quat[0] || c.prevQuat[1] !== c.quat[1] ||
+        c.prevQuat[2] !== c.quat[2] || c.prevQuat[3] !== c.quat[3]
+      ) {
+        c.prevP0[0] = c.p0[0]; c.prevP0[1] = c.p0[1]; c.prevP0[2] = c.p0[2];
+        c.prevP1[0] = c.p1[0]; c.prevP1[1] = c.p1[1]; c.prevP1[2] = c.p1[2];
+        c.prevQuat[0] = c.quat[0]; c.prevQuat[1] = c.quat[1];
+        c.prevQuat[2] = c.quat[2]; c.prevQuat[3] = c.quat[3];
+        anyMoved = true;
+      }
+    }
+    for (const tm of this.triMeshColliders.values()) {
+      tm.prevPos[0] = tm.pos[0]; tm.prevPos[1] = tm.pos[1]; tm.prevPos[2] = tm.pos[2];
+      tm.prevQuat[0] = tm.quat[0]; tm.prevQuat[1] = tm.quat[1];
+      tm.prevQuat[2] = tm.quat[2]; tm.prevQuat[3] = tm.quat[3];
+    }
+    if (anyMoved) this.collidersDirty = true;
+  }
+
+  private buildGpuStepUniforms(): GpuStepUniforms {
+    const initMode = this.initialization === 'inertial' ? 0 : this.initialization === 'adaptive' ? 1 : 2;
+    return {
+      dt: this.fixedDt,
+      gravity: this.gravity,
+      initMode,
+      iterations: this.solverIterations,
+      dat: this.contact.dat,
+      datGamma: this.contact.datGamma,
+      selfContact: this.contact.selfContact,
+      queryRadius: this.contact.queryRadius,
+      clothContactRadius: this.contact.clothContactRadius,
+      clothContactStiffness: this.contact.clothContactStiffness,
+      bodyContactRadius: this.contact.bodyContactRadius,
+      bodyContactStiffness: this.contact.bodyContactStiffness,
+      frictionEps: this.contact.frictionEps,
+      edgeEps: this.contact.edgeEps,
+      numAnalyticColliders: this.analyticColliders.length,
+      numSprings: this.springs.length,
+      numStitches: this.stitches.length,
+    };
+  }
+
+  // ── Stepping API ────────────────────────────────────────────────────────
+
+  encodeStep(encoder: GPUCommandEncoder, count = 1): void {
+    this.assertNotDisposed();
+    if (!this.gpu) throw new ConfigValidationError('encodeStep() requires WebGPU backend.');
+    if (count <= 0 || this.bodies.length === 0) return;
+
+    const t0 = performance.now();
+    this.ensureTopologyBuilt();
+    this.syncDynamicStateToBackend();
+    this.gpu.encodeSubsteps(encoder, count, this.buildGpuStepUniforms());
+    this.advanceColliderPrevPoses();
+
+    this._stepCount += count;
+    this._simTime += count * this.fixedDt;
+    this._lastSubstepCount = count;
+    this._lastEncodeMs = performance.now() - t0;
+  }
+
+  step(count = 1): void {
+    this.assertNotDisposed();
+    if (count <= 0 || this.bodies.length === 0) return;
+
+    if (this.gpu && this.device) {
+      const encoder = this.device.createCommandEncoder({ label: 'nedo-world-step' });
+      this.encodeStep(encoder, count);
+      this.device.queue.submit([encoder.finish()]);
+      return;
+    }
+
+    // CPU reference path
+    const t0 = performance.now();
+    this.ensureTopologyBuilt();
+    this.syncDynamicStateToBackend();
+    if (this.cpuState) {
+      for (let s = 0; s < count; s++) {
+        const res = stepCpuReference(this.cpuState, this.weights, {
+          dt: this.fixedDt,
+          gravity: this.gravity,
+          iterations: this.solverIterations,
+          initialization: this.initialization,
+          bodyContactRadius: this.contact.bodyContactRadius,
+          bodyContactStiffness: this.contact.bodyContactStiffness,
+          frictionEps: this.contact.frictionEps,
+        });
+        this.lastCpuGradRms = Array.from(res.gradRms);
+        this.lastCpuLogScale = [];
+        for (let g = 0; g < this.packedNumGroups; g++) {
+          this.lastCpuLogScale.push([res.logScale[g * 3], res.logScale[g * 3 + 1], res.logScale[g * 3 + 2]]);
+        }
+        this.advanceColliderPrevPoses();
+        if (this.collidersDirty) this.syncDynamicStateToBackend();
+      }
+      // Mirror CPU positions back into body records
+      for (const b of this.bodies) {
+        b.positions.set(
+          this.cpuState.positions.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
+        );
+        b.velocities.set(
+          this.cpuState.velocities.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
+        );
+      }
+    }
+    this._stepCount += count;
+    this._simTime += count * this.fixedDt;
+    this._lastSubstepCount = count;
+    this._lastEncodeMs = performance.now() - t0;
+  }
+
+  advance(frameDt: number): number {
+    this.assertNotDisposed();
+    if (!(frameDt > 0) || !Number.isFinite(frameDt)) return 0;
+
+    // Clamp pathological tab-switch deltas
+    const clampedDt = Math.min(frameDt, 0.1);
+    this._accumulator += clampedDt;
+    let substeps = Math.floor(this._accumulator / this.fixedDt);
+
+    if (substeps > this.maxSubsteps) {
+      substeps = this.maxSubsteps;
+      if (this.overloadPolicy === 'drop') {
+        this._accumulator = 0;
+      } else {
+        this._accumulator -= substeps * this.fixedDt;
+      }
+    } else {
+      this._accumulator -= substeps * this.fixedDt;
+    }
+
+    if (substeps > 0) {
+      this.step(substeps);
+    } else {
+      this._lastSubstepCount = 0;
+    }
+    return substeps;
+  }
+
+  // ── Diagnostics & Lifecycle ─────────────────────────────────────────────
+
+  getStats(): WorldStats {
+    let verts = 0, tris = 0, tets = 0;
+    for (const b of this.bodies) {
+      verts += b.vertexCount;
+      tris += b.clothTopo ? b.clothTopo.numFaces : (b.tetTopo?.numSurfaceFaces ?? 0);
+      tets += b.tetTopo?.numTets ?? 0;
+    }
+    return {
+      backend: this.backend,
+      precision: this.precision,
+      simTime: this._simTime,
+      stepCount: this._stepCount,
+      bodyCount: this.bodies.length,
+      colliderCount: this.analyticColliders.length + this.triMeshColliders.size,
+      vertexCount: verts,
+      triangleCount: tris,
+      tetCount: tets,
+      solverIterations: this.solverIterations,
+      lastSubstepCount: this._lastSubstepCount,
+      lastEncodeMs: this._lastEncodeMs,
+      contactOverflowCount: this._contactOverflowCount,
+      isDisposed: this._isDisposed,
+    };
+  }
+
+  async readDiagnostics(): Promise<WorldDiagnostics> {
+    const base = this.getStats();
+    if (this.gpu) {
+      this.ensureTopologyBuilt();
+      const d = await this.gpu.readDiagnostics();
+      if (d.vtOverflow > 0 || d.eeOverflow > 0) {
+        this._contactOverflowCount += d.vtOverflow + d.eeOverflow;
+        const newVtCap = d.vtOverflow > 0 ? d.vtCapacity * 2 : d.vtCapacity;
+        const newEeCap = d.eeOverflow > 0 ? d.eeCapacity * 2 : d.eeCapacity;
+        this.contact.vtPairCapacity = newVtCap;
+        this.contact.eePairCapacity = newEeCap;
+        this.gpu.growPairBuffers(newVtCap, newEeCap);
+        this.emit('contactOverflow', {
+          vtOverflow: d.vtOverflow,
+          eeOverflow: d.eeOverflow,
+          newVtCapacity: newVtCap,
+          newEeCapacity: newEeCap,
+        });
+      }
+      if (d.nanDetected) {
+        this.emit('nanDetected', { stepCount: this._stepCount, simTime: this._simTime });
+      }
+      return { ...base, ...d, contactOverflowCount: this._contactOverflowCount };
+    }
+
+    // CPU reference diagnostics
+    let maxSpeed = 0;
+    let nanDetected = false;
+    let invertedTetCount = 0;
+    if (this.cpuState) {
+      for (let i = 0; i < this.cpuState.numVertices; i++) {
+        const vx = this.cpuState.velocities[i * 3];
+        const vy = this.cpuState.velocities[i * 3 + 1];
+        const vz = this.cpuState.velocities[i * 3 + 2];
+        const s = Math.hypot(vx, vy, vz);
+        if (s > maxSpeed) maxSpeed = s;
+        if (!Number.isFinite(this.cpuState.positions[i * 3])) nanDetected = true;
+      }
+      const nTets = this.cpuState.tets.length / 4;
+      const p = this.cpuState.positions;
+      for (let t = 0; t < nTets; t++) {
+        const i0 = this.cpuState.tets[t * 4], i1 = this.cpuState.tets[t * 4 + 1], i2 = this.cpuState.tets[t * 4 + 2], i3 = this.cpuState.tets[t * 4 + 3];
+        const e0x = p[i1 * 3] - p[i0 * 3], e0y = p[i1 * 3 + 1] - p[i0 * 3 + 1], e0z = p[i1 * 3 + 2] - p[i0 * 3 + 2];
+        const e1x = p[i2 * 3] - p[i0 * 3], e1y = p[i2 * 3 + 1] - p[i0 * 3 + 1], e1z = p[i2 * 3 + 2] - p[i0 * 3 + 2];
+        const e2x = p[i3 * 3] - p[i0 * 3], e2y = p[i3 * 3 + 1] - p[i0 * 3 + 1], e2z = p[i3 * 3 + 2] - p[i0 * 3 + 2];
+        const det = e0x * (e1y * e2z - e1z * e2y) + e0y * (e1z * e2x - e1x * e2z) + e0z * (e1x * e2y - e1y * e2x);
+        if (det <= 0) invertedTetCount++;
+      }
+    }
+    return {
+      ...base,
+      activeVtPairs: 0,
+      activeEePairs: 0,
+      vtOverflow: 0,
+      eeOverflow: 0,
+      vtCapacity: 0,
+      eeCapacity: 0,
+      invertedTetCount,
+      maxSpeed,
+      groupGradRms: this.lastCpuGradRms,
+      groupLogScale: this.lastCpuLogScale,
+      nanDetected,
+    };
+  }
+
+  dispose(): void {
+    if (this._isDisposed) return;
+    this._isDisposed = true;
+    for (const b of this.bodies) b.disposed = true;
+    this.bodies = [];
+    this.analyticColliders = [];
+    this.triMeshColliders.clear();
+    this.springs = [];
+    this.stitches = [];
+    this.cpuState = null;
+    this.gpu?.dispose();
+    if (this.ownsDevice && this.device) {
+      this.device.destroy();
+    }
+  }
+}
+
+/**
+ * Create a new NeDO deformable physics simulation World.
+ *
+ * Defaults to WebGPU backend with the bundled pretrained `2026-12-05` NeDO weights.
+ * Pass `device` to share an existing Three.js or custom WebGPU `GPUDevice` (never destroyed on dispose).
+ */
+export async function createWorld(options: WorldOptions = {}): Promise<World> {
+  const backend = options.backend ?? 'webgpu';
+  const requestedPrec = options.precision ?? 'fp32';
+
+  let device: GPUDevice | null = null;
+  let ownsDevice = false;
+  let effectivePrecision: 'fp32' | 'f16' = 'fp32';
+
+  if (backend === 'webgpu') {
+    if (options.device) {
+      device = options.device;
+      ownsDevice = false;
+      const hasF16 = device.features.has('shader-f16');
+      if (requestedPrec === 'f16' && !hasF16) {
+        throw new ConfigValidationError(
+          'precision: "f16" requested, but the provided GPUDevice does not have the "shader-f16" feature enabled.',
+        );
+      }
+      effectivePrecision = (requestedPrec === 'f16' || (requestedPrec === 'auto' && hasF16)) ? 'f16' : 'fp32';
+    } else {
+      const wantF16 = requestedPrec === 'f16' || requestedPrec === 'auto';
+      const acquired = await requestInternalWebGPUDevice(wantF16);
+      device = acquired.device;
+      ownsDevice = true;
+      if (requestedPrec === 'f16' && !acquired.supportsF16) {
+        device.destroy();
+        throw new ConfigValidationError(
+          'precision: "f16" requested, but this WebGPU adapter does not support "shader-f16".',
+        );
+      }
+      effectivePrecision = (requestedPrec === 'f16' || (requestedPrec === 'auto' && acquired.supportsF16)) ? 'f16' : 'fp32';
+    }
+  }
+
+  const weights = options.weights
+    ? await resolveWeights(options.weights)
+    : await loadDefaultWeights(effectivePrecision === 'f16' ? 'fp16' : 'fp32');
+
+  return new NedoWorld(device, ownsDevice, backend, effectivePrecision, weights, options);
+}

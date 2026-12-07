@@ -1,0 +1,1593 @@
+/**
+ * WebGPU compute solver backend for `nedo-web-sim`.
+ *
+ * Orchestrates:
+ * - Zero-allocation per-frame command encoding into a single GPUCommandEncoder
+ * - Strict <= 8 storage buffers per compute shader stage
+ * - Deterministic element-buffer + static CSR vertex-gather elasticity (cloth + Stable Neo-Hookean tet)
+ * - Analytic SDF colliders (plane, sphere, capsule, box) + GPU Flat-BVH Triangle Mesh colliders
+ * - GPU Spatial Hash counting sort + 3-level Blelloch scan + direct VT/EE pair emission
+ * - Newton-derived separating-plane DAT + snapshot displacement sphere + indirect-dispatch GPU refresh
+ * - 4-stage fused NeDO GNN (@workgroup_size(96), FP32 baseline + optional shader-f16 fast path)
+ * - Packed float32x3 GPU position + smooth vertex normal export + diagnostics readback
+ */
+
+import type { ParsedNedoWeights } from '../weights.ts';
+import type { FlatBvhData } from './bvhBuilder.ts';
+import {
+  alignBufferSize,
+  createStorageBuffer,
+  createStorageBufferWithData,
+  packWeightsForGpu,
+  packWeightsForGpuF16,
+} from './deviceUtils.ts';
+import {
+  buildMeshGraphCSR,
+  buildVertexToCornerCSR,
+  type CSRGraph,
+} from '../mesh/topology.ts';
+import { buildContactExclusionFilters } from '../mesh/filters.ts';
+import type { GPUBufferViewSlice } from '../types.ts';
+
+// Raw WGSL shader sources imported via Vite ?raw
+import predictWgsl from './shaders/predict.wgsl?raw';
+import energyClothWgsl from './shaders/energyCloth.wgsl?raw';
+import energyClothBendWgsl from './shaders/energyClothBend.wgsl?raw';
+import energyTetWgsl from './shaders/energyTet.wgsl?raw';
+import energyVertexWgsl from './shaders/energyVertex.wgsl?raw';
+import gatherGradWgsl from './shaders/gatherGrad.wgsl?raw';
+import energyConstraintsWgsl from './shaders/energyConstraints.wgsl?raw';
+import energyContactVtWgsl from './shaders/energyContactVt.wgsl?raw';
+import energyContactEeWgsl from './shaders/energyContactEe.wgsl?raw';
+import bvhTrimeshWgsl from './shaders/bvhTrimesh.wgsl?raw';
+import nnReduceWgsl from './shaders/nnReduce.wgsl?raw';
+import nnEncodeWgsl from './shaders/nnEncode.wgsl?raw';
+import nnEncodeF16Wgsl from './shaders/nnEncodeF16.wgsl?raw';
+import nnUpdateWgsl from './shaders/nnUpdate.wgsl?raw';
+import nnUpdateF16Wgsl from './shaders/nnUpdateF16.wgsl?raw';
+import nnFinishWgsl from './shaders/nnFinish.wgsl?raw';
+import nnProposeWgsl from './shaders/nnPropose.wgsl?raw';
+import commitNoDatWgsl from './shaders/commitNoDat.wgsl?raw';
+import prefixSumWgsl from './shaders/prefixSum.wgsl?raw';
+import spatialHashBuildWgsl from './shaders/spatialHashBuild.wgsl?raw';
+import spatialHashQueryVtWgsl from './shaders/spatialHashQueryVt.wgsl?raw';
+import spatialHashQueryEeWgsl from './shaders/spatialHashQueryEe.wgsl?raw';
+import datInitWgsl from './shaders/datInit.wgsl?raw';
+import datTruncateVtWgsl from './shaders/datTruncateVt.wgsl?raw';
+import datTruncateEeWgsl from './shaders/datTruncateEe.wgsl?raw';
+import datCommitWgsl from './shaders/datCommit.wgsl?raw';
+import indirectCtrlWgsl from './shaders/indirectCtrl.wgsl?raw';
+import condUtilsWgsl from './shaders/condUtils.wgsl?raw';
+import renderExportWgsl from './shaders/renderExport.wgsl?raw';
+import renderSkinWgsl from './shaders/renderSkin.wgsl?raw';
+
+const POOL_BUCKETS = 32;
+const HASH_CELLS = 32_768;
+const MAX_WG_X = 65_535;
+const ANALYTIC_COLLIDER_FLOATS = 28; // 7 vec4<f32> = 112 bytes
+
+export interface PackedWorldData {
+  numVerts: number;
+  numGroups: number;
+  numClothFaces: number;
+  numHinges: number;
+  numTets: number;
+  numSurfFaces: number;
+  numSurfEdges: number;
+  posMass: Float32Array;       // [N * 4]
+  velCurr: Float32Array;       // [N * 4]
+  velPrev: Float32Array;       // [N * 4]
+  candPin: Float32Array;       // [N * 4] w = bitcast((isSurf<<31)|(group<<1)|isPin)
+  pinTargets: Float32Array;    // [N * 4]
+  extForce: Float32Array;      // [N * 4]
+  vertProps: Float32Array;     // [N * 4] x=damping, y=friction, z=clothFriction, w=0
+  // Cloth
+  clothFaces: Uint32Array;     // [numClothFaces * 4]
+  clothDmInv: Float32Array;    // [numClothFaces * 4]
+  clothMat: Float32Array;      // [numClothFaces * 4] area, mu, bulk, slope
+  hinges: Uint32Array;         // [numHinges * 4]
+  hingeMat: Float32Array;      // [numHinges * 4] weight, restAngle, 0, 0
+  // Tets
+  tets: Uint32Array;           // [numTets * 4]
+  tetData: Float32Array;       // [numTets * 12] 3 vec4s per tet
+  // Surface collision topology (cloth faces + tet boundary faces)
+  surfFaces: Uint32Array;      // [numSurfFaces * 4]
+  surfEdges: Uint32Array;      // [numSurfEdges * 2]
+  // GNN graph edges (undirected, global vertex IDs)
+  graphEdges: Uint32Array;     // [E * 2]
+  // Optional extra rest-proximity VT/EE exclusions
+  filterRings: number;
+}
+
+export interface GpuStepUniforms {
+  dt: number;
+  gravity: readonly [number, number, number];
+  initMode: 0 | 1 | 2;
+  iterations: number;
+  dat: boolean;
+  datGamma: number;
+  selfContact: boolean;
+  queryRadius: number;
+  clothContactRadius: number;
+  clothContactStiffness: number;
+  bodyContactRadius: number;
+  bodyContactStiffness: number;
+  frictionEps: number;
+  edgeEps: number;
+  numAnalyticColliders: number;
+  numSprings: number;
+  numStitches: number;
+}
+
+export interface GpuTriMeshColliderResource {
+  id: number;
+  enabled: boolean;
+  friction: number;
+  maxQueryDist: number;
+  pos: [number, number, number];
+  prevPos: [number, number, number];
+  quat: [number, number, number, number];
+  prevQuat: [number, number, number, number];
+  nodesBuf: GPUBuffer;
+  vertsBuf: GPUBuffer;
+  trisBuf: GPUBuffer;
+  uniformBuf: GPUBuffer;
+  bindGroup: GPUBindGroup | null;
+}
+
+export interface GpuDiagnosticsData {
+  activeVtPairs: number;
+  activeEePairs: number;
+  vtOverflow: number;
+  eeOverflow: number;
+  vtCapacity: number;
+  eeCapacity: number;
+  invertedTetCount: number;
+  maxSpeed: number;
+  groupGradRms: number[];
+  groupLogScale: [number, number, number][];
+  nanDetected: boolean;
+}
+
+interface TopologyResources {
+  numVerts: number;
+  numGroups: number;
+  numClothFaces: number;
+  numHinges: number;
+  numTets: number;
+  numSurfFaces: number;
+  numSurfEdges: number;
+  vtCap: number;
+  eeCap: number;
+  // Core state buffers
+  posMass: GPUBuffer;
+  velCurr: GPUBuffer;
+  velPrev: GPUBuffer;
+  inertial: GPUBuffer;
+  candPin: GPUBuffer;
+  pinTargets: GPUBuffer;
+  extForce: GPUBuffer;
+  vertProps: GPUBuffer;
+  gradBuf: GPUBuffer;
+  rawGrad: GPUBuffer;
+  histGrad: GPUBuffer;
+  histUpd: GPUBuffer;
+  h0AndV: GPUBuffer;
+  direction: GPUBuffer;
+  proposed: GPUBuffer;
+  groupStats: GPUBuffer;
+  groupState: GPUBuffer;
+  poolBuckets: GPUBuffer;
+  // Graph CSR
+  graphRowPtr: GPUBuffer;
+  graphColIdx: GPUBuffer;
+  // Cloth static + corner grads
+  clothFaces: GPUBuffer;
+  clothDmInv: GPUBuffer;
+  clothMat: GPUBuffer;
+  faceCornerGrad: GPUBuffer;
+  v2fRowPtr: GPUBuffer;
+  v2fColIdx: GPUBuffer;
+  hinges: GPUBuffer;
+  hingeMat: GPUBuffer;
+  hingeCornerGrad: GPUBuffer;
+  v2hRowPtr: GPUBuffer;
+  v2hColIdx: GPUBuffer;
+  // Tet static + corner grads
+  tets: GPUBuffer;
+  tetData: GPUBuffer;
+  tetCornerGrad: GPUBuffer;
+  v2tRowPtr: GPUBuffer;
+  v2tColIdx: GPUBuffer;
+  // Surface & filters
+  surfFaces: GPUBuffer;
+  surfEdges: GPUBuffer;
+  vtFilterRowPtr: GPUBuffer;
+  vtFilterColIdx: GPUBuffer;
+  eeFilterRowPtr: GPUBuffer;
+  eeFilterColIdx: GPUBuffer;
+  // Spatial hash & pairs
+  faceCenters: GPUBuffer;
+  faceKeys: GPUBuffer;
+  faceCounts: GPUBuffer;
+  faceOffsets: GPUBuffer;
+  faceBlockSums: GPUBuffer;
+  faceOrder: GPUBuffer;
+  faceHashMeta: GPUBuffer;
+  edgeCenters: GPUBuffer;
+  edgeKeys: GPUBuffer;
+  edgeCounts: GPUBuffer;
+  edgeOffsets: GPUBuffer;
+  edgeBlockSums: GPUBuffer;
+  edgeOrder: GPUBuffer;
+  edgeHashMeta: GPUBuffer;
+  vtPairs: GPUBuffer;
+  eePairs: GPUBuffer;
+  counters: GPUBuffer;
+  indirectArgs: GPUBuffer;
+  // DAT buffers
+  dispBuf: GPUBuffer;
+  fractionsU32: GPUBuffer;
+  refPos: GPUBuffer;
+  refreshFlag: GPUBuffer;
+  // Dynamic colliders & constraints
+  analyticColliders: GPUBuffer;
+  analyticCapacity: number;
+  springsBuf: GPUBuffer;
+  springsCapacity: number;
+  stitchesBuf: GPUBuffer;
+  stitchesCapacity: number;
+  // Render export & diagnostics
+  packedPos: GPUBuffer;
+  packedNormU32: GPUBuffer;
+  diagU32: GPUBuffer;
+  // Uniform buffers (pre-allocated, zero per-frame alloc)
+  uPredict: GPUBuffer;
+  uClothStretch: GPUBuffer;
+  uClothBend: GPUBuffer;
+  uTet: GPUBuffer;
+  uVertexBase: GPUBuffer;
+  uGather: GPUBuffer;
+  uConstraints: GPUBuffer;
+  uContactEval: GPUBuffer;
+  uNnReduce: GPUBuffer;
+  uNnStage: GPUBuffer;
+  uPropose: GPUBuffer;
+  uHashFace: GPUBuffer;
+  uHashEdge: GPUBuffer;
+  uQueryVt: GPUBuffer;
+  uQueryEe: GPUBuffer;
+  uDatInit: GPUBuffer;
+  uDatPair: GPUBuffer;
+  uDatCommitIter: GPUBuffer;
+  uDatCommitInit: GPUBuffer;
+  uIndirectForce: GPUBuffer;
+  uIndirectCond: GPUBuffer;
+  uUtilHashCells: GPUBuffer;
+  uUtilVerts: GPUBuffer;
+  uExport: GPUBuffer;
+  // Pre-built BindGroups
+  bgPredict: GPUBindGroup;
+  bgClothStretch: GPUBindGroup;
+  bgClothBend: GPUBindGroup;
+  bgTet: GPUBindGroup;
+  bgVertexBase: GPUBindGroup;
+  bgGatherFace: GPUBindGroup;
+  bgGatherHinge: GPUBindGroup;
+  bgGatherTet: GPUBindGroup;
+  bgConstraints: GPUBindGroup;
+  bgContactVt: GPUBindGroup;
+  bgContactEe: GPUBindGroup;
+  bgNnReduce: GPUBindGroup;
+  bgNnEncode: GPUBindGroup;
+  bgNnUpdate: GPUBindGroup;
+  bgNnFinish: GPUBindGroup;
+  bgNnPropose: GPUBindGroup;
+  bgCommitNoDat: GPUBindGroup;
+  bgHashFace: GPUBindGroup;
+  bgHashEdge: GPUBindGroup;
+  bgScanFace: GPUBindGroup;
+  bgScanEdge: GPUBindGroup;
+  bgQueryVt: GPUBindGroup;
+  bgQueryEe: GPUBindGroup;
+  bgDatInit: GPUBindGroup;
+  bgDatVt: GPUBindGroup;
+  bgDatEe: GPUBindGroup;
+  bgDatCommitIter: GPUBindGroup;
+  bgDatCommitInit: GPUBindGroup;
+  bgIndirectForce: GPUBindGroup;
+  bgIndirectCond: GPUBindGroup;
+  bgUtilZeroFace: GPUBindGroup;
+  bgUtilZeroEdge: GPUBindGroup;
+  bgUtilCopyFaceCur: GPUBindGroup;
+  bgUtilCopyEdgeCur: GPUBindGroup;
+  bgUtilCopyRefPos: GPUBindGroup;
+  bgExport: GPUBindGroup;
+  // Owned disposable buffer list
+  allBuffers: GPUBuffer[];
+}
+
+export class GpuSolverBackend {
+  readonly device: GPUDevice;
+  readonly precision: 'fp32' | 'f16';
+  readonly initialScale: number;
+
+  private weightsBuf: GPUBuffer;
+  private res: TopologyResources | null = null;
+  private hasInitialSnapshot = false;
+  private triMeshes: GpuTriMeshColliderResource[] = [];
+
+  // Compiled pipelines (shared across topology rebuilds)
+  private pPredict: GPUComputePipeline;
+  private pFinalize: GPUComputePipeline;
+  private pClothStretch: GPUComputePipeline;
+  private pClothBend: GPUComputePipeline;
+  private pTetSnh: GPUComputePipeline;
+  private pVertexBase: GPUComputePipeline;
+  private pGatherGrad: GPUComputePipeline;
+  private pConstraints: GPUComputePipeline;
+  private pContactVt: GPUComputePipeline;
+  private pContactEe: GPUComputePipeline;
+  private pBvhTriMesh: GPUComputePipeline;
+  private pNnReducePeak: GPUComputePipeline;
+  private pNnReduceSq: GPUComputePipeline;
+  private pNnReduceFinalize: GPUComputePipeline;
+  private pNnEncode: GPUComputePipeline;
+  private pNnUpdate: GPUComputePipeline;
+  private pNnScaleHead: GPUComputePipeline;
+  private pNnPropose: GPUComputePipeline;
+  private pCommitNoDat: GPUComputePipeline;
+  private pScanBlocks: GPUComputePipeline;
+  private pScanBlockSums: GPUComputePipeline;
+  private pScanAddOffsets: GPUComputePipeline;
+  private pHashCenters: GPUComputePipeline;
+  private pHashKeys: GPUComputePipeline;
+  private pHashScatter: GPUComputePipeline;
+  private pQueryVt: GPUComputePipeline;
+  private pQueryEe: GPUComputePipeline;
+  private pDatInit: GPUComputePipeline;
+  private pDatVt: GPUComputePipeline;
+  private pDatEe: GPUComputePipeline;
+  private pDatCommit: GPUComputePipeline;
+  private pIndirectRefresh: GPUComputePipeline;
+  private pIndirectFinalizePairs: GPUComputePipeline;
+  private pCondZeroU32: GPUComputePipeline;
+  private pCondCopyU32: GPUComputePipeline;
+  private pCondCopyVec4: GPUComputePipeline;
+  private pExportPack: GPUComputePipeline;
+  private pExportNormals: GPUComputePipeline;
+  private pExportNormalize: GPUComputePipeline;
+  private pSkinVisual: GPUComputePipeline;
+
+  // Scratch CPU typed arrays for zero-allocation uniform updates
+  private readonly _u32Scratch = new Uint32Array(16);
+  private readonly _f32Scratch = new Float32Array(this._u32Scratch.buffer);
+
+  constructor(device: GPUDevice, weights: ParsedNedoWeights, precision: 'fp32' | 'f16') {
+    this.device = device;
+    this.precision = precision;
+    this.initialScale = weights.initialScale;
+
+    if (precision === 'f16') {
+      const f16Data = packWeightsForGpuF16(weights.fp32);
+      this.weightsBuf = createStorageBufferWithData(device, 'nedo-weights-f16', f16Data);
+    } else {
+      const fp32Data = packWeightsForGpu(weights.fp32);
+      this.weightsBuf = createStorageBufferWithData(device, 'nedo-weights-fp32', fp32Data);
+    }
+
+    const mk = (label: string, code: string, entryPoint: string): GPUComputePipeline => {
+      const mod = device.createShaderModule({ label, code });
+      return device.createComputePipeline({
+        label: `${label}:${entryPoint}`,
+        layout: 'auto',
+        compute: { module: mod, entryPoint },
+      });
+    };
+
+    const predictMod = device.createShaderModule({ label: 'predict', code: predictWgsl });
+    this.pPredict = device.createComputePipeline({
+      label: 'predict_step', layout: 'auto', compute: { module: predictMod, entryPoint: 'predict_step' },
+    });
+    this.pFinalize = device.createComputePipeline({
+      label: 'finalize_step', layout: 'auto', compute: { module: predictMod, entryPoint: 'finalize_step' },
+    });
+
+    this.pClothStretch = mk('energyCloth', energyClothWgsl, 'cloth_stretch_elements');
+    this.pClothBend = mk('energyClothBend', energyClothBendWgsl, 'cloth_bend_elements');
+    this.pTetSnh = mk('energyTet', energyTetWgsl, 'tet_snh_elements');
+    this.pVertexBase = mk('energyVertex', energyVertexWgsl, 'vertex_base_grad');
+    this.pGatherGrad = mk('gatherGrad', gatherGradWgsl, 'gather_corner_grad');
+    this.pConstraints = mk('energyConstraints', energyConstraintsWgsl, 'eval_constraints');
+    this.pContactVt = mk('energyContactVt', energyContactVtWgsl, 'cloth_vt_gradient');
+    this.pContactEe = mk('energyContactEe', energyContactEeWgsl, 'cloth_ee_gradient');
+    this.pBvhTriMesh = mk('bvhTrimesh', bvhTrimeshWgsl, 'trimesh_bvh_contact');
+
+    const nnRedMod = device.createShaderModule({ label: 'nnReduce', code: nnReduceWgsl });
+    this.pNnReducePeak = device.createComputePipeline({
+      label: 'nn_reduce_peak', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_peak' },
+    });
+    this.pNnReduceSq = device.createComputePipeline({
+      label: 'nn_reduce_sq', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_sq' },
+    });
+    this.pNnReduceFinalize = device.createComputePipeline({
+      label: 'nn_reduce_finalize', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_finalize' },
+    });
+
+    this.pNnEncode = mk('nnEncode', precision === 'f16' ? nnEncodeF16Wgsl : nnEncodeWgsl, 'nn_encode');
+    this.pNnUpdate = mk('nnUpdate', precision === 'f16' ? nnUpdateF16Wgsl : nnUpdateWgsl, 'nn_update');
+    this.pNnScaleHead = mk('nnFinish', nnFinishWgsl, 'nn_scale_head');
+    this.pNnPropose = mk('nnPropose', nnProposeWgsl, 'nn_propose');
+    this.pCommitNoDat = mk('commitNoDat', commitNoDatWgsl, 'commit_iteration_nodat');
+
+    const scanMod = device.createShaderModule({ label: 'prefixSum', code: prefixSumWgsl });
+    this.pScanBlocks = device.createComputePipeline({
+      label: 'scan_blocks', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_blocks' },
+    });
+    this.pScanBlockSums = device.createComputePipeline({
+      label: 'scan_block_sums', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_block_sums' },
+    });
+    this.pScanAddOffsets = device.createComputePipeline({
+      label: 'scan_add_offsets', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_add_offsets' },
+    });
+
+    const hashMod = device.createShaderModule({ label: 'spatialHashBuild', code: spatialHashBuildWgsl });
+    this.pHashCenters = device.createComputePipeline({
+      label: 'hash_centers_extent', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_centers_extent' },
+    });
+    this.pHashKeys = device.createComputePipeline({
+      label: 'hash_keys_histogram', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_keys_histogram' },
+    });
+    this.pHashScatter = device.createComputePipeline({
+      label: 'hash_scatter', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_scatter' },
+    });
+
+    this.pQueryVt = mk('spatialHashQueryVt', spatialHashQueryVtWgsl, 'query_vt');
+    this.pQueryEe = mk('spatialHashQueryEe', spatialHashQueryEeWgsl, 'query_ee');
+
+    this.pDatInit = mk('datInit', datInitWgsl, 'dat_init');
+    this.pDatVt = mk('datTruncateVt', datTruncateVtWgsl, 'dat_vt_truncate');
+    this.pDatEe = mk('datTruncateEe', datTruncateEeWgsl, 'dat_ee_truncate');
+    this.pDatCommit = mk('datCommit', datCommitWgsl, 'dat_apply_commit');
+
+    const indMod = device.createShaderModule({ label: 'indirectCtrl', code: indirectCtrlWgsl });
+    this.pIndirectRefresh = device.createComputePipeline({
+      label: 'prepare_refresh_indirect', layout: 'auto', compute: { module: indMod, entryPoint: 'prepare_refresh_indirect' },
+    });
+    this.pIndirectFinalizePairs = device.createComputePipeline({
+      label: 'copy_cell_size_and_finalize_pairs', layout: 'auto', compute: { module: indMod, entryPoint: 'copy_cell_size_and_finalize_pairs' },
+    });
+
+    const utilMod = device.createShaderModule({ label: 'condUtils', code: condUtilsWgsl });
+    this.pCondZeroU32 = device.createComputePipeline({
+      label: 'cond_zero_u32', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_zero_u32' },
+    });
+    this.pCondCopyU32 = device.createComputePipeline({
+      label: 'cond_copy_u32', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_copy_u32' },
+    });
+    this.pCondCopyVec4 = device.createComputePipeline({
+      label: 'cond_copy_vec4', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_copy_vec4' },
+    });
+
+    const expMod = device.createShaderModule({ label: 'renderExport', code: renderExportWgsl });
+    this.pExportPack = device.createComputePipeline({
+      label: 'export_pack_pos_and_zero_norm', layout: 'auto', compute: { module: expMod, entryPoint: 'export_pack_pos_and_zero_norm' },
+    });
+    this.pExportNormals = device.createComputePipeline({
+      label: 'export_accum_face_normals', layout: 'auto', compute: { module: expMod, entryPoint: 'export_accum_face_normals' },
+    });
+    this.pExportNormalize = device.createComputePipeline({
+      label: 'export_normalize_normals', layout: 'auto', compute: { module: expMod, entryPoint: 'export_normalize_normals' },
+    });
+
+    this.pSkinVisual = mk('renderSkin', renderSkinWgsl, 'skin_visual_mesh');
+  }
+
+  get hasTopology(): boolean {
+    return this.res !== null;
+  }
+
+  get packedPosBuffer(): GPUBuffer | null {
+    return this.res?.packedPos ?? null;
+  }
+
+  get packedNormBuffer(): GPUBuffer | null {
+    return this.res?.packedNormU32 ?? null;
+  }
+
+  get posMassBuffer(): GPUBuffer | null {
+    return this.res?.posMass ?? null;
+  }
+
+  get tetsBuffer(): GPUBuffer | null {
+    return this.res?.tets ?? null;
+  }
+
+  get skinPipeline(): GPUComputePipeline {
+    return this.pSkinVisual;
+  }
+
+  getPositionBufferSlice(vertOffset: number, vertCount: number): GPUBufferViewSlice {
+    if (!this.res) throw new Error('World topology not initialized yet.');
+    return {
+      buffer: this.res.packedPos,
+      byteOffset: vertOffset * 12,
+      byteLength: vertCount * 12,
+      stride: 12,
+      vertexCount: vertCount,
+    };
+  }
+
+  getNormalBufferSlice(vertOffset: number, vertCount: number): GPUBufferViewSlice {
+    if (!this.res) throw new Error('World topology not initialized yet.');
+    return {
+      buffer: this.res.packedNormU32,
+      byteOffset: vertOffset * 12,
+      byteLength: vertCount * 12,
+      stride: 12,
+      vertexCount: vertCount,
+    };
+  }
+
+  /**
+   * Build / rebuild all GPU simulation buffers and pre-bound GPUBindGroups from packed world data.
+   */
+  rebuildTopology(data: PackedWorldData, vtCap = 65_536, eeCap = 131_072): void {
+    this.destroyTopology();
+    const dev = this.device;
+    const allBuffers: GPUBuffer[] = [];
+    const track = (b: GPUBuffer): GPUBuffer => {
+      allBuffers.push(b);
+      return b;
+    };
+    const mkUniform = (label: string, bytes: number): GPUBuffer =>
+      track(
+        dev.createBuffer({
+          label,
+          size: alignBufferSize(bytes),
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        }),
+      );
+    const mkBuf = (label: string, bytes: number, extra = 0): GPUBuffer =>
+      track(createStorageBuffer(dev, label, bytes, extra));
+    const mkData = (label: string, arr: ArrayBufferView, extra = 0): GPUBuffer =>
+      track(createStorageBufferWithData(dev, label, arr, extra));
+
+    const N = Math.max(1, data.numVerts);
+    const G = Math.max(1, data.numGroups);
+
+    // Core per-vertex buffers
+    const posMass = mkData('posMass', data.posMass);
+    const velCurr = mkData('velCurr', data.velCurr);
+    const velPrev = mkData('velPrev', data.velPrev);
+    const inertial = mkBuf('inertial', N * 16);
+    const candPin = mkData('candPin', data.candPin);
+    const pinTargets = mkData('pinTargets', data.pinTargets);
+    const extForce = mkData('extForce', data.extForce);
+    const vertProps = mkData('vertProps', data.vertProps);
+    const gradBuf = mkBuf('gradBuf', N * 16);
+    const rawGrad = mkBuf('rawGrad', N * 16);
+    const histGrad = mkBuf('histGrad', N * 16);
+    const histUpd = mkBuf('histUpd', N * 16);
+    const h0Bytes = this.precision === 'f16' ? N * 96 * 2 * 2 : N * 96 * 2 * 4;
+    const h0AndV = mkBuf('h0AndV', h0Bytes);
+    const direction = mkBuf('direction', N * 16);
+    const proposed = mkBuf('proposed', N * 16);
+    const groupStats = mkBuf('groupStats', G * 16);
+
+    const initGroupState = new Float32Array(G * 4);
+    const logInit = Math.log(this.initialScale);
+    for (let g = 0; g < G; g++) {
+      initGroupState[g * 4] = logInit;
+      initGroupState[g * 4 + 1] = logInit;
+      initGroupState[g * 4 + 2] = logInit;
+      initGroupState[g * 4 + 3] = 1.0;
+    }
+    const groupState = mkData('groupState', initGroupState);
+    const poolBuckets = mkBuf('poolBuckets', G * POOL_BUCKETS * 96 * 4);
+
+    // GNN Graph CSR
+    const graphCsr: CSRGraph = buildMeshGraphCSR(data.graphEdges, data.numVerts);
+    const graphRowPtr = mkData('graphRowPtr', graphCsr.rowPtr);
+    const graphColIdx = mkData('graphColIdx', graphCsr.colIndices.length ? graphCsr.colIndices : new Uint32Array(1));
+
+    // Cloth elements + static vertex-to-corner CSR
+    const clothFaces = mkData('clothFaces', data.clothFaces.length ? data.clothFaces : new Uint32Array(4));
+    const clothDmInv = mkData('clothDmInv', data.clothDmInv.length ? data.clothDmInv : new Float32Array(4));
+    const clothMat = mkData('clothMat', data.clothMat.length ? data.clothMat : new Float32Array(4));
+    const faceCornerGrad = mkBuf('faceCornerGrad', Math.max(1, data.numClothFaces * 3) * 16);
+    const clothTriFlat = new Uint32Array(data.numClothFaces * 3);
+    for (let f = 0; f < data.numClothFaces; f++) {
+      clothTriFlat[f * 3] = data.clothFaces[f * 4];
+      clothTriFlat[f * 3 + 1] = data.clothFaces[f * 4 + 1];
+      clothTriFlat[f * 3 + 2] = data.clothFaces[f * 4 + 2];
+    }
+    const v2f = buildVertexToCornerCSR(clothTriFlat, 3, data.numVerts);
+    const v2fRowPtr = mkData('v2fRowPtr', v2f.rowPtr);
+    const v2fColIdx = mkData('v2fColIdx', v2f.colIndices.length ? v2f.colIndices : new Uint32Array(1));
+
+    const hinges = mkData('hinges', data.hinges.length ? data.hinges : new Uint32Array(4));
+    const hingeMat = mkData('hingeMat', data.hingeMat.length ? data.hingeMat : new Float32Array(4));
+    const hingeCornerGrad = mkBuf('hingeCornerGrad', Math.max(1, data.numHinges * 4) * 16);
+    const v2h = buildVertexToCornerCSR(data.hinges, 4, data.numVerts);
+    const v2hRowPtr = mkData('v2hRowPtr', v2h.rowPtr);
+    const v2hColIdx = mkData('v2hColIdx', v2h.colIndices.length ? v2h.colIndices : new Uint32Array(1));
+
+    // Tet elements + static vertex-to-corner CSR
+    const tets = mkData('tets', data.tets.length ? data.tets : new Uint32Array(4));
+    const tetData = mkData('tetData', data.tetData.length ? data.tetData : new Float32Array(12));
+    const tetCornerGrad = mkBuf('tetCornerGrad', Math.max(1, data.numTets * 4) * 16);
+    const v2t = buildVertexToCornerCSR(data.tets, 4, data.numVerts);
+    const v2tRowPtr = mkData('v2tRowPtr', v2t.rowPtr);
+    const v2tColIdx = mkData('v2tColIdx', v2t.colIndices.length ? v2t.colIndices : new Uint32Array(1));
+
+    // Surface collision primitives & k-ring filters
+    const surfFaces = mkData('surfFaces', data.surfFaces.length ? data.surfFaces : new Uint32Array(4));
+    const surfEdges = mkData('surfEdges', data.surfEdges.length ? data.surfEdges : new Uint32Array(2));
+
+    const surfTriFlat = new Uint32Array(data.numSurfFaces * 3);
+    for (let f = 0; f < data.numSurfFaces; f++) {
+      surfTriFlat[f * 3] = data.surfFaces[f * 4];
+      surfTriFlat[f * 3 + 1] = data.surfFaces[f * 4 + 1];
+      surfTriFlat[f * 3 + 2] = data.surfFaces[f * 4 + 2];
+    }
+    const filters = buildContactExclusionFilters(
+      surfTriFlat,
+      data.surfEdges,
+      data.numVerts,
+      data.filterRings,
+    );
+    const vtFilterRowPtr = mkData('vtFilterRowPtr', filters.vtExcluded.rowPtr);
+    const vtFilterColIdx = mkData(
+      'vtFilterColIdx',
+      filters.vtExcluded.colIndices.length ? filters.vtExcluded.colIndices : new Uint32Array(1),
+    );
+    const eeFilterRowPtr = mkData('eeFilterRowPtr', filters.eeExcluded.rowPtr);
+    const eeFilterColIdx = mkData(
+      'eeFilterColIdx',
+      filters.eeExcluded.colIndices.length ? filters.eeExcluded.colIndices : new Uint32Array(1),
+    );
+
+    // Spatial hash buffers (32^3 = 32768 cells)
+    const nf = Math.max(1, data.numSurfFaces);
+    const ne = Math.max(1, data.numSurfEdges);
+    const faceCenters = mkBuf('faceCenters', nf * 16);
+    const faceKeys = mkBuf('faceKeys', nf * 4);
+    const faceCounts = mkBuf('faceCounts', HASH_CELLS * 4);
+    const faceOffsets = mkBuf('faceOffsets', (HASH_CELLS + 2) * 4);
+    const faceBlockSums = mkBuf('faceBlockSums', 128 * 4);
+    const faceOrder = mkBuf('faceOrder', nf * 4);
+    const faceHashMeta = mkBuf('faceHashMeta', 16);
+
+    const edgeCenters = mkBuf('edgeCenters', ne * 16);
+    const edgeKeys = mkBuf('edgeKeys', ne * 4);
+    const edgeCounts = mkBuf('edgeCounts', HASH_CELLS * 4);
+    const edgeOffsets = mkBuf('edgeOffsets', (HASH_CELLS + 2) * 4);
+    const edgeBlockSums = mkBuf('edgeBlockSums', 128 * 4);
+    const edgeOrder = mkBuf('edgeOrder', ne * 4);
+    const edgeHashMeta = mkBuf('edgeHashMeta', 16);
+
+    const vtPairs = mkBuf('vtPairs', vtCap * 8);
+    const eePairs = mkBuf('eePairs', eeCap * 8);
+    const counters = mkBuf('counters', 16);
+    const indirectArgs = mkBuf('indirectArgs', 24 * 4, GPUBufferUsage.INDIRECT);
+
+    // DAT buffers
+    const dispBuf = mkBuf('dispBuf', N * 16);
+    const fractionsU32 = mkBuf('fractionsU32', N * 4);
+    const refPos = mkData('refPos', data.posMass);
+    const refreshFlag = mkBuf('refreshFlag', 16);
+
+    // Dynamic analytic colliders, springs, stitches (resizable)
+    const analyticCapacity = 16;
+    const analyticColliders = mkBuf('analyticColliders', analyticCapacity * ANALYTIC_COLLIDER_FLOATS * 4);
+    const springsCapacity = 64;
+    const springsBuf = mkBuf('springsBuf', springsCapacity * 32);
+    const stitchesCapacity = 64;
+    const stitchesBuf = mkBuf('stitchesBuf', stitchesCapacity * 32);
+
+    // Packed render export buffers (VERTEX | STORAGE | COPY_SRC) + diagnostics
+    const packedPos = mkBuf('packedPos', N * 12, GPUBufferUsage.VERTEX);
+    const packedNormU32 = mkBuf('packedNormU32', N * 12, GPUBufferUsage.VERTEX);
+    const diagU32 = mkBuf('diagU32', 16);
+
+    // Uniform buffers
+    const uPredict = mkUniform('uPredict', 32);
+    const uClothStretch = mkUniform('uClothStretch', 16);
+    const uClothBend = mkUniform('uClothBend', 16);
+    const uTet = mkUniform('uTet', 16);
+    const uVertexBase = mkUniform('uVertexBase', 48);
+    const uGather = mkUniform('uGather', 16);
+    const uConstraints = mkUniform('uConstraints', 16);
+    const uContactEval = mkUniform('uContactEval', 32);
+    const uNnReduce = mkUniform('uNnReduce', 16);
+    const uNnStage = mkUniform('uNnStage', 16);
+    const uPropose = mkUniform('uPropose', 16);
+    const uHashFace = mkUniform('uHashFace', 16);
+    const uHashEdge = mkUniform('uHashEdge', 16);
+    const uQueryVt = mkUniform('uQueryVt', 16);
+    const uQueryEe = mkUniform('uQueryEe', 16);
+    const uDatInit = mkUniform('uDatInit', 16);
+    const uDatPair = mkUniform('uDatPair', 16);
+    const uDatCommitIter = mkUniform('uDatCommitIter', 16);
+    const uDatCommitInit = mkUniform('uDatCommitInit', 16);
+    const uIndirectForce = mkUniform('uIndirectForce', 32);
+    const uIndirectCond = mkUniform('uIndirectCond', 32);
+    const uUtilHashCells = mkUniform('uUtilHashCells', 16);
+    const uUtilVerts = mkUniform('uUtilVerts', 16);
+    const uExport = mkUniform('uExport', 16);
+
+    // Populate static uniforms once
+    const writeU32 = (buf: GPUBuffer, vals: number[]) => {
+      const a = new Uint32Array(vals);
+      dev.queue.writeBuffer(buf, 0, a);
+    };
+    writeU32(uClothStretch, [data.numClothFaces, 0, 0, 0]);
+    writeU32(uClothBend, [data.numHinges, 0, 0, 0]);
+    writeU32(uTet, [data.numTets, 0, 0, 0]);
+    writeU32(uGather, [data.numVerts, 0, 0, 0]);
+    writeU32(uNnReduce, [data.numVerts, data.numGroups, 0, 0]);
+    const wgStride = Math.min(data.numVerts, MAX_WG_X);
+    writeU32(uNnStage, [data.numVerts, data.numGroups, wgStride, POOL_BUCKETS]);
+    writeU32(uPropose, [data.numVerts, 0, 0, 0]);
+    writeU32(uUtilHashCells, [HASH_CELLS, 0, 0, 0]);
+    writeU32(uUtilVerts, [data.numVerts, 0, 0, 0]);
+    writeU32(uExport, [data.numVerts, data.numSurfFaces, data.numTets, 0]);
+
+    const bg = (pipeline: GPUComputePipeline, entries: GPUBuffer[]) =>
+      dev.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+
+    const bgPredict = bg(this.pPredict, [uPredict, posMass, velCurr, velPrev, inertial, candPin, pinTargets, vertProps]);
+    const bgClothStretch = bg(this.pClothStretch, [uClothStretch, candPin, clothFaces, clothDmInv, clothMat, faceCornerGrad]);
+    const bgClothBend = bg(this.pClothBend, [uClothBend, candPin, hinges, hingeMat, hingeCornerGrad]);
+    const bgTet = bg(this.pTetSnh, [uTet, candPin, tets, tetData, tetCornerGrad]);
+    const bgVertexBase = bg(this.pVertexBase, [uVertexBase, posMass, candPin, inertial, extForce, vertProps, analyticColliders, gradBuf]);
+    const bgGatherFace = bg(this.pGatherGrad, [uGather, v2fRowPtr, v2fColIdx, faceCornerGrad, gradBuf]);
+    const bgGatherHinge = bg(this.pGatherGrad, [uGather, v2hRowPtr, v2hColIdx, hingeCornerGrad, gradBuf]);
+    const bgGatherTet = bg(this.pGatherGrad, [uGather, v2tRowPtr, v2tColIdx, tetCornerGrad, gradBuf]);
+    const bgConstraints = bg(this.pConstraints, [uConstraints, candPin, springsBuf, stitchesBuf, gradBuf]);
+    const bgContactVt = bg(this.pContactVt, [uContactEval, candPin, posMass, vertProps, surfFaces, vtPairs, counters, gradBuf]);
+    const bgContactEe = bg(this.pContactEe, [uContactEval, candPin, posMass, vertProps, surfEdges, eePairs, counters, gradBuf]);
+    const bgNnReduce = bg(this.pNnReducePeak, [uNnReduce, gradBuf, candPin, rawGrad, groupStats, groupState]);
+    const bgNnEncode = bg(this.pNnEncode, [uNnStage, rawGrad, histGrad, histUpd, candPin, groupState, this.weightsBuf, h0AndV]);
+    const bgNnUpdate = bg(this.pNnUpdate, [uNnStage, h0AndV, graphRowPtr, graphColIdx, candPin, this.weightsBuf, direction, poolBuckets]);
+    const bgNnFinish = bg(this.pNnScaleHead, [uNnStage, poolBuckets, groupStats, this.weightsBuf, groupState]);
+    const bgNnPropose = bg(this.pNnPropose, [uPropose, candPin, direction, groupState, pinTargets, proposed]);
+    const bgCommitNoDat = bg(this.pCommitNoDat, [uPropose, candPin, proposed, rawGrad, histGrad, histUpd]);
+
+    const bgHashFace = bg(this.pHashCenters, [uHashFace, candPin, surfFaces, faceCenters, faceKeys, faceCounts, faceHashMeta, faceOrder]);
+    const bgHashEdge = bg(this.pHashCenters, [uHashEdge, candPin, surfEdges, edgeCenters, edgeKeys, edgeCounts, edgeHashMeta, edgeOrder]);
+    const bgScanFace = bg(this.pScanBlocks, [faceCounts, faceOffsets, faceBlockSums]);
+    const bgScanEdge = bg(this.pScanBlocks, [edgeCounts, edgeOffsets, edgeBlockSums]);
+    const bgQueryVt = bg(this.pQueryVt, [uQueryVt, candPin, surfFaces, faceOffsets, faceOrder, vtFilterRowPtr, vtFilterColIdx, vtPairs, counters]);
+    const bgQueryEe = bg(this.pQueryEe, [uQueryEe, candPin, surfEdges, edgeOffsets, edgeOrder, eeFilterRowPtr, eeFilterColIdx, eePairs, counters]);
+
+    const bgDatInit = bg(this.pDatInit, [uDatInit, candPin, proposed, analyticColliders, dispBuf, fractionsU32, refreshFlag]);
+    const bgDatVt = bg(this.pDatVt, [uDatPair, candPin, dispBuf, surfFaces, vtPairs, counters, fractionsU32]);
+    const bgDatEe = bg(this.pDatEe, [uDatPair, candPin, dispBuf, surfEdges, eePairs, counters, fractionsU32]);
+    const bgDatCommitIter = bg(this.pDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+    const bgDatCommitInit = bg(this.pDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+
+    const bgIndirectForce = bg(this.pIndirectRefresh, [uIndirectForce, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
+    const bgIndirectCond = bg(this.pIndirectRefresh, [uIndirectCond, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
+
+    const bgUtilZeroFace = bg(this.pCondZeroU32, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
+    const bgUtilZeroEdge = bg(this.pCondZeroU32, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
+    const bgUtilCopyFaceCur = bg(this.pCondCopyU32, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
+    const bgUtilCopyEdgeCur = bg(this.pCondCopyU32, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
+    const bgUtilCopyRefPos = bg(this.pCondCopyVec4, [uUtilVerts, faceOffsets, faceCounts, candPin, refPos]);
+    const bgExport = bg(this.pExportPack, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32]);
+
+    this.res = {
+      numVerts: data.numVerts,
+      numGroups: data.numGroups,
+      numClothFaces: data.numClothFaces,
+      numHinges: data.numHinges,
+      numTets: data.numTets,
+      numSurfFaces: data.numSurfFaces,
+      numSurfEdges: data.numSurfEdges,
+      vtCap,
+      eeCap,
+      posMass, velCurr, velPrev, inertial, candPin, pinTargets, extForce, vertProps,
+      gradBuf, rawGrad, histGrad, histUpd, h0AndV, direction, proposed,
+      groupStats, groupState, poolBuckets,
+      graphRowPtr, graphColIdx,
+      clothFaces, clothDmInv, clothMat, faceCornerGrad, v2fRowPtr, v2fColIdx,
+      hinges, hingeMat, hingeCornerGrad, v2hRowPtr, v2hColIdx,
+      tets, tetData, tetCornerGrad, v2tRowPtr, v2tColIdx,
+      surfFaces, surfEdges, vtFilterRowPtr, vtFilterColIdx, eeFilterRowPtr, eeFilterColIdx,
+      faceCenters, faceKeys, faceCounts, faceOffsets, faceBlockSums, faceOrder, faceHashMeta,
+      edgeCenters, edgeKeys, edgeCounts, edgeOffsets, edgeBlockSums, edgeOrder, edgeHashMeta,
+      vtPairs, eePairs, counters, indirectArgs,
+      dispBuf, fractionsU32, refPos, refreshFlag,
+      analyticColliders, analyticCapacity, springsBuf, springsCapacity, stitchesBuf, stitchesCapacity,
+      packedPos, packedNormU32, diagU32,
+      uPredict, uClothStretch, uClothBend, uTet, uVertexBase, uGather, uConstraints, uContactEval,
+      uNnReduce, uNnStage, uPropose, uHashFace, uHashEdge, uQueryVt, uQueryEe,
+      uDatInit, uDatPair, uDatCommitIter, uDatCommitInit, uIndirectForce, uIndirectCond,
+      uUtilHashCells, uUtilVerts, uExport,
+      bgPredict, bgClothStretch, bgClothBend, bgTet, bgVertexBase,
+      bgGatherFace, bgGatherHinge, bgGatherTet, bgConstraints, bgContactVt, bgContactEe,
+      bgNnReduce, bgNnEncode, bgNnUpdate, bgNnFinish, bgNnPropose, bgCommitNoDat,
+      bgHashFace, bgHashEdge, bgScanFace, bgScanEdge, bgQueryVt, bgQueryEe,
+      bgDatInit, bgDatVt, bgDatEe, bgDatCommitIter, bgDatCommitInit,
+      bgIndirectForce, bgIndirectCond,
+      bgUtilZeroFace, bgUtilZeroEdge, bgUtilCopyFaceCur, bgUtilCopyEdgeCur, bgUtilCopyRefPos,
+      bgExport,
+      allBuffers,
+    };
+
+    this.hasInitialSnapshot = false;
+    this.rebuildTriMeshBindGroups();
+    // Export initial packed positions and normals immediately so visual bindings work before first step
+    const enc = dev.createCommandEncoder({ label: 'nedo-initial-export' });
+    this.encodeRenderExport(enc);
+    dev.queue.submit([enc.finish()]);
+  }
+
+  addTriMeshCollider(
+    id: number,
+    bvh: FlatBvhData,
+    friction: number,
+    maxQueryDist: number,
+    pos: [number, number, number],
+    quat: [number, number, number, number],
+  ): GpuTriMeshColliderResource {
+    const dev = this.device;
+    const nodesBuf = createStorageBufferWithData(dev, `trimesh-${id}-bvh`, bvh.nodes);
+    const vertsBuf = createStorageBufferWithData(dev, `trimesh-${id}-verts`, bvh.vertPosNorm);
+    const trisBuf = createStorageBufferWithData(dev, `trimesh-${id}-tris`, bvh.orderedTris);
+    const uniformBuf = dev.createBuffer({
+      label: `trimesh-${id}-uniform`,
+      size: 80, // 4 vec4s + 4 scalars
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const res: GpuTriMeshColliderResource = {
+      id,
+      enabled: true,
+      friction,
+      maxQueryDist,
+      pos: [...pos],
+      prevPos: [...pos],
+      quat: [...quat],
+      prevQuat: [...quat],
+      nodesBuf,
+      vertsBuf,
+      trisBuf,
+      uniformBuf,
+      bindGroup: null,
+    };
+    this.triMeshes.push(res);
+    this.rebuildTriMeshBindGroups();
+    return res;
+  }
+
+  updateTriMeshBvh(res: GpuTriMeshColliderResource, bvh: FlatBvhData): void {
+    const dev = this.device;
+    res.nodesBuf.destroy();
+    res.vertsBuf.destroy();
+    res.trisBuf.destroy();
+    res.nodesBuf = createStorageBufferWithData(dev, `trimesh-${res.id}-bvh`, bvh.nodes);
+    res.vertsBuf = createStorageBufferWithData(dev, `trimesh-${res.id}-verts`, bvh.vertPosNorm);
+    res.trisBuf = createStorageBufferWithData(dev, `trimesh-${res.id}-tris`, bvh.orderedTris);
+    this.rebuildTriMeshBindGroups();
+  }
+
+  removeTriMeshCollider(id: number): void {
+    const idx = this.triMeshes.findIndex((m) => m.id === id);
+    if (idx >= 0) {
+      const m = this.triMeshes[idx];
+      m.nodesBuf.destroy();
+      m.vertsBuf.destroy();
+      m.trisBuf.destroy();
+      m.uniformBuf.destroy();
+      this.triMeshes.splice(idx, 1);
+    }
+  }
+
+  private rebuildTriMeshBindGroups(): void {
+    if (!this.res) return;
+    const r = this.res;
+    for (const tm of this.triMeshes) {
+      tm.bindGroup = this.device.createBindGroup({
+        layout: this.pBvhTriMesh.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: tm.uniformBuf } },
+          { binding: 1, resource: { buffer: r.posMass } },
+          { binding: 2, resource: { buffer: r.candPin } },
+          { binding: 3, resource: { buffer: r.vertProps } },
+          { binding: 4, resource: { buffer: tm.nodesBuf } },
+          { binding: 5, resource: { buffer: tm.vertsBuf } },
+          { binding: 6, resource: { buffer: tm.trisBuf } },
+          { binding: 7, resource: { buffer: r.gradBuf } },
+        ],
+      });
+    }
+  }
+
+  // ── Fast Dynamic Data Uploads ───────────────────────────────────────────
+
+  uploadVertexSubranges(
+    posMass?: Float32Array,
+    velCurr?: Float32Array,
+    velPrev?: Float32Array,
+    candPin?: Float32Array,
+    pinTargets?: Float32Array,
+    extForce?: Float32Array,
+    vertProps?: Float32Array,
+  ): void {
+    if (!this.res) return;
+    const q = this.device.queue;
+    if (posMass) q.writeBuffer(this.res.posMass, 0, posMass.buffer, posMass.byteOffset, posMass.byteLength);
+    if (velCurr) q.writeBuffer(this.res.velCurr, 0, velCurr.buffer, velCurr.byteOffset, velCurr.byteLength);
+    if (velPrev) q.writeBuffer(this.res.velPrev, 0, velPrev.buffer, velPrev.byteOffset, velPrev.byteLength);
+    if (candPin) q.writeBuffer(this.res.candPin, 0, candPin.buffer, candPin.byteOffset, candPin.byteLength);
+    if (pinTargets) q.writeBuffer(this.res.pinTargets, 0, pinTargets.buffer, pinTargets.byteOffset, pinTargets.byteLength);
+    if (extForce) q.writeBuffer(this.res.extForce, 0, extForce.buffer, extForce.byteOffset, extForce.byteLength);
+    if (vertProps) q.writeBuffer(this.res.vertProps, 0, vertProps.buffer, vertProps.byteOffset, vertProps.byteLength);
+  }
+
+  uploadBodyMaterialBuffers(
+    clothMat?: Float32Array,
+    hingeMat?: Float32Array,
+    tetData?: Float32Array,
+  ): void {
+    if (!this.res) return;
+    const q = this.device.queue;
+    if (clothMat && clothMat.byteLength) q.writeBuffer(this.res.clothMat, 0, clothMat.buffer, clothMat.byteOffset, clothMat.byteLength);
+    if (hingeMat && hingeMat.byteLength) q.writeBuffer(this.res.hingeMat, 0, hingeMat.buffer, hingeMat.byteOffset, hingeMat.byteLength);
+    if (tetData && tetData.byteLength) q.writeBuffer(this.res.tetData, 0, tetData.buffer, tetData.byteOffset, tetData.byteLength);
+  }
+
+  resetHistoryForRange(vertOffset: number, vertCount: number, groupId: number): void {
+    if (!this.res) return;
+    const zeros = new Float32Array(vertCount * 4);
+    const q = this.device.queue;
+    q.writeBuffer(this.res.histGrad, vertOffset * 16, zeros);
+    q.writeBuffer(this.res.histUpd, vertOffset * 16, zeros);
+    const logInit = Math.log(this.initialScale);
+    const gs = new Float32Array([logInit, logInit, logInit, 1.0]);
+    q.writeBuffer(this.res.groupState, groupId * 16, gs);
+    this.hasInitialSnapshot = false;
+  }
+
+  uploadAnalyticColliders(data: Float32Array, count: number): void {
+    if (!this.res || count === 0) return;
+    const r = this.res;
+    if (count > r.analyticCapacity) {
+      const nextCap = Math.max(count, r.analyticCapacity * 2);
+      const newBuf = createStorageBuffer(this.device, 'analyticColliders', nextCap * ANALYTIC_COLLIDER_FLOATS * 4);
+      r.analyticColliders.destroy();
+      const idx = r.allBuffers.indexOf(r.analyticColliders);
+      if (idx >= 0) r.allBuffers[idx] = newBuf;
+      else r.allBuffers.push(newBuf);
+      r.analyticColliders = newBuf;
+      r.analyticCapacity = nextCap;
+      r.bgVertexBase = this.device.createBindGroup({
+        layout: this.pVertexBase.getBindGroupLayout(0),
+        entries: [
+          r.uVertexBase, r.posMass, r.candPin, r.inertial, r.extForce, r.vertProps, r.analyticColliders, r.gradBuf,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+      r.bgDatInit = this.device.createBindGroup({
+        layout: this.pDatInit.getBindGroupLayout(0),
+        entries: [
+          r.uDatInit, r.candPin, r.proposed, r.analyticColliders, r.dispBuf, r.fractionsU32, r.refreshFlag,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+    }
+    this.device.queue.writeBuffer(r.analyticColliders, 0, data.buffer, data.byteOffset, count * ANALYTIC_COLLIDER_FLOATS * 4);
+  }
+
+  uploadConstraints(springsData: Float32Array, springCount: number, stitchesData: Float32Array, stitchCount: number): void {
+    if (!this.res) return;
+    const r = this.res;
+    let rebind = false;
+    if (springCount > r.springsCapacity) {
+      const nextCap = Math.max(springCount, r.springsCapacity * 2);
+      const nb = createStorageBuffer(this.device, 'springsBuf', nextCap * 32);
+      r.springsBuf.destroy();
+      const idx = r.allBuffers.indexOf(r.springsBuf);
+      if (idx >= 0) r.allBuffers[idx] = nb;
+      r.springsBuf = nb;
+      r.springsCapacity = nextCap;
+      rebind = true;
+    }
+    if (stitchCount > r.stitchesCapacity) {
+      const nextCap = Math.max(stitchCount, r.stitchesCapacity * 2);
+      const nb = createStorageBuffer(this.device, 'stitchesBuf', nextCap * 32);
+      r.stitchesBuf.destroy();
+      const idx = r.allBuffers.indexOf(r.stitchesBuf);
+      if (idx >= 0) r.allBuffers[idx] = nb;
+      r.stitchesBuf = nb;
+      r.stitchesCapacity = nextCap;
+      rebind = true;
+    }
+    if (rebind) {
+      r.bgConstraints = this.device.createBindGroup({
+        layout: this.pConstraints.getBindGroupLayout(0),
+        entries: [r.uConstraints, r.candPin, r.springsBuf, r.stitchesBuf, r.gradBuf].map(
+          (buffer, binding) => ({ binding, resource: { buffer } }),
+        ),
+      });
+    }
+    if (springCount > 0) {
+      this.device.queue.writeBuffer(r.springsBuf, 0, springsData.buffer, springsData.byteOffset, springCount * 32);
+    }
+    if (stitchCount > 0) {
+      this.device.queue.writeBuffer(r.stitchesBuf, 0, stitchesData.buffer, stitchesData.byteOffset, stitchCount * 32);
+    }
+  }
+
+  growPairBuffers(newVtCap: number, newEeCap: number): void {
+    if (!this.res) return;
+    const r = this.res;
+    if (newVtCap > r.vtCap) {
+      const nb = createStorageBuffer(this.device, 'vtPairs', newVtCap * 8);
+      r.vtPairs.destroy();
+      const idx = r.allBuffers.indexOf(r.vtPairs);
+      if (idx >= 0) r.allBuffers[idx] = nb;
+      r.vtPairs = nb;
+      r.vtCap = newVtCap;
+    }
+    if (newEeCap > r.eeCap) {
+      const nb = createStorageBuffer(this.device, 'eePairs', newEeCap * 8);
+      r.eePairs.destroy();
+      const idx = r.allBuffers.indexOf(r.eePairs);
+      if (idx >= 0) r.allBuffers[idx] = nb;
+      r.eePairs = nb;
+      r.eeCap = newEeCap;
+    }
+    const bg = (pipeline: GPUComputePipeline, entries: GPUBuffer[]) =>
+      this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+    r.bgQueryVt = bg(this.pQueryVt, [r.uQueryVt, r.candPin, r.surfFaces, r.faceOffsets, r.faceOrder, r.vtFilterRowPtr, r.vtFilterColIdx, r.vtPairs, r.counters]);
+    r.bgQueryEe = bg(this.pQueryEe, [r.uQueryEe, r.candPin, r.surfEdges, r.edgeOffsets, r.edgeOrder, r.eeFilterRowPtr, r.eeFilterColIdx, r.eePairs, r.counters]);
+    r.bgContactVt = bg(this.pContactVt, [r.uContactEval, r.candPin, r.posMass, r.vertProps, r.surfFaces, r.vtPairs, r.counters, r.gradBuf]);
+    r.bgContactEe = bg(this.pContactEe, [r.uContactEval, r.candPin, r.posMass, r.vertProps, r.surfEdges, r.eePairs, r.counters, r.gradBuf]);
+    r.bgDatVt = bg(this.pDatVt, [r.uDatPair, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.fractionsU32]);
+    r.bgDatEe = bg(this.pDatEe, [r.uDatPair, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.fractionsU32]);
+    this.hasInitialSnapshot = false;
+  }
+
+  // ── Uniform Updates (Zero Allocation) ───────────────────────────────────
+
+  private writeStepUniforms(cfg: GpuStepUniforms): void {
+    const r = this.res!;
+    const q = this.device.queue;
+    const f = this._f32Scratch;
+    const u = this._u32Scratch;
+    const [gx, gy, gz] = cfg.gravity;
+    const gMag = Math.hypot(gx, gy, gz);
+
+    // uPredict (32 B)
+    f[0] = cfg.dt;
+    f[1] = 1.0 / cfg.dt;
+    f[2] = gx;
+    f[3] = gy;
+    f[4] = gz;
+    f[5] = gMag;
+    u[6] = cfg.initMode;
+    u[7] = r.numVerts;
+    q.writeBuffer(r.uPredict, 0, u.buffer, 0, 32);
+
+    // uVertexBase (48 B)
+    f[0] = 1.0 / (cfg.dt * cfg.dt);
+    f[1] = gx;
+    f[2] = gy;
+    f[3] = gz;
+    f[4] = cfg.bodyContactRadius;
+    f[5] = cfg.bodyContactStiffness;
+    f[6] = cfg.frictionEps * cfg.dt;
+    u[7] = r.numVerts;
+    u[8] = cfg.numAnalyticColliders;
+    u[9] = 0; u[10] = 0; u[11] = 0;
+    q.writeBuffer(r.uVertexBase, 0, u.buffer, 0, 48);
+
+    // uConstraints (16 B)
+    u[0] = cfg.numSprings;
+    u[1] = cfg.numStitches;
+    u[2] = 0; u[3] = 0;
+    q.writeBuffer(r.uConstraints, 0, u.buffer, 0, 16);
+
+    // uContactEval (32 B)
+    f[0] = cfg.clothContactRadius;
+    f[1] = cfg.selfContact ? cfg.clothContactStiffness : 0.0;
+    f[2] = cfg.frictionEps * cfg.dt;
+    f[3] = cfg.edgeEps;
+    u[4] = r.vtCap;
+    u[5] = r.eeCap;
+    u[6] = 0; u[7] = 0;
+    q.writeBuffer(r.uContactEval, 0, u.buffer, 0, 32);
+
+    // uHashFace & uHashEdge (16 B)
+    u[0] = r.numSurfFaces; u[1] = 0; f[2] = cfg.queryRadius; u[3] = 0;
+    q.writeBuffer(r.uHashFace, 0, u.buffer, 0, 16);
+    u[0] = r.numSurfEdges; u[1] = 1; f[2] = cfg.queryRadius; u[3] = 0;
+    q.writeBuffer(r.uHashEdge, 0, u.buffer, 0, 16);
+
+    // uQueryVt & uQueryEe (16 B)
+    u[0] = r.numVerts; u[1] = r.numSurfFaces; f[2] = cfg.queryRadius; u[3] = r.vtCap;
+    q.writeBuffer(r.uQueryVt, 0, u.buffer, 0, 16);
+    u[0] = r.numSurfEdges; f[1] = cfg.queryRadius; f[2] = cfg.edgeEps; u[3] = r.eeCap;
+    q.writeBuffer(r.uQueryEe, 0, u.buffer, 0, 16);
+
+    // uDatInit (16 B)
+    u[0] = r.numVerts; u[1] = cfg.numAnalyticColliders; f[2] = cfg.datGamma; f[3] = cfg.bodyContactRadius;
+    q.writeBuffer(r.uDatInit, 0, u.buffer, 0, 16);
+
+    // uDatPair (16 B)
+    f[0] = cfg.datGamma; u[1] = r.vtCap; u[2] = r.eeCap; u[3] = 0;
+    q.writeBuffer(r.uDatPair, 0, u.buffer, 0, 16);
+
+    // uDatCommitIter & uDatCommitInit (16 B)
+    const budgetR = 0.5 * cfg.datGamma * cfg.queryRadius;
+    const refreshR = budgetR * (1.0 - 1e-6);
+    u[0] = r.numVerts; f[1] = budgetR; f[2] = refreshR; u[3] = 1;
+    q.writeBuffer(r.uDatCommitIter, 0, u.buffer, 0, 16);
+    u[3] = 0;
+    q.writeBuffer(r.uDatCommitInit, 0, u.buffer, 0, 16);
+
+    // uIndirectForce & uIndirectCond (32 B)
+    u[0] = r.numVerts; u[1] = r.numSurfFaces; u[2] = r.numSurfEdges;
+    u[3] = r.vtCap; u[4] = r.eeCap; u[5] = 1; u[6] = 0; u[7] = 0;
+    q.writeBuffer(r.uIndirectForce, 0, u.buffer, 0, 32);
+    u[5] = 0;
+    q.writeBuffer(r.uIndirectCond, 0, u.buffer, 0, 32);
+
+    // TriMesh collider uniforms
+    for (const tm of this.triMeshes) {
+      if (!tm.enabled) continue;
+      const arr = new ArrayBuffer(80);
+      const tf = new Float32Array(arr);
+      const tu = new Uint32Array(arr);
+      tf[0] = tm.pos[0]; tf[1] = tm.pos[1]; tf[2] = tm.pos[2]; tf[3] = tm.friction;
+      tf[4] = tm.prevPos[0]; tf[5] = tm.prevPos[1]; tf[6] = tm.prevPos[2]; tf[7] = tm.maxQueryDist;
+      tf[8] = tm.quat[0]; tf[9] = tm.quat[1]; tf[10] = tm.quat[2]; tf[11] = tm.quat[3];
+      tf[12] = tm.prevQuat[0]; tf[13] = tm.prevQuat[1]; tf[14] = tm.prevQuat[2]; tf[15] = tm.prevQuat[3];
+      tf[16] = cfg.bodyContactRadius;
+      tf[17] = cfg.bodyContactStiffness;
+      tf[18] = cfg.frictionEps * cfg.dt;
+      tu[19] = r.numVerts;
+      q.writeBuffer(tm.uniformBuf, 0, arr);
+    }
+  }
+
+  // ── Conditional Indirect Spatial-Hash Refresh Helper ───────────────────
+
+  private encodeConditionalDetect(pass: GPUComputePassEncoder, force: boolean): void {
+    const r = this.res!;
+    if (r.numSurfFaces === 0 && r.numSurfEdges === 0) return;
+
+    // 1. Set indirect workgroup counts (0 if !force && refreshFlag == 0)
+    pass.setPipeline(this.pIndirectRefresh);
+    pass.setBindGroup(0, force ? r.bgIndirectForce : r.bgIndirectCond);
+    pass.dispatchWorkgroups(1);
+
+    // 2. Zero histogram arrays (indirect offset 21*4 = 84)
+    pass.setPipeline(this.pCondZeroU32);
+    pass.setBindGroup(0, r.bgUtilZeroFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 21 * 4);
+    pass.setBindGroup(0, r.bgUtilZeroEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 21 * 4);
+
+    // 3. Centers & max extent
+    pass.setPipeline(this.pHashCenters);
+    pass.setBindGroup(0, r.bgHashFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 6 * 4);
+    pass.setBindGroup(0, r.bgHashEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 9 * 4);
+
+    // 4. Keys & histogram + cell size
+    pass.setPipeline(this.pHashKeys);
+    pass.setBindGroup(0, r.bgHashFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 6 * 4);
+    pass.setBindGroup(0, r.bgHashEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 9 * 4);
+
+    // 5. Copy cellSize into offsets[32769]
+    pass.setPipeline(this.pIndirectFinalizePairs);
+    pass.setBindGroup(0, r.bgIndirectCond);
+    pass.dispatchWorkgroups(1);
+
+    // 6. 3-level Blelloch prefix sum on faceCounts & edgeCounts
+    pass.setPipeline(this.pScanBlocks);
+    pass.setBindGroup(0, r.bgScanFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 15 * 4);
+    pass.setBindGroup(0, r.bgScanEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 15 * 4);
+
+    pass.setPipeline(this.pScanBlockSums);
+    pass.setBindGroup(0, r.bgScanFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 18 * 4);
+    pass.setBindGroup(0, r.bgScanEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 18 * 4);
+
+    pass.setPipeline(this.pScanAddOffsets);
+    pass.setBindGroup(0, r.bgScanFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 15 * 4);
+    pass.setBindGroup(0, r.bgScanEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 15 * 4);
+
+    // 7. Copy offsets -> cursors (reusing counts buffers) & scatter primitive order
+    pass.setPipeline(this.pCondCopyU32);
+    pass.setBindGroup(0, r.bgUtilCopyFaceCur);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 21 * 4);
+    pass.setBindGroup(0, r.bgUtilCopyEdgeCur);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 21 * 4);
+
+    pass.setPipeline(this.pHashScatter);
+    pass.setBindGroup(0, r.bgHashFace);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 6 * 4);
+    pass.setBindGroup(0, r.bgHashEdge);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 9 * 4);
+
+    // 8. Query VT and EE pairs
+    pass.setPipeline(this.pQueryVt);
+    pass.setBindGroup(0, r.bgQueryVt);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+
+    pass.setPipeline(this.pQueryEe);
+    pass.setBindGroup(0, r.bgQueryEe);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 9 * 4);
+
+    // 9. Snapshot refPos = candPin
+    pass.setPipeline(this.pCondCopyVec4);
+    pass.setBindGroup(0, r.bgUtilCopyRefPos);
+    pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+
+    // 10. Compute indirect pair workgroup counts for contact & DAT passes
+    pass.setPipeline(this.pIndirectFinalizePairs);
+    pass.setBindGroup(0, r.bgIndirectCond);
+    pass.dispatchWorkgroups(1);
+  }
+
+  private encodeDatProject(pass: GPUComputePassEncoder, writeHistory: boolean, useSelfContact: boolean): void {
+    const r = this.res!;
+    const vertWg = Math.ceil(r.numVerts / 64);
+
+    pass.setPipeline(this.pDatInit);
+    pass.setBindGroup(0, r.bgDatInit);
+    pass.dispatchWorkgroups(vertWg);
+
+    if (useSelfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0)) {
+      pass.setPipeline(this.pDatVt);
+      pass.setBindGroup(0, r.bgDatVt);
+      pass.dispatchWorkgroupsIndirect(r.indirectArgs, 0);
+
+      pass.setPipeline(this.pDatEe);
+      pass.setBindGroup(0, r.bgDatEe);
+      pass.dispatchWorkgroupsIndirect(r.indirectArgs, 3 * 4);
+    }
+
+    pass.setPipeline(this.pDatCommit);
+    pass.setBindGroup(0, writeHistory ? r.bgDatCommitIter : r.bgDatCommitInit);
+    pass.dispatchWorkgroups(vertWg);
+
+    if (useSelfContact) {
+      this.encodeConditionalDetect(pass, false);
+    }
+  }
+
+  /**
+   * Encode `substeps` complete implicit Euler NeDO steps + render export into `encoder`.
+   * Zero CPU-GPU synchronization, zero heap allocations.
+   */
+  encodeSubsteps(encoder: GPUCommandEncoder, substeps: number, cfg: GpuStepUniforms): void {
+    if (!this.res || substeps <= 0) return;
+    const r = this.res;
+    this.writeStepUniforms(cfg);
+
+    const vertWg = Math.ceil(r.numVerts / 64);
+    const faceWg = Math.ceil(r.numClothFaces / 64);
+    const hingeWg = Math.ceil(r.numHinges / 64);
+    const tetWg = Math.ceil(r.numTets / 64);
+    const groupWg = Math.ceil(r.numGroups / 64);
+    const constraintCount = Math.max(cfg.numSprings, cfg.numStitches);
+    const constraintWg = Math.ceil(constraintCount / 64);
+
+    const nnWgX = Math.min(r.numVerts, MAX_WG_X);
+    const nnWgY = Math.ceil(r.numVerts / MAX_WG_X);
+
+    const doSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
+
+    for (let s = 0; s < substeps; s++) {
+      // Predict pass (+ initial spatial hash snapshot on first step or when !dat)
+      {
+        const pass = encoder.beginComputePass({ label: 'nedo-predict' });
+        pass.setPipeline(this.pPredict);
+        pass.setBindGroup(0, r.bgPredict);
+        pass.dispatchWorkgroups(vertWg);
+
+        if (doSelf && (!this.hasInitialSnapshot || !cfg.dat)) {
+          this.encodeConditionalDetect(pass, true);
+          this.hasInitialSnapshot = true;
+        }
+        pass.end();
+      }
+
+      // Solver iterations
+      for (let iter = 0; iter < cfg.iterations; iter++) {
+        // Clear groupStats & poolBuckets (fast GPU clearBuffer commands, zero shader)
+        encoder.clearBuffer(r.groupStats);
+        encoder.clearBuffer(r.poolBuckets);
+
+        const pass = encoder.beginComputePass({ label: `nedo-iter-${iter}` });
+
+        // 1. Base vertex gradient (inertia + gravity + extForce + analytic colliders)
+        pass.setPipeline(this.pVertexBase);
+        pass.setBindGroup(0, r.bgVertexBase);
+        pass.dispatchWorkgroups(vertWg);
+
+        // 2. GPU Flat-BVH Triangle Mesh Colliders
+        for (let t = 0; t < this.triMeshes.length; t++) {
+          const tm = this.triMeshes[t];
+          if (!tm.enabled || !tm.bindGroup) continue;
+          pass.setPipeline(this.pBvhTriMesh);
+          pass.setBindGroup(0, tm.bindGroup);
+          pass.dispatchWorkgroups(vertWg);
+        }
+
+        // 3. Deterministic Cloth Stretching + Bending (element -> static CSR gather)
+        if (r.numClothFaces > 0) {
+          pass.setPipeline(this.pClothStretch);
+          pass.setBindGroup(0, r.bgClothStretch);
+          pass.dispatchWorkgroups(faceWg);
+          pass.setPipeline(this.pGatherGrad);
+          pass.setBindGroup(0, r.bgGatherFace);
+          pass.dispatchWorkgroups(vertWg);
+        }
+        if (r.numHinges > 0) {
+          pass.setPipeline(this.pClothBend);
+          pass.setBindGroup(0, r.bgClothBend);
+          pass.dispatchWorkgroups(hingeWg);
+          pass.setPipeline(this.pGatherGrad);
+          pass.setBindGroup(0, r.bgGatherHinge);
+          pass.dispatchWorkgroups(vertWg);
+        }
+
+        // 4. Deterministic Stable Neo-Hookean Tetrahedra (element -> static CSR gather)
+        if (r.numTets > 0) {
+          pass.setPipeline(this.pTetSnh);
+          pass.setBindGroup(0, r.bgTet);
+          pass.dispatchWorkgroups(tetWg);
+          pass.setPipeline(this.pGatherGrad);
+          pass.setBindGroup(0, r.bgGatherTet);
+          pass.dispatchWorkgroups(vertWg);
+        }
+
+        // 5. Springs & stitches
+        if (constraintCount > 0) {
+          pass.setPipeline(this.pConstraints);
+          pass.setBindGroup(0, r.bgConstraints);
+          pass.dispatchWorkgroups(constraintWg);
+        }
+
+        // 6. Dynamic VT & EE self/inter-body contact & friction (indirect dispatch!)
+        if (doSelf && cfg.clothContactStiffness > 0) {
+          pass.setPipeline(this.pContactVt);
+          pass.setBindGroup(0, r.bgContactVt);
+          pass.dispatchWorkgroupsIndirect(r.indirectArgs, 0);
+
+          pass.setPipeline(this.pContactEe);
+          pass.setBindGroup(0, r.bgContactEe);
+          pass.dispatchWorkgroupsIndirect(r.indirectArgs, 3 * 4);
+        }
+
+        // 7. NeDO 4-Stage Fused GNN Forward
+        pass.setPipeline(this.pNnReducePeak);
+        pass.setBindGroup(0, r.bgNnReduce);
+        pass.dispatchWorkgroups(vertWg);
+
+        pass.setPipeline(this.pNnReduceSq);
+        pass.setBindGroup(0, r.bgNnReduce);
+        pass.dispatchWorkgroups(vertWg);
+
+        pass.setPipeline(this.pNnReduceFinalize);
+        pass.setBindGroup(0, r.bgNnReduce);
+        pass.dispatchWorkgroups(groupWg);
+
+        pass.setPipeline(this.pNnEncode);
+        pass.setBindGroup(0, r.bgNnEncode);
+        pass.dispatchWorkgroups(nnWgX, nnWgY);
+
+        pass.setPipeline(this.pNnUpdate);
+        pass.setBindGroup(0, r.bgNnUpdate);
+        pass.dispatchWorkgroups(nnWgX, nnWgY);
+
+        pass.setPipeline(this.pNnScaleHead);
+        pass.setBindGroup(0, r.bgNnFinish);
+        pass.dispatchWorkgroups(r.numGroups);
+
+        pass.setPipeline(this.pNnPropose);
+        pass.setBindGroup(0, r.bgNnPropose);
+        pass.dispatchWorkgroups(vertWg);
+
+        // 8. DAT Truncation + History Commit (or direct commit if !dat)
+        if (cfg.dat) {
+          this.encodeDatProject(pass, true, doSelf);
+        } else {
+          pass.setPipeline(this.pCommitNoDat);
+          pass.setBindGroup(0, r.bgCommitNoDat);
+          pass.dispatchWorkgroups(vertWg);
+        }
+
+        pass.end();
+      }
+
+      // Finalize substep: prevVel = vel; vel = (cand - pos) / dt; pos = cand
+      {
+        const pass = encoder.beginComputePass({ label: 'nedo-finalize' });
+        pass.setPipeline(this.pFinalize);
+        pass.setBindGroup(0, r.bgPredict);
+        pass.dispatchWorkgroups(vertWg);
+        pass.end();
+      }
+    }
+
+    // Export packed float32x3 positions + smooth normals + diagnostics
+    this.encodeRenderExport(encoder);
+  }
+
+  encodeRenderExport(encoder: GPUCommandEncoder): void {
+    if (!this.res) return;
+    const r = this.res;
+    const vertWg = Math.ceil(r.numVerts / 64);
+    const primWg = Math.ceil(Math.max(r.numSurfFaces, r.numTets) / 64);
+
+    const pass = encoder.beginComputePass({ label: 'nedo-render-export' });
+    pass.setPipeline(this.pExportPack);
+    pass.setBindGroup(0, r.bgExport);
+    pass.dispatchWorkgroups(vertWg);
+
+    if (primWg > 0) {
+      pass.setPipeline(this.pExportNormals);
+      pass.setBindGroup(0, r.bgExport);
+      pass.dispatchWorkgroups(primWg);
+    }
+
+    pass.setPipeline(this.pExportNormalize);
+    pass.setBindGroup(0, r.bgExport);
+    pass.dispatchWorkgroups(vertWg);
+    pass.end();
+  }
+
+  // ── Async Readbacks ─────────────────────────────────────────────────────
+
+  async readPackedBufferRange(
+    src: GPUBuffer,
+    byteOffset: number,
+    byteLength: number,
+    out?: Float32Array,
+  ): Promise<Float32Array> {
+    const dev = this.device;
+    const staging = dev.createBuffer({
+      label: 'nedo-readback-tmp',
+      size: alignBufferSize(byteLength),
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = dev.createCommandEncoder({ label: 'nedo-readback' });
+    enc.copyBufferToBuffer(src, byteOffset, staging, 0, byteLength);
+    dev.queue.submit([enc.finish()]);
+    await staging.mapAsync(GPUMapMode.READ, 0, byteLength);
+    const mapped = new Float32Array(staging.getMappedRange(0, byteLength));
+    const result = out && out.length >= byteLength / 4 ? out : new Float32Array(byteLength / 4);
+    result.set(mapped);
+    staging.unmap();
+    staging.destroy();
+    return result;
+  }
+
+  async readBodyPositions(vertOffset: number, vertCount: number, out?: Float32Array): Promise<Float32Array> {
+    if (!this.res) return out ?? new Float32Array(0);
+    return this.readPackedBufferRange(this.res.packedPos, vertOffset * 12, vertCount * 12, out);
+  }
+
+  async readBodyVelocities(vertOffset: number, vertCount: number, out?: Float32Array): Promise<Float32Array> {
+    if (!this.res) return out ?? new Float32Array(0);
+    const vec4s = await this.readPackedBufferRange(this.res.velCurr, vertOffset * 16, vertCount * 16);
+    const result = out && out.length >= vertCount * 3 ? out : new Float32Array(vertCount * 3);
+    for (let i = 0; i < vertCount; i++) {
+      result[i * 3] = vec4s[i * 4];
+      result[i * 3 + 1] = vec4s[i * 4 + 1];
+      result[i * 3 + 2] = vec4s[i * 4 + 2];
+    }
+    return result;
+  }
+
+  async readDiagnostics(): Promise<GpuDiagnosticsData> {
+    if (!this.res) {
+      return {
+        activeVtPairs: 0,
+        activeEePairs: 0,
+        vtOverflow: 0,
+        eeOverflow: 0,
+        vtCapacity: 0,
+        eeCapacity: 0,
+        invertedTetCount: 0,
+        maxSpeed: 0,
+        groupGradRms: [],
+        groupLogScale: [],
+        nanDetected: false,
+      };
+    }
+    const r = this.res;
+    const dev = this.device;
+    const gsBytes = r.numGroups * 16;
+    const totalBytes = 16 + 16 + gsBytes; // counters(16) + diagU32(16) + groupState(G*16)
+    const staging = dev.createBuffer({
+      label: 'nedo-diag-readback',
+      size: alignBufferSize(totalBytes),
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = dev.createCommandEncoder({ label: 'nedo-diag-copy' });
+    enc.copyBufferToBuffer(r.counters, 0, staging, 0, 16);
+    enc.copyBufferToBuffer(r.diagU32, 0, staging, 16, 16);
+    enc.copyBufferToBuffer(r.groupState, 0, staging, 32, gsBytes);
+    dev.queue.submit([enc.finish()]);
+
+    await staging.mapAsync(GPUMapMode.READ, 0, totalBytes);
+    const raw = staging.getMappedRange(0, totalBytes);
+    const u32 = new Uint32Array(raw);
+    const f32 = new Float32Array(raw);
+
+    const activeVtPairs = Math.min(u32[0], r.vtCap);
+    const activeEePairs = Math.min(u32[1], r.eeCap);
+    const vtOverflow = u32[2];
+    const eeOverflow = u32[3];
+    const invertedTetCount = u32[4];
+    const maxSpeed = f32[5];
+    const nanDetected = u32[6] !== 0;
+
+    const groupGradRms: number[] = [];
+    const groupLogScale: [number, number, number][] = [];
+    for (let g = 0; g < r.numGroups; g++) {
+      const base = 8 + g * 4;
+      groupLogScale.push([f32[base], f32[base + 1], f32[base + 2]]);
+      groupGradRms.push(f32[base + 3]);
+    }
+
+    staging.unmap();
+    staging.destroy();
+
+    return {
+      activeVtPairs,
+      activeEePairs,
+      vtOverflow,
+      eeOverflow,
+      vtCapacity: r.vtCap,
+      eeCapacity: r.eeCap,
+      invertedTetCount,
+      maxSpeed,
+      groupGradRms,
+      groupLogScale,
+      nanDetected,
+    };
+  }
+
+  private destroyTopology(): void {
+    if (!this.res) return;
+    for (const b of this.res.allBuffers) {
+      b.destroy();
+    }
+    this.res = null;
+    this.hasInitialSnapshot = false;
+  }
+
+  dispose(): void {
+    this.destroyTopology();
+    for (const tm of this.triMeshes) {
+      tm.nodesBuf.destroy();
+      tm.vertsBuf.destroy();
+      tm.trisBuf.destroy();
+      tm.uniformBuf.destroy();
+    }
+    this.triMeshes = [];
+    this.weightsBuf.destroy();
+  }
+}
