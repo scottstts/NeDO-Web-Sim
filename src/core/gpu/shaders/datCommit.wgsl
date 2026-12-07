@@ -27,6 +27,8 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts) { return; }
 
   let cur = candPin[i];
+  let flags = bitcast<u32>(cur.w);
+  let isPinned = (flags & 1u) != 0u;
   let point = cur.xyz;
   let frac = bitcast<f32>(fractionsU32[i]);
   let direction = dispBuf[i].xyz * frac;
@@ -39,7 +41,7 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
   let c = dot(offset, offset) - radius * radius;
 
   var budget = 1.0;
-  if (length(offset + direction) > radius && a > 0.0) {
+  if (!isPinned && radius > 0.0 && length(offset + direction) > radius && a > 0.0) {
     let disc = sqrt(max(b * b - 4.0 * a * c, 0.0));
     var root = 0.0;
     if (b >= 0.0) {
@@ -58,7 +60,7 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     histUpd[i] = vec4<f32>(nextPos - point, 0.0);
   }
 
-  if (budget < 1.0 || length(nextPos - refP) >= params.refreshRadius) {
+  if (radius > 0.0 && (budget < 1.0 || length(nextPos - refP) >= params.refreshRadius)) {
     atomicMax(&refreshFlag[0], 1u);
   }
 }

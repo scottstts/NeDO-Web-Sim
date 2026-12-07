@@ -1,5 +1,6 @@
-// FP16-storage variant of Stage 3 (nn_update) when `shader-f16` is supported.
-// Weights and h0/v activations stored in f16; all dot products, LayerNorm, GELU, and pooling in f32!
+// FP16-storage 4-vertex vectorized Stage 3 (nn_update) when `shader-f16` is supported.
+// Weights and h0/v stored in f16 (2x lower bandwidth); 4 vertices/workgroup = 4x weight reuse;
+// all dot products, LayerNorm, GELU, and pooling strictly in f32!
 // Storage buffers: 7 (<= 8 WebGPU baseline limit).
 
 enable f16;
@@ -38,26 +39,27 @@ const W_DIR2_B: u32 = 103968u;
 @group(0) @binding(6) var<storage, read_write> direction: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> poolBuckets: array<atomic<u32>>;
 
-var<workgroup> smem: array<f32, 96>;
-var<workgroup> smem2: array<f32, 96>;
+var<workgroup> smem: array<vec4<f32>, 96>;
+var<workgroup> smem2: array<vec4<f32>, 96>;
 
-fn silu(x: f32) -> f32 {
-  return x / (1.0 + exp(-x));
+fn silu4(x: vec4<f32>) -> vec4<f32> {
+  return x / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-40.0), vec4<f32>(40.0))));
 }
 
-fn erf_approx(x: f32) -> f32 {
-  let signVal = select(1.0, -1.0, x < 0.0);
+fn erf_approx4(x: vec4<f32>) -> vec4<f32> {
+  let signVal = select(vec4<f32>(1.0), vec4<f32>(-1.0), x < vec4<f32>(0.0));
   let ax = abs(x);
-  let t = 1.0 / (1.0 + 0.3275911 * ax);
+  let t = vec4<f32>(1.0) / (vec4<f32>(1.0) + 0.3275911 * ax);
   let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-  return signVal * (1.0 - poly * exp(-ax * ax));
+  return signVal * (vec4<f32>(1.0) - poly * exp(-ax * ax));
 }
 
-fn gelu_exact(x: f32) -> f32 {
-  return 0.5 * x * (1.0 + erf_approx(x * INV_SQRT2));
+fn gelu_exact4(x: vec4<f32>) -> vec4<f32> {
+  return 0.5 * x * (vec4<f32>(1.0) + erf_approx4(x * INV_SQRT2));
 }
 
-fn reduce_mean_96(c: u32, val: f32) -> f32 {
+fn reduce_mean_96_v4(c: u32, val: vec4<f32>) -> vec4<f32> {
+  workgroupBarrier();
   smem[c] = val;
   workgroupBarrier();
   if (c < 32u) { smem[c] = smem[c] + smem[c + 64u]; }
@@ -74,10 +76,13 @@ fn reduce_mean_96(c: u32, val: f32) -> f32 {
   workgroupBarrier();
   if (c == 0u) { smem[0] = (smem[0] + smem[1]) * (1.0 / 96.0); }
   workgroupBarrier();
-  return smem[0];
+  let res = smem[0];
+  workgroupBarrier();
+  return res;
 }
 
 fn atomic_add_pool(idx: u32, delta: f32) {
+  if (delta == 0.0) { return; }
   var oldBits = atomicLoad(&poolBuckets[idx]);
   loop {
     let nextBits = bitcast<u32>(bitcast<f32>(oldBits) + delta);
@@ -87,16 +92,8 @@ fn atomic_add_pool(idx: u32, delta: f32) {
   }
 }
 
-@compute @workgroup_size(96)
-fn nn_update(
-  @builtin(workgroup_id) wgId: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-  let vid = wgId.y * params.wgStride + wgId.x;
-  if (vid >= params.numVerts) { return; }
-  let c = lid.x;
-
-  let vBase = params.numVerts * 96u;
+fn agg_neighbor_mean(vid: u32, c: u32, vBase: u32) -> f32 {
+  if (vid >= params.numVerts) { return 0.0; }
   let rStart = graphRowPtr[vid];
   let rEnd = graphRowPtr[vid + 1u];
   let deg = max(rEnd - rStart, 1u);
@@ -105,68 +102,110 @@ fn nn_update(
     let nbr = graphColIdx[e];
     mSum = mSum + f32(h0AndV[vBase + nbr * 96u + c]);
   }
-  smem[c] = mSum / f32(deg);
+  return mSum / f32(deg);
+}
+
+fn load_h0(vid: u32, c: u32) -> f32 {
+  if (vid >= params.numVerts) { return 0.0; }
+  return f32(h0AndV[vid * 96u + c]);
+}
+
+@compute @workgroup_size(96)
+fn nn_update(
+  @builtin(workgroup_id) wgId: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let baseVid = (wgId.y * params.wgStride + wgId.x) * 4u;
+  if (baseVid >= params.numVerts) { return; }
+  let c = lid.x;
+
+  let vBase = params.numVerts * 96u;
+  smem[c] = vec4<f32>(
+    agg_neighbor_mean(baseVid, c, vBase),
+    agg_neighbor_mean(baseVid + 1u, c, vBase),
+    agg_neighbor_mean(baseVid + 2u, c, vBase),
+    agg_neighbor_mean(baseVid + 3u, c, vBase),
+  );
   workgroupBarrier();
 
-  var r = f32(h0AndV[vid * 96u + c]) + f32(weights[W_PROJ_B + c]);
+  let h0 = vec4<f32>(
+    load_h0(baseVid, c),
+    load_h0(baseVid + 1u, c),
+    load_h0(baseVid + 2u, c),
+    load_h0(baseVid + 3u, c),
+  );
+  var r = h0 + vec4<f32>(f32(weights[W_PROJ_B + c]));
   for (var k = 0u; k < 96u; k = k + 1u) {
-    r = fma(smem[k], f32(weights[W_PROJ_W + k * 96u + c]), r);
+    r = fma(smem[k], vec4<f32>(f32(weights[W_PROJ_W + k * 96u + c])), r);
   }
-  workgroupBarrier();
 
-  let meanR = reduce_mean_96(c, r);
+  let meanR = reduce_mean_96_v4(c, r);
   let diffR = r - meanR;
-  let varR = reduce_mean_96(c, diffR * diffR);
-  let n2 = diffR * inverseSqrt(varR + LN_EPS) * f32(weights[W_NORM2_W + c]) + f32(weights[W_NORM2_B + c]);
+  let varR = reduce_mean_96_v4(c, diffR * diffR);
+  let n2 = diffR * inverseSqrt(varR + vec4<f32>(LN_EPS)) * f32(weights[W_NORM2_W + c]) + vec4<f32>(f32(weights[W_NORM2_B + c]));
   smem2[c] = n2;
   workgroupBarrier();
 
-  var x = r + f32(weights[W_MLP2_B + c]);
+  var x = r + vec4<f32>(f32(weights[W_MLP2_B + c]));
   for (var slice = 0u; slice < 4u; slice = slice + 1u) {
     let outIdx = slice * 96u + c;
-    var h = f32(weights[W_MLP0_B + outIdx]);
+    var h = vec4<f32>(f32(weights[W_MLP0_B + outIdx]));
     for (var k = 0u; k < 96u; k = k + 1u) {
-      h = fma(smem2[k], f32(weights[W_MLP0_W + k * 384u + outIdx]), h);
+      h = fma(smem2[k], vec4<f32>(f32(weights[W_MLP0_W + k * 384u + outIdx])), h);
     }
-    smem[c] = gelu_exact(h);
+    smem[c] = gelu_exact4(h);
     workgroupBarrier();
 
     let wBase = W_MLP2_W + slice * 96u * 96u;
     for (var k = 0u; k < 96u; k = k + 1u) {
-      x = fma(smem[k], f32(weights[wBase + k * 96u + c]), x);
+      x = fma(smem[k], vec4<f32>(f32(weights[wBase + k * 96u + c])), x);
     }
     workgroupBarrier();
   }
 
-  let meanX = reduce_mean_96(c, x);
+  let meanX = reduce_mean_96_v4(c, x);
   let diffX = x - meanX;
-  let varX = reduce_mean_96(c, diffX * diffX);
-  let z = diffX * inverseSqrt(varX + LN_EPS) * f32(weights[W_OUTNORM_W + c]) + f32(weights[W_OUTNORM_B + c]);
+  let varX = reduce_mean_96_v4(c, diffX * diffX);
+  let z = diffX * inverseSqrt(varX + vec4<f32>(LN_EPS)) * f32(weights[W_OUTNORM_W + c]) + vec4<f32>(f32(weights[W_OUTNORM_B + c]));
   smem2[c] = z;
   workgroupBarrier();
 
-  let flags = bitcast<u32>(candPin[vid].w);
-  let g = (flags >> 1u) & 0x3fffffffu;
-  let bucket = vid % params.poolBuckets;
-  atomic_add_pool((g * params.poolBuckets + bucket) * 96u + c, z);
-
-  var d0 = f32(weights[W_DIR0_B + c]);
-  for (var k = 0u; k < 96u; k = k + 1u) {
-    d0 = fma(smem2[k], f32(weights[W_DIR0_W + k * 96u + c]), d0);
+  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x3fffffffu;
+  let bucket = (baseVid >> 2u) % params.poolBuckets;
+  var g0Sum = z.x;
+  for (var lane = 1u; lane < 4u; lane = lane + 1u) {
+    let vid = baseVid + lane;
+    if (vid < params.numVerts) {
+      let g = (bitcast<u32>(candPin[vid].w) >> 1u) & 0x3fffffffu;
+      if (g == g0) {
+        g0Sum = g0Sum + z[lane];
+      } else {
+        atomic_add_pool((g * params.poolBuckets + bucket) * 96u + c, z[lane]);
+      }
+    }
   }
-  smem[c] = silu(d0);
+  atomic_add_pool((g0 * params.poolBuckets + bucket) * 96u + c, g0Sum);
+
+  var d0 = vec4<f32>(f32(weights[W_DIR0_B + c]));
+  for (var k = 0u; k < 96u; k = k + 1u) {
+    d0 = fma(smem2[k], vec4<f32>(f32(weights[W_DIR0_W + k * 96u + c])), d0);
+  }
+  smem[c] = silu4(d0);
   workgroupBarrier();
 
   if (c < 3u) {
-    var d1 = f32(weights[W_DIR2_B + c]);
+    var d1 = vec4<f32>(f32(weights[W_DIR2_B + c]));
     for (var k = 0u; k < 96u; k = k + 1u) {
-      d1 = fma(smem[k], f32(weights[W_DIR2_W + k * 3u + c]), d1);
+      d1 = fma(smem[k], vec4<f32>(f32(weights[W_DIR2_W + k * 3u + c])), d1);
     }
-    smem2[c] = tanh(d1);
+    smem2[c] = tanh(clamp(d1, vec4<f32>(-20.0), vec4<f32>(20.0)));
   }
   workgroupBarrier();
 
-  if (c == 0u) {
-    direction[vid] = vec4<f32>(smem2[0], smem2[1], smem2[2], 0.0);
+  if (c < 4u) {
+    let vid = baseVid + c;
+    if (vid < params.numVerts) {
+      direction[vid] = vec4<f32>(smem2[0][c], smem2[1][c], smem2[2][c], 0.0);
+    }
   }
 }

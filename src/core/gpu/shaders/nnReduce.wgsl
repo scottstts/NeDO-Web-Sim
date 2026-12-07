@@ -84,38 +84,34 @@ fn nn_reduce_sq(
       sq = dot(s, s);
     }
   }
-  smemSq[lane] = sq;
   smemGrp[lane] = g;
   workgroupBarrier();
 
-  // Fast path: check if all active lanes belong to the same group
+  // Reduce all lanes belonging to smemGrp[0] via uniform workgroup tree reduction,
+  // and atomically accumulate any straddling lanes from other groups.
   let g0 = smemGrp[0];
-  var sameGroup = (g0 != 0xffffffffu);
-  if (sameGroup) {
-    for (var k = 1u; k < 64u; k = k + 1u) {
-      let gk = smemGrp[k];
-      if (gk != 0xffffffffu && gk != g0) {
-        sameGroup = false;
-        break;
-      }
+  let inG0 = (g0 != 0xffffffffu) && (g == g0);
+  smemSq[lane] = select(0.0, sq, inG0);
+  workgroupBarrier();
+
+  if (lane < 32u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 32u]; }
+  workgroupBarrier();
+  if (lane < 16u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 16u]; }
+  workgroupBarrier();
+  if (lane < 8u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 8u]; }
+  workgroupBarrier();
+  if (lane < 4u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 2u]; }
+  workgroupBarrier();
+
+  if (lane == 0u && g0 != 0xffffffffu) {
+    let tot = smemSq[0] + smemSq[1];
+    if (tot > 0.0) {
+      atomic_add_f32(g0 * 4u + 1u, tot);
     }
   }
-
-  if (sameGroup) {
-    if (lane < 32u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 32u]; }
-    workgroupBarrier();
-    if (lane < 16u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 16u]; }
-    workgroupBarrier();
-    if (lane < 8u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 8u]; }
-    workgroupBarrier();
-    if (lane < 4u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 4u]; }
-    workgroupBarrier();
-    if (lane < 2u) { smemSq[lane] = smemSq[lane] + smemSq[lane + 2u]; }
-    workgroupBarrier();
-    if (lane == 0u) {
-      atomic_add_f32(g0 * 4u + 1u, smemSq[0] + smemSq[1]);
-    }
-  } else if (g != 0xffffffffu && sq > 0.0) {
+  if (!inG0 && g != 0xffffffffu && sq > 0.0) {
     atomic_add_f32(g * 4u + 1u, sq);
   }
 }

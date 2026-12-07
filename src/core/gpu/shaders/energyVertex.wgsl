@@ -20,7 +20,7 @@ struct VertexGradParams {
 // 96-byte aligned analytic collider record (6 vec4s)
 struct AnalyticCollider {
   // type: 0=plane, 1=sphere, 2=capsule, 3=box; enabled: 0/1
-  meta: vec4<f32>,      // x=type(f32), y=enabled(0/1), z=friction, w=radius
+  info: vec4<f32>,      // x=type(f32), y=enabled(0/1), z=friction, w=radius
   p0: vec4<f32>,        // plane normal / sphere center / capsule a / box center
   p1: vec4<f32>,        // [offset,0,0] / unused / capsule b / box halfExtents
   prevP0: vec4<f32>,
@@ -54,7 +54,7 @@ struct SdfSample {
 }
 
 fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
-  let ctype = u32(c.meta.x + 0.5);
+  let ctype = u32(c.info.x + 0.5);
   if (ctype == 0u) {
     // Plane: normal = p0.xyz, offset = p1.x
     let n = c.p0.xyz;
@@ -67,7 +67,7 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
     let d = p - c.p0.xyz;
     let lenD = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / lenD, lenD > 1e-7);
-    let r = c.meta.w;
+    let r = c.info.w;
     let surfLocal = quat_rotate(quat_conj(c.quat), n * r);
     let prevSurfWorld = c.prevP0.xyz + quat_rotate(c.prevQuat, surfLocal);
     let curSurfWorld = c.p0.xyz + n * r;
@@ -86,7 +86,7 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
     let d = p - curC;
     let lenD = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / lenD, lenD > 1e-7);
-    return SdfSample(lenD - c.meta.w, n, curC - prevC);
+    return SdfSample(lenD - c.info.w, n, curC - prevC);
   }
   // Oriented Box: center = p0.xyz, halfExtents = p1.xyz
   let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
@@ -162,13 +162,13 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var cIdx = 0u; cIdx < vParams.numColliders; cIdx = cIdx + 1u) {
       let col = colliders[cIdx];
-      if (col.meta.y < 0.5) { continue; }
+      if (col.info.y < 0.5) { continue; }
       let sdf = eval_collider_sdf(col, x);
       let pen = max(r - sdf.gap, 0.0);
       if (pen > 0.0) {
         let load = k * (pen / r) * pen;
         total = total - load * sdf.normal;
-        let muF = min(vFric, col.meta.z);
+        let muF = min(vFric, col.info.z);
         if (muF > 0.0) {
           let rel = (x - prevX) - sdf.disp;
           total = total + friction_grad(rel, sdf.normal, muF * load, vParams.frictionSmooth);

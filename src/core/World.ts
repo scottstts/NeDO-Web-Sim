@@ -1557,9 +1557,17 @@ export class NedoWorld implements World {
     if (count <= 0 || this.bodies.length === 0) return;
 
     if (this.gpu && this.device) {
-      const encoder = this.device.createCommandEncoder({ label: 'nedo-world-step' });
-      this.encodeStep(encoder, count);
-      this.device.queue.submit([encoder.finish()]);
+      // Chunk very large step() calls (e.g. step(180) in headless scripts) into <= 16 substeps
+      // per command encoder so GPU drivers never hit single-command-buffer pass limits.
+      // Normal real-time advance() calls (1-6 substeps) always encode in a single command buffer.
+      let remaining = count;
+      while (remaining > 0) {
+        const batch = Math.min(remaining, 16);
+        const encoder = this.device.createCommandEncoder({ label: 'nedo-world-step' });
+        this.encodeStep(encoder, batch);
+        this.device.queue.submit([encoder.finish()]);
+        remaining -= batch;
+      }
       return;
     }
 

@@ -12,7 +12,7 @@ struct ConstraintParams {
 // 32-byte spring record
 struct SpringRecord {
   targetAndK: vec4<f32>, // xyz = target, w = stiffness
-  meta: vec4<u32>,       // x = vertexId, y = enabled (0/1)
+  info: vec4<u32>,       // x = vertexId, y = enabled (0/1)
 }
 
 // 32-byte stitch record
@@ -51,8 +51,8 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (idx < cParams.numSprings) {
     let sp = springs[idx];
-    if (sp.meta.y != 0u && sp.targetAndK.w > 0.0) {
-      let v = sp.meta.x;
+    if (sp.info.y != 0u && sp.targetAndK.w > 0.0) {
+      let v = sp.info.x;
       let gap = candPin[v].xyz - sp.targetAndK.xyz;
       atomic_add_vec3(v, sp.targetAndK.w * gap);
     }

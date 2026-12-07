@@ -11,7 +11,7 @@ struct DatInitParams {
 }
 
 struct AnalyticCollider {
-  meta: vec4<f32>,
+  info: vec4<f32>,
   p0: vec4<f32>,
   p1: vec4<f32>,
   prevP0: vec4<f32>,
@@ -36,7 +36,7 @@ fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 }
 
 fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
-  let ctype = u32(c.meta.x + 0.5);
+  let ctype = u32(c.info.x + 0.5);
   if (ctype == 0u) {
     let n = c.p0.xyz;
     return vec4<f32>(n, dot(p, n) - c.p1.x);
@@ -45,7 +45,7 @@ fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
     let d = p - c.p0.xyz;
     let l = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / l, l > 1e-7);
-    return vec4<f32>(n, l - c.meta.w);
+    return vec4<f32>(n, l - c.info.w);
   }
   if (ctype == 2u) {
     let ab = c.p1.xyz - c.p0.xyz;
@@ -54,7 +54,7 @@ fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
     let d = p - (c.p0.xyz + t * ab);
     let l = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / l, l > 1e-7);
-    return vec4<f32>(n, l - c.meta.w);
+    return vec4<f32>(n, l - c.info.w);
   }
   // Box
   let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
@@ -89,17 +89,19 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts) { return; }
 
   let cur = candPin[i].xyz;
+  let flags = bitcast<u32>(candPin[i].w);
+  let isPinned = (flags & 1u) != 0u;
   let d = proposed[i].xyz - cur;
   dispBuf[i] = vec4<f32>(d, 0.0);
 
   var tMin = 1.0;
-  // Analytic collider anti-tunneling DAT truncation
+  // Analytic collider anti-tunneling DAT truncation (skip prescribed pinned vertices)
   let dLenSq = dot(d, d);
-  if (dLenSq > 0.0 && params.numColliders > 0u) {
+  if (!isPinned && dLenSq > 0.0 && params.numColliders > 0u) {
     let minGap = 1e-5;
     for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
       let col = colliders[cIdx];
-      if (col.meta.y < 0.5) { continue; }
+      if (col.info.y < 0.5) { continue; }
       let gn = eval_sdf_gap_normal(col, cur);
       let s0 = gn.w - minGap;
       let dn = dot(gn.xyz, d);

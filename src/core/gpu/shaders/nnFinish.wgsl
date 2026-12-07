@@ -25,7 +25,7 @@ var<workgroup> smem: array<f32, 96>;
 var<workgroup> smemOut: array<f32, 4>;
 
 fn silu(x: f32) -> f32 {
-  return x / (1.0 + exp(-x));
+  return x / (1.0 + exp(-clamp(x, -40.0, 40.0)));
 }
 
 @compute @workgroup_size(96)
@@ -63,7 +63,7 @@ fn nn_scale_head(
     for (var k = 0u; k < 96u; k = k + 1u) {
       z = fma(smem[k], weights[W_SCALE2_W + k * 3u + c], z);
     }
-    let ctrl = 2.0 * tanh(z * 0.5) - 1.0;
+    let ctrl = 2.0 * tanh(clamp(z * 0.5, -20.0, 20.0)) - 1.0;
     let prev = groupState[g];
     smemOut[c] = max(prev[c] + ctrl, MIN_LOG_SCALE);
   }

@@ -1,5 +1,5 @@
 // Implicit Euler prediction (inertial / adaptive / gravity) & step finalization.
-// Storage buffers: 7 (<= 8 WebGPU baseline limit).
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct PredictParams {
   dt: f32,
@@ -10,6 +10,10 @@ struct PredictParams {
   gravityMag: f32,
   initMode: u32,    // 0 = inertial, 1 = adaptive, 2 = gravity
   numVerts: u32,
+  datEnabled: u32,  // 1 = write targetPos into proposed & keep candPin at posMass for DAT predict projection
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: PredictParams;
@@ -20,6 +24,7 @@ struct PredictParams {
 @group(0) @binding(5) var<storage, read_write> candPin: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> pinTargets: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read> vertProps: array<vec4<f32>>; // x=damping, y=friction, z=clothFriction, w=unused
+@group(0) @binding(8) var<storage, read_write> proposed: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -31,7 +36,12 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (isPinned) {
     let pt = pinTargets[i].xyz;
     inertial[i] = vec4<f32>(pt, 0.0);
-    candPin[i] = vec4<f32>(pt, bitcast<f32>(flags));
+    if (params.datEnabled != 0u) {
+      candPin[i] = vec4<f32>(posMass[i].xyz, bitcast<f32>(flags));
+      proposed[i] = vec4<f32>(pt, 0.0);
+    } else {
+      candPin[i] = vec4<f32>(pt, bitcast<f32>(flags));
+    }
     return;
   }
 
@@ -45,17 +55,23 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
   inertial[i] = vec4<f32>(inert, 0.0);
 
   let g = vec3<f32>(params.gravityX, params.gravityY, params.gravityZ);
-  var target = inert;
+  var targetPos = inert;
   if (params.initMode == 2u && params.gravityMag > 0.0) {
-    target = inert + g * (params.dt * params.dt);
+    targetPos = inert + g * (params.dt * params.dt);
   } else if (params.initMode == 1u && params.gravityMag > 0.0) {
     let gHat = g / params.gravityMag;
     let dv = v - velPrev[i].xyz;
     let aProj = dot(dv, gHat) * params.invDt;
     let scale = clamp(aProj / params.gravityMag, 0.0, 1.0);
-    target = inert + (scale * params.dt * params.dt) * g;
+    targetPos = inert + (scale * params.dt * params.dt) * g;
   }
-  candPin[i] = vec4<f32>(target, bitcast<f32>(flags));
+
+  if (params.datEnabled != 0u) {
+    candPin[i] = vec4<f32>(posMass[i].xyz, bitcast<f32>(flags));
+    proposed[i] = vec4<f32>(targetPos, 0.0);
+  } else {
+    candPin[i] = vec4<f32>(targetPos, bitcast<f32>(flags));
+  }
 }
 
 @compute @workgroup_size(64)

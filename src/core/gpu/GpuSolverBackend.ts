@@ -313,9 +313,19 @@ export class GpuSolverBackend {
   readonly initialScale: number;
 
   private weightsBuf: GPUBuffer;
+  private weightsFp32Buf: GPUBuffer;
   private res: TopologyResources | null = null;
   private hasInitialSnapshot = false;
   private triMeshes: GpuTriMeshColliderResource[] = [];
+
+  // Explicit BindGroupLayouts for multi-entry-point WGSL modules (required by WebGPU spec)
+  private bglPredict: GPUBindGroupLayout;
+  private bglNnReduce: GPUBindGroupLayout;
+  private bglPrefixSum: GPUBindGroupLayout;
+  private bglHashBuild: GPUBindGroupLayout;
+  private bglIndirectCtrl: GPUBindGroupLayout;
+  private bglCondUtils: GPUBindGroupLayout;
+  private bglExport: GPUBindGroupLayout;
 
   // Compiled pipelines (shared across topology rebuilds)
   private pPredict: GPUComputePipeline;
@@ -368,13 +378,30 @@ export class GpuSolverBackend {
     this.precision = precision;
     this.initialScale = weights.initialScale;
 
+    const fp32Data = packWeightsForGpu(weights.fp32);
+    this.weightsFp32Buf = createStorageBufferWithData(device, 'nedo-weights-fp32', fp32Data);
     if (precision === 'f16') {
       const f16Data = packWeightsForGpuF16(weights.fp32);
       this.weightsBuf = createStorageBufferWithData(device, 'nedo-weights-f16', f16Data);
     } else {
-      const fp32Data = packWeightsForGpu(weights.fp32);
-      this.weightsBuf = createStorageBufferWithData(device, 'nedo-weights-fp32', fp32Data);
+      this.weightsBuf = this.weightsFp32Buf;
     }
+
+    const mkBgl = (
+      label: string,
+      types: GPUBufferBindingType[],
+    ): { bgl: GPUBindGroupLayout; pl: GPUPipelineLayout } => {
+      const bgl = device.createBindGroupLayout({
+        label,
+        entries: types.map((type, binding) => ({
+          binding,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type },
+        })),
+      });
+      const pl = device.createPipelineLayout({ label: `${label}:pl`, bindGroupLayouts: [bgl] });
+      return { bgl, pl };
+    };
 
     const mk = (label: string, code: string, entryPoint: string): GPUComputePipeline => {
       const mod = device.createShaderModule({ label, code });
@@ -385,12 +412,17 @@ export class GpuSolverBackend {
       });
     };
 
+    const predictLayout = mkBgl('bgl-predict', [
+      'uniform', 'storage', 'storage', 'storage', 'storage', 'storage',
+      'read-only-storage', 'read-only-storage', 'storage',
+    ]);
+    this.bglPredict = predictLayout.bgl;
     const predictMod = device.createShaderModule({ label: 'predict', code: predictWgsl });
     this.pPredict = device.createComputePipeline({
-      label: 'predict_step', layout: 'auto', compute: { module: predictMod, entryPoint: 'predict_step' },
+      label: 'predict_step', layout: predictLayout.pl, compute: { module: predictMod, entryPoint: 'predict_step' },
     });
     this.pFinalize = device.createComputePipeline({
-      label: 'finalize_step', layout: 'auto', compute: { module: predictMod, entryPoint: 'finalize_step' },
+      label: 'finalize_step', layout: predictLayout.pl, compute: { module: predictMod, entryPoint: 'finalize_step' },
     });
 
     this.pClothStretch = mk('energyCloth', energyClothWgsl, 'cloth_stretch_elements');
@@ -403,15 +435,19 @@ export class GpuSolverBackend {
     this.pContactEe = mk('energyContactEe', energyContactEeWgsl, 'cloth_ee_gradient');
     this.pBvhTriMesh = mk('bvhTrimesh', bvhTrimeshWgsl, 'trimesh_bvh_contact');
 
+    const nnRedLayout = mkBgl('bgl-nnReduce', [
+      'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage',
+    ]);
+    this.bglNnReduce = nnRedLayout.bgl;
     const nnRedMod = device.createShaderModule({ label: 'nnReduce', code: nnReduceWgsl });
     this.pNnReducePeak = device.createComputePipeline({
-      label: 'nn_reduce_peak', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_peak' },
+      label: 'nn_reduce_peak', layout: nnRedLayout.pl, compute: { module: nnRedMod, entryPoint: 'nn_reduce_peak' },
     });
     this.pNnReduceSq = device.createComputePipeline({
-      label: 'nn_reduce_sq', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_sq' },
+      label: 'nn_reduce_sq', layout: nnRedLayout.pl, compute: { module: nnRedMod, entryPoint: 'nn_reduce_sq' },
     });
     this.pNnReduceFinalize = device.createComputePipeline({
-      label: 'nn_reduce_finalize', layout: 'auto', compute: { module: nnRedMod, entryPoint: 'nn_reduce_finalize' },
+      label: 'nn_reduce_finalize', layout: nnRedLayout.pl, compute: { module: nnRedMod, entryPoint: 'nn_reduce_finalize' },
     });
 
     this.pNnEncode = mk('nnEncode', precision === 'f16' ? nnEncodeF16Wgsl : nnEncodeWgsl, 'nn_encode');
@@ -420,26 +456,32 @@ export class GpuSolverBackend {
     this.pNnPropose = mk('nnPropose', nnProposeWgsl, 'nn_propose');
     this.pCommitNoDat = mk('commitNoDat', commitNoDatWgsl, 'commit_iteration_nodat');
 
+    const scanLayout = mkBgl('bgl-prefixSum', ['read-only-storage', 'storage', 'storage']);
+    this.bglPrefixSum = scanLayout.bgl;
     const scanMod = device.createShaderModule({ label: 'prefixSum', code: prefixSumWgsl });
     this.pScanBlocks = device.createComputePipeline({
-      label: 'scan_blocks', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_blocks' },
+      label: 'scan_blocks', layout: scanLayout.pl, compute: { module: scanMod, entryPoint: 'scan_blocks' },
     });
     this.pScanBlockSums = device.createComputePipeline({
-      label: 'scan_block_sums', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_block_sums' },
+      label: 'scan_block_sums', layout: scanLayout.pl, compute: { module: scanMod, entryPoint: 'scan_block_sums' },
     });
     this.pScanAddOffsets = device.createComputePipeline({
-      label: 'scan_add_offsets', layout: 'auto', compute: { module: scanMod, entryPoint: 'scan_add_offsets' },
+      label: 'scan_add_offsets', layout: scanLayout.pl, compute: { module: scanMod, entryPoint: 'scan_add_offsets' },
     });
 
+    const hashLayout = mkBgl('bgl-hashBuild', [
+      'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+    ]);
+    this.bglHashBuild = hashLayout.bgl;
     const hashMod = device.createShaderModule({ label: 'spatialHashBuild', code: spatialHashBuildWgsl });
     this.pHashCenters = device.createComputePipeline({
-      label: 'hash_centers_extent', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_centers_extent' },
+      label: 'hash_centers_extent', layout: hashLayout.pl, compute: { module: hashMod, entryPoint: 'hash_centers_extent' },
     });
     this.pHashKeys = device.createComputePipeline({
-      label: 'hash_keys_histogram', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_keys_histogram' },
+      label: 'hash_keys_histogram', layout: hashLayout.pl, compute: { module: hashMod, entryPoint: 'hash_keys_histogram' },
     });
     this.pHashScatter = device.createComputePipeline({
-      label: 'hash_scatter', layout: 'auto', compute: { module: hashMod, entryPoint: 'hash_scatter' },
+      label: 'hash_scatter', layout: hashLayout.pl, compute: { module: hashMod, entryPoint: 'hash_scatter' },
     });
 
     this.pQueryVt = mk('spatialHashQueryVt', spatialHashQueryVtWgsl, 'query_vt');
@@ -450,34 +492,47 @@ export class GpuSolverBackend {
     this.pDatEe = mk('datTruncateEe', datTruncateEeWgsl, 'dat_ee_truncate');
     this.pDatCommit = mk('datCommit', datCommitWgsl, 'dat_apply_commit');
 
+    const indLayout = mkBgl('bgl-indirectCtrl', [
+      'uniform', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+    ]);
+    this.bglIndirectCtrl = indLayout.bgl;
     const indMod = device.createShaderModule({ label: 'indirectCtrl', code: indirectCtrlWgsl });
     this.pIndirectRefresh = device.createComputePipeline({
-      label: 'prepare_refresh_indirect', layout: 'auto', compute: { module: indMod, entryPoint: 'prepare_refresh_indirect' },
+      label: 'prepare_refresh_indirect', layout: indLayout.pl, compute: { module: indMod, entryPoint: 'prepare_refresh_indirect' },
     });
     this.pIndirectFinalizePairs = device.createComputePipeline({
-      label: 'copy_cell_size_and_finalize_pairs', layout: 'auto', compute: { module: indMod, entryPoint: 'copy_cell_size_and_finalize_pairs' },
+      label: 'copy_cell_size_and_finalize_pairs', layout: indLayout.pl, compute: { module: indMod, entryPoint: 'copy_cell_size_and_finalize_pairs' },
     });
 
+    const utilLayout = mkBgl('bgl-condUtils', [
+      'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'storage',
+    ]);
+    this.bglCondUtils = utilLayout.bgl;
     const utilMod = device.createShaderModule({ label: 'condUtils', code: condUtilsWgsl });
     this.pCondZeroU32 = device.createComputePipeline({
-      label: 'cond_zero_u32', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_zero_u32' },
+      label: 'cond_zero_u32', layout: utilLayout.pl, compute: { module: utilMod, entryPoint: 'cond_zero_u32' },
     });
     this.pCondCopyU32 = device.createComputePipeline({
-      label: 'cond_copy_u32', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_copy_u32' },
+      label: 'cond_copy_u32', layout: utilLayout.pl, compute: { module: utilMod, entryPoint: 'cond_copy_u32' },
     });
     this.pCondCopyVec4 = device.createComputePipeline({
-      label: 'cond_copy_vec4', layout: 'auto', compute: { module: utilMod, entryPoint: 'cond_copy_vec4' },
+      label: 'cond_copy_vec4', layout: utilLayout.pl, compute: { module: utilMod, entryPoint: 'cond_copy_vec4' },
     });
 
+    const expLayout = mkBgl('bgl-export', [
+      'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage',
+      'storage', 'storage', 'storage',
+    ]);
+    this.bglExport = expLayout.bgl;
     const expMod = device.createShaderModule({ label: 'renderExport', code: renderExportWgsl });
     this.pExportPack = device.createComputePipeline({
-      label: 'export_pack_pos_and_zero_norm', layout: 'auto', compute: { module: expMod, entryPoint: 'export_pack_pos_and_zero_norm' },
+      label: 'export_pack_pos_and_zero_norm', layout: expLayout.pl, compute: { module: expMod, entryPoint: 'export_pack_pos_and_zero_norm' },
     });
     this.pExportNormals = device.createComputePipeline({
-      label: 'export_accum_face_normals', layout: 'auto', compute: { module: expMod, entryPoint: 'export_accum_face_normals' },
+      label: 'export_accum_face_normals', layout: expLayout.pl, compute: { module: expMod, entryPoint: 'export_accum_face_normals' },
     });
     this.pExportNormalize = device.createComputePipeline({
-      label: 'export_normalize_normals', layout: 'auto', compute: { module: expMod, entryPoint: 'export_normalize_normals' },
+      label: 'export_normalize_normals', layout: expLayout.pl, compute: { module: expMod, entryPoint: 'export_normalize_normals' },
     });
 
     this.pSkinVisual = mk('renderSkin', renderSkinWgsl, 'skin_visual_mesh');
@@ -692,7 +747,7 @@ export class GpuSolverBackend {
     const diagU32 = mkBuf('diagU32', 16);
 
     // Uniform buffers
-    const uPredict = mkUniform('uPredict', 32);
+    const uPredict = mkUniform('uPredict', 48);
     const uClothStretch = mkUniform('uClothStretch', 16);
     const uClothBend = mkUniform('uClothBend', 16);
     const uTet = mkUniform('uTet', 16);
@@ -727,7 +782,8 @@ export class GpuSolverBackend {
     writeU32(uTet, [data.numTets, 0, 0, 0]);
     writeU32(uGather, [data.numVerts, 0, 0, 0]);
     writeU32(uNnReduce, [data.numVerts, data.numGroups, 0, 0]);
-    const wgStride = Math.min(data.numVerts, MAX_WG_X);
+    const nnWgTotal = Math.ceil(data.numVerts / 4);
+    const wgStride = Math.min(nnWgTotal, MAX_WG_X);
     writeU32(uNnStage, [data.numVerts, data.numGroups, wgStride, POOL_BUCKETS]);
     writeU32(uPropose, [data.numVerts, 0, 0, 0]);
     writeU32(uUtilHashCells, [HASH_CELLS, 0, 0, 0]);
@@ -739,8 +795,13 @@ export class GpuSolverBackend {
         layout: pipeline.getBindGroupLayout(0),
         entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
+    const bgL = (layout: GPUBindGroupLayout, entries: GPUBuffer[]) =>
+      dev.createBindGroup({
+        layout,
+        entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
 
-    const bgPredict = bg(this.pPredict, [uPredict, posMass, velCurr, velPrev, inertial, candPin, pinTargets, vertProps]);
+    const bgPredict = bgL(this.bglPredict, [uPredict, posMass, velCurr, velPrev, inertial, candPin, pinTargets, vertProps, proposed]);
     const bgClothStretch = bg(this.pClothStretch, [uClothStretch, candPin, clothFaces, clothDmInv, clothMat, faceCornerGrad]);
     const bgClothBend = bg(this.pClothBend, [uClothBend, candPin, hinges, hingeMat, hingeCornerGrad]);
     const bgTet = bg(this.pTetSnh, [uTet, candPin, tets, tetData, tetCornerGrad]);
@@ -751,17 +812,17 @@ export class GpuSolverBackend {
     const bgConstraints = bg(this.pConstraints, [uConstraints, candPin, springsBuf, stitchesBuf, gradBuf]);
     const bgContactVt = bg(this.pContactVt, [uContactEval, candPin, posMass, vertProps, surfFaces, vtPairs, counters, gradBuf]);
     const bgContactEe = bg(this.pContactEe, [uContactEval, candPin, posMass, vertProps, surfEdges, eePairs, counters, gradBuf]);
-    const bgNnReduce = bg(this.pNnReducePeak, [uNnReduce, gradBuf, candPin, rawGrad, groupStats, groupState]);
+    const bgNnReduce = bgL(this.bglNnReduce, [uNnReduce, gradBuf, candPin, rawGrad, groupStats, groupState]);
     const bgNnEncode = bg(this.pNnEncode, [uNnStage, rawGrad, histGrad, histUpd, candPin, groupState, this.weightsBuf, h0AndV]);
     const bgNnUpdate = bg(this.pNnUpdate, [uNnStage, h0AndV, graphRowPtr, graphColIdx, candPin, this.weightsBuf, direction, poolBuckets]);
-    const bgNnFinish = bg(this.pNnScaleHead, [uNnStage, poolBuckets, groupStats, this.weightsBuf, groupState]);
+    const bgNnFinish = bg(this.pNnScaleHead, [uNnStage, poolBuckets, groupStats, this.weightsFp32Buf, groupState]);
     const bgNnPropose = bg(this.pNnPropose, [uPropose, candPin, direction, groupState, pinTargets, proposed]);
     const bgCommitNoDat = bg(this.pCommitNoDat, [uPropose, candPin, proposed, rawGrad, histGrad, histUpd]);
 
-    const bgHashFace = bg(this.pHashCenters, [uHashFace, candPin, surfFaces, faceCenters, faceKeys, faceCounts, faceHashMeta, faceOrder]);
-    const bgHashEdge = bg(this.pHashCenters, [uHashEdge, candPin, surfEdges, edgeCenters, edgeKeys, edgeCounts, edgeHashMeta, edgeOrder]);
-    const bgScanFace = bg(this.pScanBlocks, [faceCounts, faceOffsets, faceBlockSums]);
-    const bgScanEdge = bg(this.pScanBlocks, [edgeCounts, edgeOffsets, edgeBlockSums]);
+    const bgHashFace = bgL(this.bglHashBuild, [uHashFace, candPin, surfFaces, faceCenters, faceKeys, faceCounts, faceHashMeta, faceOrder]);
+    const bgHashEdge = bgL(this.bglHashBuild, [uHashEdge, candPin, surfEdges, edgeCenters, edgeKeys, edgeCounts, edgeHashMeta, edgeOrder]);
+    const bgScanFace = bgL(this.bglPrefixSum, [faceCounts, faceOffsets, faceBlockSums]);
+    const bgScanEdge = bgL(this.bglPrefixSum, [edgeCounts, edgeOffsets, edgeBlockSums]);
     const bgQueryVt = bg(this.pQueryVt, [uQueryVt, candPin, surfFaces, faceOffsets, faceOrder, vtFilterRowPtr, vtFilterColIdx, vtPairs, counters]);
     const bgQueryEe = bg(this.pQueryEe, [uQueryEe, candPin, surfEdges, edgeOffsets, edgeOrder, eeFilterRowPtr, eeFilterColIdx, eePairs, counters]);
 
@@ -771,15 +832,15 @@ export class GpuSolverBackend {
     const bgDatCommitIter = bg(this.pDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
     const bgDatCommitInit = bg(this.pDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
 
-    const bgIndirectForce = bg(this.pIndirectRefresh, [uIndirectForce, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
-    const bgIndirectCond = bg(this.pIndirectRefresh, [uIndirectCond, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
+    const bgIndirectForce = bgL(this.bglIndirectCtrl, [uIndirectForce, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
+    const bgIndirectCond = bgL(this.bglIndirectCtrl, [uIndirectCond, refreshFlag, counters, indirectArgs, faceHashMeta, edgeHashMeta, faceOffsets, edgeOffsets]);
 
-    const bgUtilZeroFace = bg(this.pCondZeroU32, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
-    const bgUtilZeroEdge = bg(this.pCondZeroU32, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
-    const bgUtilCopyFaceCur = bg(this.pCondCopyU32, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
-    const bgUtilCopyEdgeCur = bg(this.pCondCopyU32, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
-    const bgUtilCopyRefPos = bg(this.pCondCopyVec4, [uUtilVerts, faceOffsets, faceCounts, candPin, refPos]);
-    const bgExport = bg(this.pExportPack, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32]);
+    const bgUtilZeroFace = bgL(this.bglCondUtils, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
+    const bgUtilZeroEdge = bgL(this.bglCondUtils, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
+    const bgUtilCopyFaceCur = bgL(this.bglCondUtils, [uUtilHashCells, faceOffsets, faceCounts, candPin, refPos]);
+    const bgUtilCopyEdgeCur = bgL(this.bglCondUtils, [uUtilHashCells, edgeOffsets, edgeCounts, candPin, refPos]);
+    const bgUtilCopyRefPos = bgL(this.bglCondUtils, [uUtilVerts, faceOffsets, faceCounts, candPin, refPos]);
+    const bgExport = bgL(this.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32]);
 
     this.res = {
       numVerts: data.numVerts,
@@ -1065,7 +1126,7 @@ export class GpuSolverBackend {
     const [gx, gy, gz] = cfg.gravity;
     const gMag = Math.hypot(gx, gy, gz);
 
-    // uPredict (32 B)
+    // uPredict (48 B)
     f[0] = cfg.dt;
     f[1] = 1.0 / cfg.dt;
     f[2] = gx;
@@ -1074,7 +1135,9 @@ export class GpuSolverBackend {
     f[5] = gMag;
     u[6] = cfg.initMode;
     u[7] = r.numVerts;
-    q.writeBuffer(r.uPredict, 0, u.buffer, 0, 32);
+    u[8] = cfg.dat ? 1 : 0;
+    u[9] = 0; u[10] = 0; u[11] = 0;
+    q.writeBuffer(r.uPredict, 0, u.buffer, 0, 48);
 
     // uVertexBase (48 B)
     f[0] = 1.0 / (cfg.dt * cfg.dt);
@@ -1126,7 +1189,8 @@ export class GpuSolverBackend {
     q.writeBuffer(r.uDatPair, 0, u.buffer, 0, 16);
 
     // uDatCommitIter & uDatCommitInit (16 B)
-    const budgetR = 0.5 * cfg.datGamma * cfg.queryRadius;
+    const hasSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
+    const budgetR = hasSelf ? 0.5 * cfg.datGamma * cfg.queryRadius : 0.0;
     const refreshR = budgetR * (1.0 - 1e-6);
     u[0] = r.numVerts; f[1] = budgetR; f[2] = refreshR; u[3] = 1;
     q.writeBuffer(r.uDatCommitIter, 0, u.buffer, 0, 16);
@@ -1247,13 +1311,22 @@ export class GpuSolverBackend {
     pass.dispatchWorkgroups(1);
   }
 
-  private encodeDatProject(pass: GPUComputePassEncoder, writeHistory: boolean, useSelfContact: boolean): void {
+  private encodeDatProject(
+    pass: GPUComputePassEncoder,
+    writeHistory: boolean,
+    useSelfContact: boolean,
+    conditionalOnPrevRefresh = false,
+  ): void {
     const r = this.res!;
     const vertWg = Math.ceil(r.numVerts / 64);
 
     pass.setPipeline(this.pDatInit);
     pass.setBindGroup(0, r.bgDatInit);
-    pass.dispatchWorkgroups(vertWg);
+    if (conditionalOnPrevRefresh) {
+      pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+    } else {
+      pass.dispatchWorkgroups(vertWg);
+    }
 
     if (useSelfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0)) {
       pass.setPipeline(this.pDatVt);
@@ -1267,7 +1340,11 @@ export class GpuSolverBackend {
 
     pass.setPipeline(this.pDatCommit);
     pass.setBindGroup(0, writeHistory ? r.bgDatCommitIter : r.bgDatCommitInit);
-    pass.dispatchWorkgroups(vertWg);
+    if (conditionalOnPrevRefresh) {
+      pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+    } else {
+      pass.dispatchWorkgroups(vertWg);
+    }
 
     if (useSelfContact) {
       this.encodeConditionalDetect(pass, false);
@@ -1291,13 +1368,14 @@ export class GpuSolverBackend {
     const constraintCount = Math.max(cfg.numSprings, cfg.numStitches);
     const constraintWg = Math.ceil(constraintCount / 64);
 
-    const nnWgX = Math.min(r.numVerts, MAX_WG_X);
-    const nnWgY = Math.ceil(r.numVerts / MAX_WG_X);
+    const nnWgTotal = Math.ceil(r.numVerts / 4);
+    const nnWgX = Math.min(nnWgTotal, MAX_WG_X);
+    const nnWgY = Math.ceil(nnWgTotal / MAX_WG_X);
 
     const doSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
 
     for (let s = 0; s < substeps; s++) {
-      // Predict pass (+ initial spatial hash snapshot on first step or when !dat)
+      // Predict pass (+ initial spatial hash snapshot on first step or when !dat, + predict DAT projection)
       {
         const pass = encoder.beginComputePass({ label: 'nedo-predict' });
         pass.setPipeline(this.pPredict);
@@ -1307,6 +1385,15 @@ export class GpuSolverBackend {
         if (doSelf && (!this.hasInitialSnapshot || !cfg.dat)) {
           this.encodeConditionalDetect(pass, true);
           this.hasInitialSnapshot = true;
+        }
+        if (cfg.dat) {
+          // Sweep 0 runs unconditionally; sweeps 1..2 execute ONLY if the previous sweep hit
+          // the snapshot sphere boundary and triggered a refresh (exact GPU equivalent of
+          // upstream `if not projection.needs_refresh[0]: break`), never re-hammering collisions!
+          const predictSweeps = doSelf ? 3 : 1;
+          for (let sw = 0; sw < predictSweeps; sw++) {
+            this.encodeDatProject(pass, false, doSelf, sw > 0);
+          }
         }
         pass.end();
       }
@@ -1588,6 +1675,9 @@ export class GpuSolverBackend {
       tm.uniformBuf.destroy();
     }
     this.triMeshes = [];
-    this.weightsBuf.destroy();
+    if (this.weightsBuf !== this.weightsFp32Buf) {
+      this.weightsBuf.destroy();
+    }
+    this.weightsFp32Buf.destroy();
   }
 }
