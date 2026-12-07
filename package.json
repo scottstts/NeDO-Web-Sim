@@ -3,6 +3,25 @@
   "version": "0.1.0",
   "description": "WebGPU-native deformable physics simulation library powered by the Neural Deformable Optimizer (NeDO) for Three.js, WebGPU, and WebGL.",
   "license": "Apache-2.0",
+  "keywords": [
+    "webgpu",
+    "physics",
+    "deformable",
+    "cloth",
+    "soft-body",
+    "threejs",
+    "wgsl",
+    "nedo",
+    "simulation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/scottstts/NeDO-Web-Sim.git"
+  },
+  "homepage": "https://github.com/scottstts/NeDO-Web-Sim#readme",
+  "bugs": {
+    "url": "https://github.com/scottstts/NeDO-Web-Sim/issues"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [

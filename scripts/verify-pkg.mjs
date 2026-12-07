@@ -35,9 +35,17 @@ try {
   );
   run('npm', ['install', '--no-audit', '--no-fund', tarballPath], consumerDir);
 
-  console.log('4. Verifying runtime subpath exports & CPU reference simulation...');
+  console.log('4. Verifying runtime subpath exports, documented APIs & CPU reference simulation...');
   const smokeScript = `
-    import { createWorld, createClothGrid, createTetBox, ClothPresets, SoftBodyPresets } from 'nedo-web-sim';
+    import {
+      createWorld,
+      createClothGrid,
+      createTetBox,
+      weldSurfaceMesh,
+      computeBarycentricEmbedding,
+      ClothPresets,
+      SoftBodyPresets,
+    } from 'nedo-web-sim';
     import { loadDefaultWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
@@ -47,9 +55,22 @@ try {
 
     const world = await createWorld({ backend: 'cpu-ref', solverIterations: 3 });
     const g = createClothGrid({ segmentsX: 2, segmentsY: 2 });
-    const cloth = world.addCloth({ positions: g.positions, triangles: g.triangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
+    const welded = weldSurfaceMesh(g.positions, g.triangles);
+    if (!welded.simPositions || !welded.simTriangles || !welded.renderToSim) {
+      throw new Error('Unexpected weldSurfaceMesh result shape');
+    }
+    const cloth = world.addCloth({ positions: welded.simPositions, triangles: welded.simTriangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
+    cloth.setMaterial({ triKe: 42 });
+    if (cloth.material.triKe !== 42) throw new Error('Live body.material getter did not update');
+
     const b = createTetBox({ cells: [1, 1, 1] });
-    const soft = world.addSoftBody({ positions: b.positions, tetrahedra: b.tetrahedra, material: SoftBodyPresets.jelly });
+    const soft = world.addSoftBody({ positions: b.positions, tetrahedra: b.tetrahedra, material: SoftBodyPresets.firmGel });
+    const emb = computeBarycentricEmbedding(b.positions, b.positions, b.tetrahedra);
+    if (emb.tetIds.length !== b.vertexCount) throw new Error('Unexpected embedding size');
+
+    const cap = world.growContactCapacities(1024, 2048);
+    if (cap.vtCapacity < 1024 || cap.eeCapacity < 2048) throw new Error('growContactCapacities failed');
+
     world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
     world.step(2);
     const pos = await cloth.readPositions();
@@ -63,13 +84,27 @@ try {
   const smokeOut = run('node', ['smoke.mjs'], consumerDir);
   console.log('  ', smokeOut.trim());
 
-  console.log('5. Verifying TypeScript .d.ts declarations...');
+  console.log('5. Verifying TypeScript .d.ts declarations (including /three)...');
   const tsCheck = `
-    import { createWorld, ClothPresets, SoftBodyPresets, type World } from 'nedo-web-sim';
+    import { createWorld, weldSurfaceMesh, ClothPresets, SoftBodyPresets, type World } from 'nedo-web-sim';
+    import { createThreeBinding, createGeometryFromCloth, createGeometryFromTetMesh, getWebGPUDevice } from 'nedo-web-sim/three';
     import { loadDefaultWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
-    export type Check = [World, typeof createWorld, typeof ClothPresets, typeof SoftBodyPresets, typeof loadDefaultWeights, typeof createWebGLReadbackBridge, typeof countTriangleIntersections];
+    export type Check = [
+      World,
+      typeof createWorld,
+      typeof weldSurfaceMesh,
+      typeof ClothPresets.cotton,
+      typeof SoftBodyPresets.firmGel,
+      typeof createThreeBinding,
+      typeof createGeometryFromCloth,
+      typeof createGeometryFromTetMesh,
+      typeof getWebGPUDevice,
+      typeof loadDefaultWeights,
+      typeof createWebGLReadbackBridge,
+      typeof countTriangleIntersections,
+    ];
   `;
   writeFileSync(join(consumerDir, 'check.ts'), tsCheck);
   run(

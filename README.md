@@ -79,9 +79,12 @@ scene.add(mesh);
 
 const binding = createThreeBinding({ renderer, world, body: cloth, mesh });
 
-// Render loop (zero per-frame heap allocations)
-renderer.setAnimationLoop(() => {
-  world.advance(1 / 60);
+// Render loop (zero per-frame heap allocations; real elapsed frame delta)
+let prev = performance.now();
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  world.advance(dt);
   binding.update(); // GPU-to-GPU copy (mode === 'webgpu-direct')
   renderer.render(scene, camera);
 });
@@ -115,8 +118,11 @@ scene.add(mesh);
 
 const binding = createThreeBinding({ renderer, world, body: jelly, mesh }); // mode === 'webgl-async-ring'
 
-function frame() {
-  world.advance(1 / 60);
+let prev = performance.now();
+function frame(now: number) {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  world.advance(dt);
   binding.update();
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
@@ -174,8 +180,8 @@ All API quantities use **SI units** in a **right-handed Cartesian** frame: meter
 | --- | --- | --- | --- | --- | --- |
 | `SoftBodyPresets.jelly` | `1000` | `30_000` | `0.44` | `0.50` | `0.5` |
 | `SoftBodyPresets.rubber` | `1100` | `100_000` | `0.40` | `0.60` | `0.3` |
-| `SoftBodyPresets.foam` | `250` | `12_000` | `0.25` | `0.70` | `1.2` |
-| `SoftBodyPresets.stiff` | `1200` | `300_000` | `0.38` | `0.50` | `0.4` |
+| `SoftBodyPresets.foam` | `250` | `15_000` | `0.25` | `0.80` | `1.5` |
+| `SoftBodyPresets.firmGel` | `1050` | `300_000` | `0.42` | `0.60` | `0.4` |
 
 ---
 
@@ -184,8 +190,8 @@ All API quantities use **SI units** in a **right-handed Cartesian** frame: meter
 Imported GLTF/OBJ meshes often contain split UV seam vertices or high-resolution visual surfaces driven by coarser tetrahedral cages. `nedo-web-sim` provides built-in utilities:
 
 - **`validateClothMesh(positions, triangles)` / `validateTetMesh(positions, tetrahedra)`**: checks finiteness, bounds, degenerate triangles, inverted/zero-volume tetrahedra, and throws typed `MeshValidationError` with exact offending indices.
-- **`weldSurfaceMesh(positions, triangles, epsilon?)`**: welds duplicate UV/normal-seam vertices for watertight simulation topology and returns `{ positions, triangles, renderToSim }`. Pass `renderToSim` to `createThreeBinding({ ..., renderToSim })` to keep original UV seams intact on GPU!
-- **`computeBarycentricEmbedding(visualPositions, tetPositions, tetrahedra)`**: embeds any high-resolution Three.js visual mesh inside a tetrahedral simulation cage. Pass `embedding` to `createThreeBinding({ ..., embedding })` for GPU-accelerated barycentric skinning (`renderSkin.wgsl`).
+- **`weldSurfaceMesh(positions, triangles, epsilon?)`**: welds duplicate UV/normal-seam vertices for watertight simulation topology and returns `{ simPositions, simTriangles, renderToSim, removedDuplicates }`. Pass `renderToSim` to `createThreeBinding({ ..., renderToSim })` to keep original UV seams intact on GPU!
+- **`computeBarycentricEmbedding(visualPositions, tetPositions, tetrahedra)`**: embeds any high-resolution Three.js visual mesh inside a tetrahedral simulation cage. Pass `embedding` to `createThreeBinding({ ..., embedding })` for GPU-accelerated barycentric skinning (`renderSkin.wgsl` + `skinNormals.wgsl`) with matching positions and smooth deformed normals across WebGPU, WebGL, and CPU modes.
 
 ---
 
@@ -198,14 +204,15 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.932 ms** | **103.5 FPS** | **1.73×** | 0 |
-| **Squishy Ball** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.872 ms** | **106.9 FPS** | **1.78×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,474 / 80,982 | **4.013 ms** | **49.8 FPS** | **0.83×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 24,985 / 76,447 | **3.475 ms** | **57.6 FPS** | **0.96×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **10.588 ms** | **18.9 FPS** | **0.31×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **10.150 ms** | **19.7 FPS** | **0.33×** | 0 |
+| **Squishy Ball** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **2.015 ms** | **99.3 FPS** | **1.65×** | 0 |
+| **Squishy Ball** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.940 ms** | **103.1 FPS** | **1.72×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,252 / 80,268 | **3.925 ms** | **51.0 FPS** | **0.85×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,617 / 81,448 | **3.762 ms** | **53.2 FPS** | **0.89×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **9.860 ms** | **20.3 FPS** | **0.34×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **9.787 ms** | **20.4 FPS** | **0.34×** | 0 |
 
-**WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.86 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.97 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.200 ms` p95** CPU encode time via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 
@@ -214,7 +221,8 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 1. **WebGPU required for real-time simulation**: the `'webgpu'` backend requires `navigator.gpu` (Chrome/Edge desktop, Safari 26+, Firefox Nightly/WebGPU). The `'cpu-ref'` backend is intended for deterministic Node.js unit/parity tests and tiny meshes (< ~200 verts), not real-time interactive rendering.
 2. **WebGL 1-frame async latency**: `ThreeBinding` in `'webgl-async-ring'` mode (`WebGLRenderer`) and `AsyncReadbackBridge` apply the latest completed GPU snapshot without blocking the main thread, introducing 1 frame of async readback latency.
 3. **`trimesh` BVH colliders vs. analytic DAT**: `type: 'trimesh'` colliders evaluate signed closest-point contact & friction via GPU Flat-BVH traversal (`bvhTrimesh.wgsl`), while DAT anti-tunneling truncation currently covers analytic colliders (`plane`, `sphere`, `capsule`, `box`) and VT/EE deformable contacts. For thin high-speed rigid obstacles, prefer analytic primitives or conservative `fixedDt`.
-4. **Contact pair buffer capacity**: default VT/EE capacities (`65,536` / `131,072`) cover dense multi-layer cloth scenes (~100K pairs). If an overflow ever occurs, it is never silently ignored: `readDiagnostics()` reports `vtOverflow` / `eeOverflow` and `world.on('contactOverflow', ...)` fires, while `world.growContactCapacities()` allows resizing.
+4. **Contact pair buffer capacity & overflow recovery**: default VT/EE capacities (`65,536` / `131,072`) cover dense multi-layer cloth scenes (~100K pairs). Overflow is never silently ignored: pairs exceeding capacity on the overflowing substep are dropped, a non-blocking GPU monitor (and idempotent `readDiagnostics()`) consumes each incident once, clears the GPU overflow counter, fires `world.on('contactOverflow', ...)` once, grows capacities bounded against `device.limits.maxStorageBufferBindingSize`, and forces a fresh spatial-hash rebuild on the next step. Call `world.growContactCapacities(vtCapacity, eeCapacity)` to pre-allocate manually.
+5. **Caller-owned `encodeStep(encoder, count)` semantics**: per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in GPU command order, so multiple `encodeStep()` calls on the same `GPUCommandEncoder` preserve distinct settings. `world.simTime` and `world.stepCount` advance when `encodeStep()` is called; do not discard an encoded command buffer if you rely on those counters staying synchronized with GPU state.
 
 ---
 

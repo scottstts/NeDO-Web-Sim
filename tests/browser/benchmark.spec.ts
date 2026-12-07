@@ -146,6 +146,34 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       ring.dispose();
       wGl.dispose();
 
+      // 5. Interactive Edit Overhead Benchmark (10,201 verts: move 1 pin + apply force to 1 vertex every frame)
+      const wEdit = await Nedo.createWorld({ precision: 'fp32', solverIterations: 5, contact: { dat: true, selfContact: false } });
+      const gEdit = Nedo.createClothGrid({ width: 1.2, height: 1.2, segmentsX: 100, segmentsY: 100, center: [0, 0.7, 0] });
+      const bEdit = wEdit.addCloth({
+        positions: gEdit.positions,
+        triangles: gEdit.triangles,
+        material: Nedo.ClothPresets.cotton,
+        pinnedVertices: [0, 100],
+      });
+      wEdit.step(5);
+      await wEdit.device!.queue.onSubmittedWorkDone();
+
+      const editEncodeTimes: number[] = [];
+      const editT0 = performance.now();
+      for (let f = 0; f < 30; f++) {
+        const te0 = performance.now();
+        bEdit.pinVertex(0, [-0.6 + 0.002 * Math.sin(f * 0.2), 0.7, -0.6]);
+        bEdit.applyForce([0.05, 0, 0], 5050);
+        wEdit.step(5);
+        editEncodeTimes.push(performance.now() - te0);
+      }
+      await wEdit.device!.queue.onSubmittedWorkDone();
+      const editTotalMs = performance.now() - editT0;
+      editEncodeTimes.sort((a, b) => a - b);
+      const editEncodeP50 = editEncodeTimes[Math.floor(editEncodeTimes.length * 0.5)];
+      const editEncodeP95 = editEncodeTimes[Math.floor(editEncodeTimes.length * 0.95)];
+      wEdit.dispose();
+
       return {
         userAgent: navigator.userAgent,
         adapter: caps.adapterInfo ?? {},
@@ -158,6 +186,14 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
           submittedSeqId: ringStats.submittedSeqId,
           completedSeqId: ringStats.completedSeqId,
           avgLoopMs: Number((glTotalMs / 30).toFixed(2)),
+        },
+        interactiveEdit10k: {
+          verts: gEdit.vertexCount,
+          frames: 30,
+          substepsPerFrame: 5,
+          cpuEncodeP50Ms: Number(editEncodeP50.toFixed(3)),
+          cpuEncodeP95Ms: Number(editEncodeP95.toFixed(3)),
+          avgFrameGpuMs: Number((editTotalMs / 30).toFixed(2)),
         },
       };
     });

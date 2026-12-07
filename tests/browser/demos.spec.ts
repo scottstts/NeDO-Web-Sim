@@ -1,9 +1,24 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('nedo-web-sim standalone demos smoke tests', () => {
-  test('loads the atelier and gelee showcases with zero console/page/GPU errors', async ({
+  test('loads the gallery root and atelier/gelee showcases with zero console/page/GPU errors', async ({
     page,
   }) => {
+    // 1. Gallery landing page check
+    const rootErrors: string[] = [];
+    const onRootPageErr = (err: Error) => rootErrors.push(err.message);
+    const onRootConsole = (msg: { type(): string; text(): string }) => {
+      if (msg.type() === 'error') rootErrors.push(msg.text());
+    };
+    page.on('pageerror', onRootPageErr);
+    page.on('console', onRootConsole);
+    await page.goto('/');
+    const links = await page.locator('a.feature').evaluateAll((els) => els.map((e) => e.getAttribute('href')));
+    page.off('pageerror', onRootPageErr);
+    page.off('console', onRootConsole);
+    expect(rootErrors).toEqual([]);
+    expect(links).toEqual(['/examples/atelier/index.html', '/examples/gelee/index.html']);
+
     const demos = [
       '/examples/atelier/',
       '/examples/gelee/',
