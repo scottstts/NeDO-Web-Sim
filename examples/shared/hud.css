@@ -1,0 +1,75 @@
+/*
+ * Shared HUD for the showcases: one collapsible settings panel (top right) and an FPS counter
+ * (bottom left). Each page sets the theme variables below; layout and metrics are identical.
+ *
+ *   --bg            page background behind the canvas
+ *   --ink           primary text            --muted   secondary text / labels
+ *   --accent        highlight colour        --accent-ink  text on an accent fill
+ *   --panel         panel fill (translucent) --line    hairlines and borders
+ *   --control       button fill             --track   slider track
+ *   --thumb         slider thumb fill
+ */
+:root {
+  --serif: 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+canvas { display: block; position: fixed; inset: 0; touch-action: none; outline: none; }
+body.grabbing canvas { cursor: grabbing; }
+
+#panel {
+  position: fixed; z-index: 2; top: 22px; right: 22px; width: 264px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px) saturate(1.2);
+}
+#panel summary { list-style: none; cursor: pointer; user-select: none; padding: 13px 16px; display: flex; align-items: baseline; gap: 10px; }
+#panel summary::-webkit-details-marker { display: none; }
+#panel .name { font: italic 400 17px/1 var(--serif); color: var(--ink); letter-spacing: 0.005em; }
+#panel .gallery { margin-left: auto; font: 500 10.5px/1 var(--sans); letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); text-decoration: none; }
+#panel .gallery:hover { color: var(--accent); }
+#panel .toggle { font-size: 15px; line-height: 1; color: var(--accent); transition: transform 0.3s; }
+#panel[open] .toggle { transform: rotate(45deg); }
+#panel .body { padding: 0 16px 16px; border-top: 1px solid var(--line); }
+
+.ctl { margin-top: 14px; }
+.ctl .row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font: 500 10px/1 var(--sans); letter-spacing: 0.2em; text-transform: uppercase; color: var(--muted); }
+.ctl .row output { font: italic 400 13px/1 var(--serif); letter-spacing: 0; text-transform: none; color: var(--ink); }
+
+input[type='range'] { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer; }
+input[type='range']::-webkit-slider-runnable-track { height: 2px; border-radius: 2px; background: var(--track); }
+input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; margin-top: -5.5px; border-radius: 50%; background: var(--thumb); border: 1px solid var(--accent); }
+input[type='range']::-moz-range-track { height: 2px; border-radius: 2px; background: var(--track); }
+input[type='range']::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--thumb); border: 1px solid var(--accent); }
+
+#swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.swatch { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 6px 0 5px; background: transparent; border: 1px solid transparent; border-radius: 10px; color: var(--muted); font: 10.5px var(--sans); letter-spacing: 0.04em; cursor: pointer; transition: border-color 0.25s, color 0.25s; }
+.swatch:hover, .swatch.active { color: var(--ink); }
+.swatch.active { border-color: var(--line); }
+.chip { width: 34px; height: 34px; border-radius: 50%; background-size: cover; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 3px 10px rgba(0, 0, 0, 0.35); transition: transform 0.25s; }
+.swatch.active .chip { box-shadow: 0 0 0 2px var(--bg), 0 0 0 3px var(--accent), 0 3px 10px rgba(0, 0, 0, 0.35); }
+.swatch:hover .chip { transform: scale(1.06); }
+
+.buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 16px; }
+.buttons .wide { grid-column: span 2; }
+button.act { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--control); color: var(--ink); font: 12px var(--sans); letter-spacing: 0.03em; cursor: pointer; transition: background 0.2s, border-color 0.2s, color 0.2s; }
+button.act:hover { border-color: var(--accent); }
+button.act.on, button.act.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.act.pulse { animation: pulse 0.5s ease; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--accent); } 100% { box-shadow: 0 0 0 10px transparent; } }
+
+/* One-line status / failure message inside the panel. */
+#panel-msg { margin: 12px 0 0; font: 400 13px/1.5 var(--serif); color: var(--muted); }
+#status { display: block; margin-top: 10px; min-height: 15px; font: italic 400 13px/1 var(--serif); color: var(--muted); opacity: 0; transition: opacity 0.35s; }
+#status.show { opacity: 1; }
+
+#stats { position: fixed; z-index: 2; left: 18px; bottom: 16px; font: 500 10.5px/1 var(--mono); letter-spacing: 0.04em; color: var(--muted); pointer-events: none; }
+
+#veil { position: fixed; inset: 0; z-index: 5; background: var(--bg); transition: opacity 0.9s ease; pointer-events: none; }
+#veil.gone { opacity: 0; }
+
+@media (max-width: 720px) {
+  #panel { top: 12px; right: 12px; width: min(264px, calc(100vw - 24px)); }
+  #stats { left: 12px; bottom: 12px; }
+}

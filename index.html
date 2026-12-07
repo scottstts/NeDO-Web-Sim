@@ -3,33 +3,133 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <link rel="icon" href="data:," />
-    <title>nedo-web-sim — Examples</title>
+    <link rel="icon" href="data:," />
+    <title>nedo-web-sim — Showcase Gallery</title>
     <style>
-      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 48px auto; padding: 0 20px; background: #0f1218; color: #e6edf3; line-height: 1.6; }
-      h1 { margin-bottom: 6px; }
-      .card { display: block; padding: 16px 20px; margin: 14px 0; border-radius: 10px; border: 1px solid #2b3445; background: #161b24; color: inherit; text-decoration: none; }
-      .card:hover { border-color: #4ea1f3; background: #1b2230; }
-      .tag { font-size: 12px; color: #7db8ff; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+      :root {
+        --bg: #0b0c0f;
+        --panel: #13151a;
+        --line: #23262e;
+        --text: #ecebe7;
+        --muted: #8b8f99;
+        --faint: #5d616b;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; background: var(--bg); color: var(--text); }
+      body {
+        font-family: ui-sans-serif, -apple-system, 'Helvetica Neue', 'Segoe UI', system-ui, sans-serif;
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: inherit; text-decoration: none; }
+      .wrap { max-width: 1180px; margin: 0 auto; padding: 72px 28px 96px; }
+
+      header { max-width: 720px; margin-bottom: 64px; }
+      .eyebrow {
+        font-size: 11px; letter-spacing: 0.22em; text-transform: uppercase; color: var(--muted);
+        display: flex; align-items: center; gap: 12px;
+      }
+      .eyebrow::before { content: ''; width: 28px; height: 1px; background: var(--faint); }
+      h1 {
+        font-family: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+        font-weight: 400; font-size: clamp(40px, 6vw, 68px); line-height: 1.04;
+        letter-spacing: -0.02em; margin: 22px 0 20px;
+      }
+      h1 em { font-style: italic; color: #cfc6b4; }
+      header p { color: var(--muted); font-size: 16px; margin: 0; max-width: 60ch; }
+
+      h2 {
+        font-size: 11px; letter-spacing: 0.22em; text-transform: uppercase; font-weight: 500;
+        color: var(--muted); margin: 0 0 20px; padding-bottom: 14px; border-bottom: 1px solid var(--line);
+        display: flex; justify-content: space-between;
+      }
+      h2 span { color: var(--faint); }
+
+      .features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+      .feature {
+        position: relative; display: flex; flex-direction: column; min-height: 460px;
+        border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: var(--panel);
+        transition: transform 0.35s cubic-bezier(0.2, 0.7, 0.2, 1), border-color 0.35s;
+      }
+      .feature:hover, .feature:focus-visible { transform: translateY(-4px); border-color: var(--accent); outline: none; }
+      .art { position: relative; flex: 1; min-height: 240px; background: var(--art) center / cover no-repeat; overflow: hidden; }
+      .art::after {
+        content: ''; position: absolute; inset: 0;
+        background: linear-gradient(to bottom, transparent 55%, rgba(0, 0, 0, 0.35));
+      }
+      .num {
+        position: absolute; top: 16px; left: 18px; z-index: 1; font-size: 11px; letter-spacing: 0.2em;
+        color: var(--num, rgba(255, 255, 255, 0.7));
+      }
+      .body { padding: 22px 22px 24px; }
+      .kicker { font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--accent); }
+      .feature h3 {
+        font-family: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+        font-weight: 400; font-size: 28px; letter-spacing: -0.01em; margin: 8px 0 8px;
+      }
+      .feature p { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
+      .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
+      .tags span {
+        font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: #b5b8c0;
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+      }
+      .launch { font-size: 13px; display: inline-flex; align-items: center; gap: 8px; }
+      .launch i { font-style: normal; transition: transform 0.3s; }
+      .feature:hover .launch i { transform: translateX(5px); }
+
+      /* Cover image per showcase (screenshots in /assets) */
+      .atelier { --accent: #e0a868; --art: url('/assets/atelier.jpg'); }
+      .gelee { --accent: #f2a7b5; --num: rgba(60, 40, 50, 0.6); --art: url('/assets/gelee.jpg'); }
+
+      footer { margin-top: 72px; color: var(--faint); font-size: 12px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+
+      @media (max-width: 900px) {
+        .features { grid-template-columns: 1fr; }
+        .feature { min-height: 380px; }
+      }
+      @media (prefers-reduced-motion: reduce) { .feature, .launch i { transition: none; } }
     </style>
   </head>
   <body>
-    <h1>nedo-web-sim</h1>
-    <p>WebGPU-native deformable physics library powered by the pretrained Neural Deformable Optimizer (NeDO). Choose an independent integration example:</p>
-    <a class="card" href="/examples/three-webgpu/index.html">
-      <div class="tag">Three.js WebGPURenderer · GPU-to-GPU Direct</div>
-      <strong>Layered Cloth + Rotating Sphere + Translucent Jelly Soft Body</strong>
-      <div>Shared GPUDevice, zero-CPU-readback vertex &amp; normal sync, real shadow maps, live tuning.</div>
-    </a>
-    <a class="card" href="/examples/bare-webgpu/index.html">
-      <div class="tag">Bare WebGPU · Zero Three.js</div>
-      <strong>Direct WebGPU Compute + Render Pipeline</strong>
-      <div>Caller-owned GPUDevice, single-encoder physics + rendering directly from GPU buffer slices.</div>
-    </a>
-    <a class="card" href="/examples/three-webgl/index.html">
-      <div class="tag">Three.js WebGLRenderer · Async Staging Ring</div>
-      <strong>Headless WebGPU Physics → WebGL2 Rendering</strong>
-      <div>Non-blocking triple-buffered async readback driving standard Three.js WebGL2 meshes.</div>
-    </a>
+    <div class="wrap">
+      <header>
+        <div class="eyebrow">nedo-web-sim · WebGPU deformable physics</div>
+        <h1>Cloth and gel,<br /><em>solved on the GPU.</em></h1>
+        <p>
+          Two interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
+          compute, penetration-safe contact, and zero-readback rendering through Three.js
+          <code>WebGPURenderer</code>. Requires a WebGPU-capable browser.
+        </p>
+      </header>
+
+      <h2>Showcases <span>02</span></h2>
+      <section class="features">
+        <a class="feature atelier" href="/examples/atelier/index.html">
+          <div class="art"><div class="num">01</div></div>
+          <div class="body">
+            <div class="kicker">Fashion · Garment</div>
+            <h3>Atelier Nocturne</h3>
+            <p>A short-sleeved shirt settles on a turning linen dress form. Pull the fabric, raise a gust, swap the cloth.</p>
+            <div class="tags"><span>self-contact + DAT</span><span>weld · renderToSim</span><span>kinematic colliders</span><span>wind</span><span>grab</span></div>
+            <span class="launch">Launch <i>→</i></span>
+          </div>
+        </a>
+        <a class="feature gelee" href="/examples/gelee/index.html">
+          <div class="art"><div class="num">02</div></div>
+          <div class="body">
+            <div class="kicker">Soft matter · Product</div>
+            <h3>Gelée</h3>
+            <p>Translucent desserts with graded stiffness sit on a porcelain stand. Poke them, jolt the tray, change gravity.</p>
+            <div class="tags"><span>Neo-Hookean tets</span><span>tetStiffnessScale</span><span>tetDensity</span><span>barycentric skinning</span></div>
+            <span class="launch">Launch <i>→</i></span>
+          </div>
+        </a>
+      </section>
+
+      <footer>
+        <span>Apache-2.0 · NeDO checkpoint 2026-12-05 · all geometry, textures and lighting generated in code</span>
+        <span>SI units · fixed dt 1/300 s</span>
+      </footer>
+    </div>
   </body>
 </html>

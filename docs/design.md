@@ -567,10 +567,9 @@ nedo-web-sim/
 │   │   └── index.ts                    # 'pkg/webgl' async snapshot bridge
 │   └── weights/
 │       └── index.ts                    # 'pkg/weights' inline weight helper
-├── examples/                           # Independently structured integration demos
-│   ├── bare-webgpu/                    # Raw WebGPU cloth + squishy ball (zero Three.js)
-│   ├── three-webgpu/                   # Three.js WebGPURenderer (cloth + jelly + shadows + pull)
-│   └── three-webgl/                    # Three.js WebGLRenderer via headless WebGPU async ring
+├── examples/                           # Three.js WebGPURenderer showcases (replaced the original minimal demos)
+│   ├── atelier/                        # Welded shirt (weld + renderToSim) on a kinematic dress form
+│   └── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
 ├── tests/
 │   ├── unit/                           # Vitest Node tests (weights, parity, FD gradients, mesh)
 │   └── browser/                        # Playwright/browser WebGPU parity, contact & perf suite

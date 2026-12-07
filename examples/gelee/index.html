@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Gelée — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #efd9d2;
+        --ink: #4a3236;
+        --muted: #8a6f70;
+        --accent: #7b1e3a;
+        --accent-ink: #fff6f3;
+        --panel: rgba(255, 250, 246, 0.74);
+        --line: rgba(123, 30, 58, 0.18);
+        --control: rgba(255, 255, 255, 0.55);
+        --track: linear-gradient(90deg, #7b1e3a, rgba(123, 30, 58, 0.18));
+        --thumb: #fffaf6;
+      }
+    </style>
+  </head>
+  <body>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Gelée</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+        <div class="ctl">
+          <div class="row"><label for="firmness">Firmness</label><output id="firmness-val">1.00×</output></div>
+          <input id="firmness" type="range" min="-100" max="100" value="0" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="wobble">Wobble</label><output id="wobble-val">supple</output></div>
+          <input id="wobble" type="range" min="0" max="100" value="50" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="gravity">Gravity</label><output id="gravity-val">1.00 g</output></div>
+          <input id="gravity" type="range" min="5" max="150" value="100" />
+        </div>
+        <div class="buttons">
+          <button id="jolt-btn" class="act wide primary" type="button">Jolt</button>
+          <button id="replate-btn" class="act" type="button">Reset</button>
+          <button id="pause-btn" class="act" type="button">Pause</button>
+        </div>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <div id="veil"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

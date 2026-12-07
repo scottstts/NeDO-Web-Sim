@@ -1,4 +1,8 @@
-# `nedo-web-sim`
+# NeDO Web Sim
+
+![fabric sim](assets/atelier.jpg)
+![softbody sim](assets/gelee.jpg)
+*Example use cases*
 
 A reusable, production-quality, web-native deformable physics simulation library powered by the pretrained **Neural Deformable Optimizer (NeDO)**, written in handwritten WGSL WebGPU compute shaders with first-class **Three.js (`WebGPURenderer` & `WebGLRenderer`)**, **Bare WebGPU**, and **WebGL** integration.
 
@@ -217,7 +221,7 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 ## Development, Testing & Demos
 
 ```bash
-# Launch interactive demos (Bare WebGPU, Three.js WebGPU, Three.js WebGL)
+# Launch the showcase gallery (Atelier Nocturne, Gelée — Three.js WebGPURenderer)
 npm run dev
 
 # TypeScript strict typecheck

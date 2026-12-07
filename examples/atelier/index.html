@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Atelier Nocturne — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #0c0907;
+        --ink: #efe6d6;
+        --muted: #a99b86;
+        --accent: #cfa45a;
+        --accent-ink: #1a120a;
+        --panel: rgba(18, 13, 10, 0.72);
+        --line: rgba(207, 164, 90, 0.24);
+        --control: rgba(255, 240, 215, 0.04);
+        --track: linear-gradient(90deg, #cfa45a, rgba(207, 164, 90, 0.2));
+        --thumb: #f3e3c3;
+      }
+    </style>
+  </head>
+  <body>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Atelier Nocturne</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+        <div class="ctl">
+          <div class="row"><span>Fabric</span></div>
+          <div id="swatches"></div>
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="wind">Wind</label></div>
+          <input id="wind" type="range" min="0" max="100" value="0" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="turn">Turntable</label></div>
+          <input id="turn" type="range" min="0" max="100" value="25" />
+        </div>
+        <div class="buttons">
+          <button id="gust" class="act wide primary" type="button">Gust</button>
+          <button id="reset" class="act" type="button">Reset</button>
+          <button id="pause" class="act" type="button">Pause</button>
+        </div>
+        <span id="status"></span>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

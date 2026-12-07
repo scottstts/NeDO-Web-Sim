@@ -1,10 +1,13 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('nedo-web-sim standalone demos smoke tests', () => {
-  test('loads bare-webgpu, three-webgpu, and three-webgl demos with zero console/page/GPU errors', async ({
+  test('loads the atelier and gelee showcases with zero console/page/GPU errors', async ({
     page,
   }) => {
-    const demos = ['/examples/bare-webgpu/', '/examples/three-webgpu/', '/examples/three-webgl/'];
+    const demos = [
+      '/examples/atelier/',
+      '/examples/gelee/',
+    ];
     for (const url of demos) {
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
