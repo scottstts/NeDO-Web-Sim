@@ -1,0 +1,374 @@
+/**
+ * `ThreeBinding` — Seamless integration of `nedo-web-sim` bodies into Three.js meshes
+ * for BOTH `WebGPURenderer` (zero-CPU-readback GPU-to-GPU sync) AND `WebGLRenderer`
+ * (headless WebGPU + non-blocking triple-buffered async ring readback).
+ *
+ * Works with EVERY Three.js material (MeshStandardMaterial, MeshPhysicalMaterial,
+ * MeshStandardNodeMaterial, custom TSL NodeMaterial) and automatic shadow maps!
+ */
+
+import { BufferAttribute, BufferGeometry, type Mesh } from 'three';
+import type {
+  ClothBody,
+  DeformableBody,
+  SoftBody,
+  World,
+} from '../core/types.ts';
+import type { NedoWorld } from '../core/World.ts';
+import type { BarycentricEmbedding } from '../core/mesh/embedding.ts';
+import { buildTetTopology } from '../core/mesh/topology.ts';
+import {
+  alignBufferSize,
+  createStorageBuffer,
+  createStorageBufferWithData,
+} from '../core/gpu/deviceUtils.ts';
+import { AsyncReadbackBridge } from '../webgl/index.ts';
+import {
+  getOrCreateThreeAttributeBuffer,
+  getWebGPUDevice,
+  type ThreeRendererLike,
+} from './gpuBridge.ts';
+
+export type ThreeBindingMode = 'webgpu-direct' | 'webgl-async-ring' | 'cpu';
+
+export interface ThreeBindingOptions {
+  /** Three.js WebGPURenderer or WebGLRenderer instance. */
+  renderer: ThreeRendererLike;
+  /** NeDO simulation World. */
+  world: World;
+  /** ClothBody or SoftBody to bind. */
+  body: ClothBody | SoftBody;
+  /** Target Three.js Mesh whose BufferGeometry will be updated in place. */
+  mesh: Mesh;
+  /** Optional UV-seam remap table (from `weldSurfaceMesh().renderToSim`). */
+  renderToSim?: Uint32Array;
+  /** Optional barycentric embedding (from `computeBarycentricEmbedding`) for high-res visual meshes on tet cages. */
+  embedding?: BarycentricEmbedding;
+  /** Keep smooth vertex normals synced. Default: true. */
+  syncNormals?: boolean;
+  /** Disable frustum culling on deforming mesh so it never clips out of bounds. Default: true. */
+  disableFrustumCulling?: boolean;
+}
+
+export interface ThreeBinding {
+  readonly mode: ThreeBindingMode;
+  readonly body: DeformableBody;
+  readonly mesh: Mesh;
+  /**
+   * Synchronize visual mesh positions & normals with the latest simulation state.
+   * - In `'webgpu-direct'` mode: encodes GPU-to-GPU copy (and optional skin pass) directly into
+   *   Three.js's vertex GPUBuffers with ZERO CPU readback.
+   * - In `'webgl-async-ring'` mode: kicks off non-blocking readback & applies the latest completed snapshot.
+   * - In `'cpu'` mode: copies CPU positions synchronously.
+   */
+  update(encoder?: GPUCommandEncoder): void;
+  dispose(): void;
+}
+
+interface GpuSkinResources {
+  uniformBuf: GPUBuffer;
+  mapIdsBuf: GPUBuffer;
+  weightsBuf: GPUBuffer;
+  outPosBuf: GPUBuffer;
+  outNormBuf: GPUBuffer;
+  bindGroup: GPUBindGroup;
+  renderVertCount: number;
+  mode: 0 | 1;
+}
+
+/**
+ * Helper to create a ready-to-render Three.js `BufferGeometry` for a cloth mesh or a
+ * tetrahedral soft body's outward boundary surface.
+ */
+export function createGeometryFromCloth(
+  positions: Float32Array,
+  triangles: Uint32Array | Uint16Array,
+  uvs?: Float32Array,
+): BufferGeometry {
+  const geom = new BufferGeometry();
+  geom.setAttribute('position', new BufferAttribute(new Float32Array(positions), 3));
+  geom.setAttribute('normal', new BufferAttribute(new Float32Array(positions.length), 3));
+  if (uvs) {
+    geom.setAttribute('uv', new BufferAttribute(new Float32Array(uvs), 2));
+  }
+  geom.setIndex(new BufferAttribute(new Uint32Array(triangles), 1));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+export function createGeometryFromTetMesh(
+  positions: Float32Array,
+  tetrahedra: Uint32Array,
+): BufferGeometry {
+  const topo = buildTetTopology(positions, tetrahedra);
+  const geom = new BufferGeometry();
+  geom.setAttribute('position', new BufferAttribute(new Float32Array(positions), 3));
+  geom.setAttribute('normal', new BufferAttribute(new Float32Array(positions.length), 3));
+  geom.setIndex(new BufferAttribute(new Uint32Array(topo.surfaceFaces), 1));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
+  const { renderer, world, body, mesh, renderToSim, embedding } = options;
+  const syncNormals = options.syncNormals ?? true;
+  if (options.disableFrustumCulling ?? true) {
+    mesh.frustumCulled = false;
+  }
+
+  const geometry = mesh.geometry as BufferGeometry;
+  const posAttr = geometry.getAttribute('position') as BufferAttribute;
+  if (!posAttr || posAttr.itemSize !== 3) {
+    throw new Error('createThreeBinding: target mesh geometry must have a float32x3 "position" BufferAttribute.');
+  }
+
+  let normAttr = geometry.getAttribute('normal') as BufferAttribute | undefined;
+  if (syncNormals && (!normAttr || normAttr.itemSize !== 3)) {
+    normAttr = new BufferAttribute(new Float32Array(posAttr.count * 3), 3);
+    geometry.setAttribute('normal', normAttr);
+  }
+
+  const renderVertCount = posAttr.count;
+  const rendererDevice = getWebGPUDevice(renderer);
+  const sharedWebGPU = Boolean(
+    rendererDevice && world.device && rendererDevice === world.device && world.backend === 'webgpu',
+  );
+
+  let mode: ThreeBindingMode;
+  let readback: AsyncReadbackBridge | null = null;
+  let skinRes: GpuSkinResources | null = null;
+  let warnedFallback = false;
+  let disposed = false;
+
+  if (world.backend === 'cpu-ref') {
+    mode = 'cpu';
+  } else if (sharedWebGPU) {
+    mode = 'webgpu-direct';
+  } else {
+    mode = 'webgl-async-ring';
+    readback = new AsyncReadbackBridge({
+      world,
+      body,
+      includeNormals: syncNormals && !embedding,
+    });
+  }
+
+  const nedoWorld = world as NedoWorld;
+
+  // Prepare GPU skinning buffers if renderToSim or barycentric embedding is used in webgpu-direct mode
+  function ensureGpuSkin(): GpuSkinResources | null {
+    if (!renderToSim && !embedding) return null;
+    if (skinRes) return skinRes;
+    const gpu = nedoWorld._gpuBackend;
+    if (!gpu || !world.device || !gpu.posMassBuffer || !gpu.packedNormBuffer || !gpu.tetsBuffer) {
+      return null;
+    }
+
+    const dev = world.device;
+    const { vertOffset, tetOffset } = nedoWorld._getBodyOffsets(body);
+    const skinMode: 0 | 1 = embedding ? 1 : 0;
+
+    const uniformData = new Uint32Array([renderVertCount, skinMode, vertOffset, tetOffset]);
+    const uniformBuf = dev.createBuffer({
+      label: `nedo-three-skin-uniform-${body.id}`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true,
+    });
+    new Uint32Array(uniformBuf.getMappedRange()).set(uniformData);
+    uniformBuf.unmap();
+
+    const idsArr = embedding ? embedding.tetIds : renderToSim!;
+    const mapIdsBuf = createStorageBufferWithData(dev, `nedo-skin-ids-${body.id}`, idsArr);
+    const weightsArr = embedding ? embedding.weights : new Float32Array(4);
+    const weightsBuf = createStorageBufferWithData(dev, `nedo-skin-w-${body.id}`, weightsArr);
+    const outPosBuf = createStorageBuffer(dev, `nedo-skin-pos-${body.id}`, renderVertCount * 12);
+    const outNormBuf = createStorageBuffer(dev, `nedo-skin-norm-${body.id}`, renderVertCount * 12);
+
+    const bindGroup = dev.createBindGroup({
+      layout: gpu.skinPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: gpu.posMassBuffer } },
+        { binding: 2, resource: { buffer: gpu.packedNormBuffer } },
+        { binding: 3, resource: { buffer: gpu.tetsBuffer } },
+        { binding: 4, resource: { buffer: mapIdsBuf } },
+        { binding: 5, resource: { buffer: weightsBuf } },
+        { binding: 6, resource: { buffer: outPosBuf } },
+        { binding: 7, resource: { buffer: outNormBuf } },
+      ],
+    });
+
+    skinRes = { uniformBuf, mapIdsBuf, weightsBuf, outPosBuf, outNormBuf, bindGroup, renderVertCount, mode: skinMode };
+    return skinRes;
+  }
+
+  // Re-bind skin if world topology rebuilds
+  const unsubRebuild = world.on('topologyRebuilt', () => {
+    if (skinRes) {
+      skinRes.uniformBuf.destroy();
+      skinRes.mapIdsBuf.destroy();
+      skinRes.weightsBuf.destroy();
+      skinRes.outPosBuf.destroy();
+      skinRes.outNormBuf.destroy();
+      skinRes = null;
+    }
+  });
+
+  // Reusable scratch buffer for CPU/WebGL remapping
+  const simScratchPos = (renderToSim || embedding) ? new Float32Array(body.vertexCount * 3) : null;
+  const simScratchNorm = (renderToSim && syncNormals) ? new Float32Array(body.vertexCount * 3) : null;
+  // Tet indices needed if barycentric embedding runs on WebGL/CPU path
+  const embeddedTets: Uint32Array | null = null;
+
+  function applyCpuSnapshot(simPos: Float32Array, simNorm?: Float32Array | null): void {
+    const posDst = posAttr.array as Float32Array;
+    if (renderToSim) {
+      for (let rv = 0; rv < renderVertCount; rv++) {
+        const sv = renderToSim[rv];
+        posDst[rv * 3] = simPos[sv * 3];
+        posDst[rv * 3 + 1] = simPos[sv * 3 + 1];
+        posDst[rv * 3 + 2] = simPos[sv * 3 + 2];
+      }
+      if (syncNormals && normAttr && simNorm) {
+        const normDst = normAttr.array as Float32Array;
+        for (let rv = 0; rv < renderVertCount; rv++) {
+          const sv = renderToSim[rv];
+          normDst[rv * 3] = simNorm[sv * 3];
+          normDst[rv * 3 + 1] = simNorm[sv * 3 + 1];
+          normDst[rv * 3 + 2] = simNorm[sv * 3 + 2];
+        }
+        normAttr.needsUpdate = true;
+      }
+    } else if (embedding && embeddedTets) {
+      for (let rv = 0; rv < renderVertCount; rv++) {
+        const t = embedding.tetIds[rv];
+        const w0 = embedding.weights[rv * 4];
+        const w1 = embedding.weights[rv * 4 + 1];
+        const w2 = embedding.weights[rv * 4 + 2];
+        const w3 = embedding.weights[rv * 4 + 3];
+        const i0 = embeddedTets[t * 4] * 3;
+        const i1 = embeddedTets[t * 4 + 1] * 3;
+        const i2 = embeddedTets[t * 4 + 2] * 3;
+        const i3 = embeddedTets[t * 4 + 3] * 3;
+        posDst[rv * 3] = w0 * simPos[i0] + w1 * simPos[i1] + w2 * simPos[i2] + w3 * simPos[i3];
+        posDst[rv * 3 + 1] = w0 * simPos[i0 + 1] + w1 * simPos[i1 + 1] + w2 * simPos[i2 + 1] + w3 * simPos[i3 + 1];
+        posDst[rv * 3 + 2] = w0 * simPos[i0 + 2] + w1 * simPos[i1 + 2] + w2 * simPos[i2 + 2] + w3 * simPos[i3 + 2];
+      }
+      if (syncNormals) geometry.computeVertexNormals();
+    } else {
+      const len = Math.min(posDst.length, simPos.length);
+      posDst.set(simPos.subarray(0, len));
+      if (syncNormals && normAttr && simNorm) {
+        const normDst = normAttr.array as Float32Array;
+        normDst.set(simNorm.subarray(0, Math.min(normDst.length, simNorm.length)));
+        normAttr.needsUpdate = true;
+      } else if (syncNormals) {
+        geometry.computeVertexNormals();
+      }
+    }
+    posAttr.needsUpdate = true;
+  }
+
+  return {
+    get mode() { return mode; },
+    body,
+    mesh,
+
+    update(externalEncoder?: GPUCommandEncoder) {
+      if (disposed || body.isDisposed || world.isDisposed) return;
+
+      if (mode === 'webgpu-direct' && world.device) {
+        const posByteLen = renderVertCount * 12;
+        const threePosBuf = getOrCreateThreeAttributeBuffer(renderer, posAttr, posByteLen);
+        const threeNormBuf =
+          syncNormals && normAttr
+            ? getOrCreateThreeAttributeBuffer(renderer, normAttr, posByteLen)
+            : null;
+
+        if (!threePosBuf) {
+          // Graceful automatic fallback if Three.js backend layout changed
+          if (!warnedFallback) {
+            warnedFallback = true;
+            console.warn(
+              '[nedo-web-sim/three] Could not access Three.js WebGPU vertex buffer; falling back to async staging readback.',
+            );
+          }
+          mode = 'webgl-async-ring';
+          readback = new AsyncReadbackBridge({ world, body, includeNormals: syncNormals && !embedding });
+        } else {
+          const enc = externalEncoder ?? world.device.createCommandEncoder({ label: 'nedo-three-sync' });
+          const skin = ensureGpuSkin();
+
+          if (skin && nedoWorld._gpuBackend) {
+            const pass = enc.beginComputePass({ label: 'nedo-three-skin' });
+            pass.setPipeline(nedoWorld._gpuBackend.skinPipeline);
+            pass.setBindGroup(0, skin.bindGroup);
+            pass.dispatchWorkgroups(Math.ceil(renderVertCount / 64));
+            pass.end();
+            enc.copyBufferToBuffer(skin.outPosBuf, 0, threePosBuf, 0, posByteLen);
+            if (threeNormBuf && skin.mode === 0) {
+              enc.copyBufferToBuffer(skin.outNormBuf, 0, threeNormBuf, 0, posByteLen);
+            }
+          } else {
+            const posView = body.getPositionBufferView();
+            const copyBytes = Math.min(posView.byteLength, posByteLen);
+            enc.copyBufferToBuffer(posView.buffer, posView.byteOffset, threePosBuf, 0, copyBytes);
+            if (threeNormBuf) {
+              const normView = body.getNormalBufferView();
+              enc.copyBufferToBuffer(normView.buffer, normView.byteOffset, threeNormBuf, 0, copyBytes);
+            }
+          }
+
+          if (!externalEncoder) {
+            world.device.queue.submit([enc.finish()]);
+          }
+          return;
+        }
+      }
+
+      if (mode === 'webgl-async-ring' && readback) {
+        readback.scheduleReadback();
+        if (renderToSim && simScratchPos) {
+          if (readback.consumeLatest(simScratchPos, simScratchNorm ?? undefined)) {
+            applyCpuSnapshot(simScratchPos, simScratchNorm);
+          }
+        } else {
+          const posDst = posAttr.array as Float32Array;
+          const normDst = syncNormals && normAttr ? (normAttr.array as Float32Array) : undefined;
+          if (readback.consumeLatest(posDst, normDst)) {
+            posAttr.needsUpdate = true;
+            if (normDst && normAttr) normAttr.needsUpdate = true;
+            else if (syncNormals) geometry.computeVertexNormals();
+          }
+        }
+        return;
+      }
+
+      if (mode === 'cpu') {
+        void body.readPositions(simScratchPos ?? (posAttr.array as Float32Array)).then((p) => {
+          if (disposed) return;
+          applyCpuSnapshot(p, null);
+        });
+      }
+    },
+
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      unsubRebuild();
+      readback?.dispose();
+      readback = null;
+      if (skinRes) {
+        skinRes.uniformBuf.destroy();
+        skinRes.mapIdsBuf.destroy();
+        skinRes.weightsBuf.destroy();
+        skinRes.outPosBuf.destroy();
+        skinRes.outNormBuf.destroy();
+        skinRes = null;
+      }
+    },
+  };
+}
+
+export { alignBufferSize };
