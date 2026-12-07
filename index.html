@@ -2,12 +2,34 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>nedo-web-sim</title>
+  <link rel="icon" href="data:," />
+    <title>nedo-web-sim — Examples</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 48px auto; padding: 0 20px; background: #0f1218; color: #e6edf3; line-height: 1.6; }
+      h1 { margin-bottom: 6px; }
+      .card { display: block; padding: 16px 20px; margin: 14px 0; border-radius: 10px; border: 1px solid #2b3445; background: #161b24; color: inherit; text-decoration: none; }
+      .card:hover { border-color: #4ea1f3; background: #1b2230; }
+      .tag { font-size: 12px; color: #7db8ff; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <h1>nedo-web-sim</h1>
+    <p>WebGPU-native deformable physics library powered by the pretrained Neural Deformable Optimizer (NeDO). Choose an independent integration example:</p>
+    <a class="card" href="/examples/three-webgpu/index.html">
+      <div class="tag">Three.js WebGPURenderer · GPU-to-GPU Direct</div>
+      <strong>Layered Cloth + Rotating Sphere + Translucent Jelly Soft Body</strong>
+      <div>Shared GPUDevice, zero-CPU-readback vertex &amp; normal sync, real shadow maps, live tuning.</div>
+    </a>
+    <a class="card" href="/examples/bare-webgpu/index.html">
+      <div class="tag">Bare WebGPU · Zero Three.js</div>
+      <strong>Direct WebGPU Compute + Render Pipeline</strong>
+      <div>Caller-owned GPUDevice, single-encoder physics + rendering directly from GPU buffer slices.</div>
+    </a>
+    <a class="card" href="/examples/three-webgl/index.html">
+      <div class="tag">Three.js WebGLRenderer · Async Staging Ring</div>
+      <strong>Headless WebGPU Physics → WebGL2 Rendering</strong>
+      <div>Non-blocking triple-buffered async readback driving standard Three.js WebGL2 meshes.</div>
+    </a>
   </body>
 </html>
