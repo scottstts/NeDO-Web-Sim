@@ -203,15 +203,14 @@ async function main(): Promise<void> {
       ...spec.physics,
       contactRadius: spec.physics.contactRadius ?? REST_GAP,
     };
-    // Compact convex desserts never self-fold; per-body selfContact: false skips redundant
-    // intra-body VT/EE pairs while keeping full inter-dessert collisions active!
+    // Keep selfContact enabled so deep fingertip dimples on soft jelly crowns cannot self-penetrate.
     const body = world.addSoftBody({
       positions: spec.cage.positions,
       tetrahedra: spec.cage.tetrahedra,
       material: physics,
       tetStiffnessScale: spec.tetStiffnessScale,
       tetDensity: spec.tetDensity,
-      selfContact: false,
+      selfContact: true,
       solverGroup: solverGroup++,
       label: spec.label,
     });
@@ -432,7 +431,8 @@ async function main(): Promise<void> {
     pointerId: number;
     dessert: Dessert;
     vertex: number;
-    handle: GrabHandle | null;
+    handles: GrabHandle[];
+    offsets: Float32Array;
     anchor: THREE.Vector3;
     plane: THREE.Plane;
     cancelled: boolean;
@@ -498,14 +498,16 @@ async function main(): Promise<void> {
       pointerId: ev.pointerId,
       dessert: hit.dessert,
       vertex: hit.vertex,
-      handle: null,
+      handles: [],
+      offsets: new Float32Array(0),
       anchor: new THREE.Vector3(),
       plane: new THREE.Plane(),
       cancelled: false,
       ready: false,
     };
     grab = g;
-    // Exact positions for the chosen body, then attach a single force-capped, damped patch grab.
+    // Exact positions for the chosen body, then attach a blunt force-capped, damped offset patch
+    // so pressing inward depresses a smooth fingertip dimple without stabbing a pinpoint hole.
     void hit.dessert.body.readPositions(hit.dessert.fresh).then(() => {
       if (g.cancelled || world.isDisposed) return;
       const d = g.dessert;
@@ -514,13 +516,30 @@ async function main(): Promise<void> {
       if (refined) g.vertex = refined.vertex;
       const v0 = g.vertex;
       g.anchor.set(P[v0 * 3], P[v0 * 3 + 1], P[v0 * 3 + 2]);
-      const kTotal = Math.min(450, Math.max(16, d.mass * 380));
-      g.handle = d.body.grab(v0, [g.anchor.x, g.anchor.y, g.anchor.z], {
-        stiffness: kTotal,
-        radius: 0.017,
-        maxForce: Math.max(8, d.mass * 120),
-        damping: Math.max(0.25, d.mass * 2.5),
-      });
+      const patch: number[] = [];
+      const R = 0.022;
+      for (let k = 0; k < d.surfaceVerts.length; k++) {
+        const v = d.surfaceVerts[k];
+        const dx = P[v * 3] - g.anchor.x, dy = P[v * 3 + 1] - g.anchor.y, dz = P[v * 3 + 2] - g.anchor.z;
+        if (dx * dx + dy * dy + dz * dz <= R * R) patch.push(v);
+      }
+      if (patch.length === 0) patch.push(v0);
+      const kTotal = Math.min(420, Math.max(16, d.mass * 360));
+      const fTotal = Math.max(6, d.mass * 48);
+      const cTotal = Math.max(0.25, d.mass * 2.5);
+      const invN = 1 / patch.length;
+      g.offsets = new Float32Array(patch.length * 3);
+      for (let i = 0; i < patch.length; i++) {
+        const v = patch[i];
+        g.offsets[i * 3] = P[v * 3] - g.anchor.x;
+        g.offsets[i * 3 + 1] = P[v * 3 + 1] - g.anchor.y;
+        g.offsets[i * 3 + 2] = P[v * 3 + 2] - g.anchor.z;
+        g.handles.push(d.body.grab(v, [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]], {
+          stiffness: kTotal * invN,
+          maxForce: fTotal * invN,
+          damping: cTotal * invN,
+        }));
+      }
       camera.getWorldDirection(camDir);
       g.plane.setFromNormalAndCoplanarPoint(camDir, g.anchor);
       g.ready = true;
@@ -531,7 +550,7 @@ async function main(): Promise<void> {
   }
 
   function updateGrabTarget(ev: PointerEvent): void {
-    if (!grab || !grab.ready || !grab.handle) return;
+    if (!grab || !grab.ready) return;
     setRayFromEvent(ev);
     if (!raycaster.ray.intersectPlane(grab.plane, dragPoint)) return;
     // keep the pull within a sensible radius, and allow pressing a little into the tray
@@ -540,16 +559,18 @@ async function main(): Promise<void> {
     if (tmpV.length() > maxPull) tmpV.setLength(maxPull);
     dragPoint.copy(grab.anchor).add(tmpV);
     dragPoint.y = Math.max(dragPoint.y, STAND.trayTop + 0.45 * Math.max(0, grab.anchor.y - STAND.trayTop));
-    targetTuple[0] = dragPoint.x;
-    targetTuple[1] = dragPoint.y;
-    targetTuple[2] = dragPoint.z;
-    grab.handle.setTarget(targetTuple);
+    for (let i = 0; i < grab.handles.length; i++) {
+      targetTuple[0] = dragPoint.x + grab.offsets[i * 3];
+      targetTuple[1] = dragPoint.y + grab.offsets[i * 3 + 1];
+      targetTuple[2] = dragPoint.z + grab.offsets[i * 3 + 2];
+      grab.handles[i].setTarget(targetTuple);
+    }
   }
 
   function endGrab(): void {
     if (!grab) return;
     grab.cancelled = true;
-    grab.handle?.release();
+    for (const h of grab.handles) h.release();
     if (canvas.hasPointerCapture(grab.pointerId)) canvas.releasePointerCapture(grab.pointerId);
     grab = null;
     controls.enabled = true;

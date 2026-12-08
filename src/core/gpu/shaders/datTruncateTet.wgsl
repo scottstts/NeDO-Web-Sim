@@ -59,13 +59,18 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
   let k3 = det3(da, db, dc) * invRestDet6;
 
   let jMin = params.minJacobian;
+  let jFloor = max(0.005, jMin * 0.1);
 
-  // Never deadlock an already-compressed or inverted tet: when k0 <= jMin + 1e-4, let Stable
-  // Neo-Hookean + the C^1 soft Jacobian barrier in energyTet.wgsl pop vertices freely back toward
-  // J = +1 instead of having neighboring compressed tets mutually veto recovery with tSafe = 0.0.
-  if (k0 <= jMin + 1e-4) {
+  // Two-threshold hysteresis:
+  // - Already inverted / severely collapsed (k0 <= jFloor): return immediately so Stable Neo-Hookean
+  //   + C^1 soft Jacobian barrier can pop vertices freely back toward J = +1 with zero deadlock.
+  // - Compressed in (jFloor, jMin]: allow small tangential/recovery dips freely while still blocking
+  //   any step that would crush the tet past jFloor into inversion.
+  // - Healthy (k0 > jMin): guard against crossing below jMin.
+  if (k0 <= jFloor) {
     return;
   }
+  let targetJ = select(jFloor, jMin, k0 > jMin + 1e-4);
 
   // Cubic Bernstein / Bézier control points on [0, 1]
   let bz0 = k0;
@@ -73,8 +78,8 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bz2 = k0 + k1 * (2.0 / 3.0) + k2 * (1.0 / 3.0);
   let bz3 = k0 + k1 + k2 + k3;
 
-  // Convex hull guarantee: if all 4 Bézier control points >= jMin, J(s) >= jMin for all s in [0, 1]
-  if (min(min(bz0, bz1), min(bz2, bz3)) >= jMin) {
+  // Convex hull guarantee: if all 4 Bézier control points >= targetJ, J(s) >= targetJ for all s in [0, 1]
+  if (min(min(bz0, bz1), min(bz2, bz3)) >= targetJ) {
     return;
   }
 
@@ -114,17 +119,17 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var tSafe = 1.0;
 
-  // Valid starting state (k0 > jMin + 1e-4): find the earliest crossing J(s) == jMin across monotone intervals.
+  // Valid starting state (k0 > targetJ): find the earliest crossing J(s) == targetJ across monotone intervals.
   for (var m = 0u; m + 1u < nPts; m = m + 1u) {
     let u0 = pts[m];
     let u1 = pts[m + 1u];
     let v1 = eval_cubic(k0, k1, k2, k3, u1);
-    if (v1 < jMin) {
+    if (v1 < targetJ) {
       var lo = u0;
       var hi = u1;
       for (var it = 0u; it < 12u; it = it + 1u) {
         let mid = 0.5 * (lo + hi);
-        if (eval_cubic(k0, k1, k2, k3, mid) >= jMin) {
+        if (eval_cubic(k0, k1, k2, k3, mid) >= targetJ) {
           lo = mid;
         } else {
           hi = mid;
