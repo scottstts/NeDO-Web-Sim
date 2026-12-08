@@ -20,23 +20,24 @@ import { weldSurfaceMesh } from '../../src/index.ts';
 export const SHIRT_Z = -0.012;
 
 const SHOULDER_Y0 = 1.399; // shoulder line height at the centre (extended), m
-const SHOULDER_SLOPE = 0.22; // drop per metre outward
+const SHOULDER_SLOPE = 0.22; // drop per metre outward across the dress-form shoulder
+const SLEEVE_OVER_SLOPE = 0.68; // natural ~34° T-shirt sleeve slope past the shoulder cap
 const ARMPIT_Y = 1.2;
 const HEM_Y = 0.845;
 const HEM_RISE = 0.028; // shirt-tail: side seams sit this much higher than the centre hem
 const SHOULDER_X = 0.205; // armhole line (body half-width above the armpit)
-const SLEEVE_END_X = 0.33;
-const SLEEVE_UNDER_END_Y = 1.186;
+const SLEEVE_END_X = 0.355; // ~17.5 cm sleeve along its sloped axis
+const SLEEVE_UNDER_END_Y = 1.125; // sloped under-sleeve seam (~27°), tapered cuff (~12.7 cm tall)
 const ROLL_FRONT = 0.13; // shell depth = seam roll radius, front / back
 const ROLL_BACK = 0.134;
 const NECK_DEPTH_FRONT = 0.052;
 const NECK_DEPTH_BACK = 0.02;
 
-const NX = 24; // columns across the body (even)
-const NB = 16; // rows hem → armpit
-const NM = 8; // rows armpit → shoulder (also rows around each sleeve half)
-const NS = 5; // columns along each sleeve
-const NECK_COLS = 4; // neckline half-width in columns
+const NX = 28; // columns across the body (even)
+const NB = 18; // rows hem → armpit
+const NM = 11; // rows armpit → shoulder (also rows around each sleeve half)
+const NS = 10; // columns along each sleeve (fine enough for closed tubular sleeve buckling)
+const NECK_COLS = 5; // neckline half-width in columns
 
 export interface ShirtMesh {
   /** Render mesh: front and back islands with duplicated seam vertices. */
@@ -73,9 +74,21 @@ function bodyHalfWidth(y: number): number {
   return 0.188 + (SHOULDER_X - 0.188) * smooth(waistY, ARMPIT_Y, y);
 }
 
-const shoulderLine = (ax: number): number => SHOULDER_Y0 - SHOULDER_SLOPE * ax;
-const sleeveUnderY = (ax: number): number =>
-  ARMPIT_Y + ((SLEEVE_UNDER_END_Y - ARMPIT_Y) * (ax - SHOULDER_X)) / (SLEEVE_END_X - SHOULDER_X);
+const shoulderLine = (ax: number): number => {
+  if (ax <= SHOULDER_X) return SHOULDER_Y0 - SHOULDER_SLOPE * ax;
+  const dx = ax - SHOULDER_X;
+  const base = SHOULDER_Y0 - SHOULDER_SLOPE * SHOULDER_X;
+  // Smooth C1 bend over the shoulder cap (radius ~4 cm) into the sloped T-shirt sleeve.
+  const blend = 0.04;
+  const extraSlope = SLEEVE_OVER_SLOPE - SHOULDER_SLOPE;
+  const bend = dx < blend ? (dx * dx) / (2 * blend) : dx - blend * 0.5;
+  return base - SHOULDER_SLOPE * dx - extraSlope * bend;
+};
+const sleeveUnderY = (ax: number): number => {
+  const t = Math.max(0, Math.min(1, (ax - SHOULDER_X) / (SLEEVE_END_X - SHOULDER_X)));
+  // Gentle underarm gusset curve so the sleeve drops smoothly without a sharp 90° T-corner.
+  return ARMPIT_Y + (SLEEVE_UNDER_END_Y - ARMPIT_Y) * (t * (0.35 + 0.65 * t));
+};
 const COS_SHOULDER = 1 / Math.hypot(1, SHOULDER_SLOPE);
 
 function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
@@ -92,13 +105,21 @@ const SHOULDER_PITCH = 2; // the pieces leave the shoulder / over-sleeve seam li
  * the shoulder and over-sleeve seam (which clears the shoulder line of the form).
  */
 function shellDepth(ax: number, y: number, roll: number): number {
-  const dTop = Math.max(0, (shoulderLine(ax) - y) * COS_SHOULDER);
-  let dUnder = distToSegment(ax, y, SHOULDER_X, ARMPIT_Y, SLEEVE_END_X, SLEEVE_UNDER_END_Y);
+  const cosTop = ax <= SHOULDER_X ? COS_SHOULDER : 1 / Math.hypot(1, SLEEVE_OVER_SLOPE);
+  const dTop = Math.max(0, (shoulderLine(ax) - y) * cosTop);
+  // Distance to the curved under-sleeve seam (piecewise linear approximation via 2 segments)
+  const midX = 0.5 * (SHOULDER_X + SLEEVE_END_X);
+  const midY = sleeveUnderY(midX);
+  let dUnder = Math.min(
+    distToSegment(ax, y, SHOULDER_X, ARMPIT_Y, midX, midY),
+    distToSegment(ax, y, midX, midY, SLEEVE_END_X, SLEEVE_UNDER_END_Y),
+  );
   if (y <= ARMPIT_Y && ax <= SHOULDER_X) dUnder = Math.min(dUnder, bodyHalfWidth(y) - ax);
   dUnder = Math.max(0, dUnder);
   const under = dUnder >= roll ? 1 : Math.sqrt(Math.max(0, 1 - (1 - dUnder / roll) ** 2));
   const top = Math.min(1, (SHOULDER_PITCH * dTop) / roll);
-  const sleeveTaper = 1 - 0.55 * smooth(SHOULDER_X - 0.005, 0.3, ax);
+  // Taper the sleeve shell to a slim oval past the shoulder cap (~3.6 cm half-depth at the cuff).
+  const sleeveTaper = 1 - 0.72 * smooth(SHOULDER_X - 0.005, 0.31, ax);
   return roll * Math.min(under, top) * sleeveTaper;
 }
 

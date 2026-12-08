@@ -90,7 +90,11 @@ export interface ClothMaterial {
   triKe: number;
   /** Thickness-integrated membrane area-preservation stiffness in N/m (e.g. 20–80). */
   triKa: number;
-  /** Dihedral bending stiffness in N·m (E = 0.5 * edgeKe * L0 * theta²; e.g. 1e-4 to 5e-3). */
+  /**
+   * Dihedral bending stiffness in N (J/m), matching NeDO's E = 0.5 * edgeKe * L0 * theta².
+   * Note: effective continuous sheet bending rigidity scales with mesh edge length h as
+   * B_eff ≈ edgeKe * h (e.g. 1e-4 to 3e-3 for 15–25 mm meshes).
+   */
   edgeKe: number;
   /** Coulomb friction coefficient against colliders (dimensionless, >= 0). */
   friction: number;
@@ -131,7 +135,7 @@ export const ClothPresets = {
     density: 0.12,
     triKe: 8.0,
     triKa: 16.0,
-    edgeKe: 2e-4,
+    edgeKe: 1e-4,
     friction: 0.35,
     clothFriction: 0.3,
     dampingRate: 0.2,
@@ -140,7 +144,7 @@ export const ClothPresets = {
     density: 0.2,
     triKe: 10.0,
     triKa: 20.0,
-    edgeKe: 1e-3,
+    edgeKe: 3e-4,
     friction: 0.6,
     clothFriction: 0.6,
     dampingRate: 0.2,
@@ -149,7 +153,7 @@ export const ClothPresets = {
     density: 0.4,
     triKe: 25.0,
     triKa: 50.0,
-    edgeKe: 3e-3,
+    edgeKe: 1.5e-3,
     friction: 0.75,
     clothFriction: 0.8,
     dampingRate: 0.4,
@@ -158,7 +162,7 @@ export const ClothPresets = {
     density: 0.5,
     triKe: 40.0,
     triKa: 80.0,
-    edgeKe: 5e-3,
+    edgeKe: 3e-3,
     friction: 0.7,
     clothFriction: 0.7,
     dampingRate: 0.5,
