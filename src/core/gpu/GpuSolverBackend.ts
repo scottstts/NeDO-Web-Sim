@@ -105,8 +105,11 @@ export interface PackedWorldData {
   surfEdges: Uint32Array;      // [numSurfEdges * 2]
   // GNN graph edges (undirected, global vertex IDs)
   graphEdges: Uint32Array;     // [E * 2]
-  // Optional extra rest-proximity VT/EE exclusions
+  // Optional topological & rest-proximity VT/EE exclusions
+  restPositions?: Float32Array;
   filterRings: number;
+  restExclusionRadius?: number;
+  edgeEps?: number;
 }
 
 export interface GpuStepUniforms {
@@ -729,7 +732,8 @@ export class GpuSolverBackend {
     let vtFilterColIdx: GPUBuffer;
     let eeFilterRowPtr: GPUBuffer;
     let eeFilterColIdx: GPUBuffer;
-    if (data.filterRings <= 1) {
+    const restExclR = data.restExclusionRadius ?? 0;
+    if (data.filterRings <= 1 && restExclR <= 0) {
       // Shared-vertex pairs are already excluded directly in query_vt / query_ee register checks,
       // so empty CSR rows skip the BFS build and make is_filtered() a 0-iteration no-op!
       vtFilterRowPtr = mkData('vtFilterRowPtr', new Uint32Array(data.numVerts + 1));
@@ -748,6 +752,9 @@ export class GpuSolverBackend {
         data.surfEdges,
         data.numVerts,
         data.filterRings,
+        data.restPositions,
+        restExclR,
+        data.edgeEps ?? 1e-5,
       );
       vtFilterRowPtr = mkData('vtFilterRowPtr', filters.vtExcluded.rowPtr);
       vtFilterColIdx = mkData(

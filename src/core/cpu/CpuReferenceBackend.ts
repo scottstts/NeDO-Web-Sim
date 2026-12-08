@@ -21,6 +21,12 @@ import {
   nedoForwardRef,
   type OptimizerHistory,
 } from './nnRef.ts';
+import {
+  datProjectCpu,
+  detectSelfContactPairsCpu,
+  evalSelfContactGradientsCpu,
+  type CpuContactSnapshot,
+} from './datRef.ts';
 
 export interface CpuAnalyticCollider {
   type: 'plane' | 'sphere' | 'capsule' | 'box' | 'cylinder';
@@ -49,10 +55,20 @@ export interface CpuSceneState {
   groupIds: Uint32Array;
   dampingRates: Float32Array; // per vertex
   frictionCoefs: Float32Array; // per vertex
+  clothFrictionCoefs?: Float32Array; // per vertex (defaults to frictionCoefs)
   contactRadii: Float32Array; // per vertex (0 = fallback to cfg.bodyContactRadius)
   faceStrainDamping: Float32Array; // per cloth face (Rayleigh beta in s)
   tetStrainDamping: Float32Array; // per tet (Rayleigh beta in s)
   graph: CSRGraph;
+  // Surface collision topology for exact self-contact & DAT oracle
+  surfFaces?: Uint32Array; // [numSurfFaces * 4]: a, b, c, bodyIdx
+  surfEdges?: Uint32Array; // [numSurfEdges * 2]: u, v
+  surfVertMask?: Uint8Array;
+  vertBodyIds?: Uint32Array;
+  vertAllowSelf?: Uint8Array;
+  vtExcluded?: CSRGraph;
+  eeExcluded?: CSRGraph;
+  contactSnapshot?: CpuContactSnapshot | null;
   // Cloth elements
   faces: Uint32Array;
   dmInv: Float32Array;
@@ -95,6 +111,14 @@ export interface CpuStepConfig {
   frictionEps: number;
   tetInversionGuard?: boolean;
   tetMinJacobian?: number;
+  dat?: boolean;
+  datGamma?: number;
+  selfContact?: boolean;
+  refreshMode?: 'dat-exact' | 'substep';
+  queryRadius?: number;
+  clothContactRadius?: number;
+  clothContactStiffness?: number;
+  edgeEps?: number;
 }
 
 function quatConj(q: readonly [number, number, number, number]): [number, number, number, number] {
@@ -271,9 +295,67 @@ export function stepCpuReference(
   const gHatZ = gMag > 0 ? gz / gMag : 0;
   const frictionSmooth = cfg.frictionEps * dt;
 
+  const datEnabled = Boolean(cfg.dat);
+  const datGamma = cfg.datGamma ?? 0.85;
+  const queryRadius = cfg.queryRadius ?? 0.01;
+  const clothContactRadius = cfg.clothContactRadius ?? 0.002;
+  const clothContactStiffness = cfg.clothContactStiffness ?? 1000.0;
+  const edgeEps = cfg.edgeEps ?? 1e-5;
+  const exactRefresh = (cfg.refreshMode ?? 'dat-exact') === 'dat-exact';
+  const hasSurface =
+    Boolean(cfg.selfContact) &&
+    state.surfFaces !== undefined &&
+    state.surfEdges !== undefined &&
+    state.surfVertMask !== undefined &&
+    state.vertBodyIds !== undefined &&
+    state.vertAllowSelf !== undefined &&
+    state.vtExcluded !== undefined &&
+    state.eeExcluded !== undefined &&
+    (state.surfFaces.length > 0 || state.surfEdges.length > 0);
+  const budgetR = hasSurface && exactRefresh ? 0.5 * datGamma * queryRadius : 0.0;
+
+  const refreshSnapshot = (refPositions: Float32Array): void => {
+    if (!hasSurface) return;
+    state.contactSnapshot = detectSelfContactPairsCpu(
+      refPositions,
+      N,
+      state.surfVertMask!,
+      state.vertBodyIds!,
+      state.vertAllowSelf!,
+      state.surfFaces!,
+      state.surfEdges!,
+      state.vtExcluded!,
+      state.eeExcluded!,
+      queryRadius,
+      edgeEps,
+    );
+  };
+
+  const colliderClip = (
+    _vid: number,
+    cx: number, cy: number, cz: number,
+    dx: number, dy: number, dz: number,
+  ): number => {
+    if (state.colliders.length === 0) return 1.0;
+    let tMin = 1.0;
+    const minGap = 1e-5;
+    for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+      const col = state.colliders[cIdx];
+      if (!col.enabled) continue;
+      const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
+      const s0 = sdf.gap - minGap;
+      const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
+      if (s0 > 0 && s0 + dn < 0) {
+        const t = Math.max(0, Math.min(1, (s0 / -dn) * datGamma));
+        if (t < tMin) tMin = t;
+      }
+    }
+    return tMin;
+  };
+
   // 1. Predict inertial & adaptive initial candidate
   const inertial = new Float32Array(N * 3);
-  const candidate = new Float32Array(N * 3);
+  const target = new Float32Array(N * 3);
 
   for (let i = 0; i < N; i++) {
     const o = i * 3;
@@ -281,9 +363,9 @@ export function stepCpuReference(
       inertial[o] = state.pinTargets[o];
       inertial[o + 1] = state.pinTargets[o + 1];
       inertial[o + 2] = state.pinTargets[o + 2];
-      candidate[o] = state.pinTargets[o];
-      candidate[o + 1] = state.pinTargets[o + 1];
-      candidate[o + 2] = state.pinTargets[o + 2];
+      target[o] = state.pinTargets[o];
+      target[o + 1] = state.pinTargets[o + 1];
+      target[o + 2] = state.pinTargets[o + 2];
       continue;
     }
     const damp = state.dampingRates[i] > 0 ? Math.exp(-state.dampingRates[i] * dt) : 1.0;
@@ -297,13 +379,13 @@ export function stepCpuReference(
     inertial[o + 2] = iz;
 
     if (cfg.initialization === 'inertial' || gMag === 0) {
-      candidate[o] = ix;
-      candidate[o + 1] = iy;
-      candidate[o + 2] = iz;
+      target[o] = ix;
+      target[o + 1] = iy;
+      target[o + 2] = iz;
     } else if (cfg.initialization === 'gravity') {
-      candidate[o] = ix + gx * dt * dt;
-      candidate[o + 1] = iy + gy * dt * dt;
-      candidate[o + 2] = iz + gz * dt * dt;
+      target[o] = ix + gx * dt * dt;
+      target[o + 1] = iy + gy * dt * dt;
+      target[o + 2] = iz + gz * dt * dt;
     } else {
       // Adaptive VBD init generalized to arbitrary 3D gravity vector
       const dvx = vx - state.prevVelocities[o];
@@ -311,9 +393,35 @@ export function stepCpuReference(
       const dvz = vz - state.prevVelocities[o + 2];
       const aProj = (dvx * gHatX + dvy * gHatY + dvz * gHatZ) / dt;
       const scale = Math.max(0, Math.min(1, aProj / gMag));
-      candidate[o] = ix + scale * gx * dt * dt;
-      candidate[o + 1] = iy + scale * gy * dt * dt;
-      candidate[o + 2] = iz + scale * gz * dt * dt;
+      target[o] = ix + scale * gx * dt * dt;
+      target[o + 1] = iy + scale * gy * dt * dt;
+      target[o + 2] = iz + scale * gz * dt * dt;
+    }
+  }
+
+  const candidate = new Float32Array(datEnabled ? state.positions : target);
+  if (hasSurface && (!state.contactSnapshot || !datEnabled || !exactRefresh)) {
+    refreshSnapshot(candidate);
+  }
+  if (datEnabled) {
+    const predictSweeps = hasSurface && exactRefresh ? 3 : 1;
+    for (let sw = 0; sw < predictSweeps; sw++) {
+      const needsRef = datProjectCpu(
+        candidate,
+        target,
+        state.pinned,
+        state.surfFaces ?? new Uint32Array(0),
+        state.surfEdges ?? new Uint32Array(0),
+        hasSurface ? (state.contactSnapshot ?? null) : null,
+        datGamma,
+        budgetR,
+        colliderClip,
+      );
+      if (hasSurface && exactRefresh && needsRef) {
+        refreshSnapshot(candidate);
+      } else {
+        break;
+      }
     }
   }
 
@@ -449,6 +557,23 @@ export function stepCpuReference(
       evalStitchConstraint(candidate, st.i, st.j, st.k, st.r, st.stiffness, grad);
     }
 
+    // Dynamic VT & EE self/inter-body contact & friction
+    if (hasSurface && state.contactSnapshot && clothContactStiffness > 0) {
+      evalSelfContactGradientsCpu(
+        candidate,
+        state.positions,
+        state.clothFrictionCoefs ?? state.frictionCoefs,
+        state.surfFaces!,
+        state.surfEdges!,
+        state.contactSnapshot,
+        clothContactRadius,
+        clothContactStiffness,
+        frictionSmooth,
+        edgeEps,
+        grad,
+      );
+    }
+
     // NeDO neural optimizer forward
     const nnOut = nedoForwardRef(
       weights.fp32,
@@ -461,29 +586,47 @@ export function stepCpuReference(
     );
     lastGradRms = nnOut.groupGradRms;
 
-    // Apply proposed update + enforce pins + record accepted displacement in history
+    // Apply proposed update + enforce pins + DAT projection + record accepted displacement in history
+    const proposed = new Float32Array(N * 3);
+    const prevCand = new Float32Array(candidate);
     for (let i = 0; i < N; i++) {
       const o = i * 3;
-      const prevX = candidate[o], prevY = candidate[o + 1], prevZ = candidate[o + 2];
-      let nextX: number, nextY: number, nextZ: number;
       if (state.pinned[i]) {
-        nextX = state.pinTargets[o];
-        nextY = state.pinTargets[o + 1];
-        nextZ = state.pinTargets[o + 2];
+        proposed[o] = state.pinTargets[o];
+        proposed[o + 1] = state.pinTargets[o + 1];
+        proposed[o + 2] = state.pinTargets[o + 2];
       } else {
-        nextX = prevX + nnOut.update[o];
-        nextY = prevY + nnOut.update[o + 1];
-        nextZ = prevZ + nnOut.update[o + 2];
+        proposed[o] = candidate[o] + nnOut.update[o];
+        proposed[o + 1] = candidate[o + 1] + nnOut.update[o + 1];
+        proposed[o + 2] = candidate[o + 2] + nnOut.update[o + 2];
       }
-      candidate[o] = nextX;
-      candidate[o + 1] = nextY;
-      candidate[o + 2] = nextZ;
+    }
+    if (datEnabled) {
+      const needsRef = datProjectCpu(
+        candidate,
+        proposed,
+        state.pinned,
+        state.surfFaces ?? new Uint32Array(0),
+        state.surfEdges ?? new Uint32Array(0),
+        hasSurface ? (state.contactSnapshot ?? null) : null,
+        datGamma,
+        budgetR,
+        colliderClip,
+      );
+      if (hasSurface && exactRefresh && needsRef) {
+        refreshSnapshot(candidate);
+      }
+    } else {
+      candidate.set(proposed);
+    }
+    for (let i = 0; i < N; i++) {
+      const o = i * 3;
       state.history.lastGradient[o] = nnOut.rawGradient[o];
       state.history.lastGradient[o + 1] = nnOut.rawGradient[o + 1];
       state.history.lastGradient[o + 2] = nnOut.rawGradient[o + 2];
-      state.history.lastUpdate[o] = nextX - prevX;
-      state.history.lastUpdate[o + 1] = nextY - prevY;
-      state.history.lastUpdate[o + 2] = nextZ - prevZ;
+      state.history.lastUpdate[o] = candidate[o] - prevCand[o];
+      state.history.lastUpdate[o + 1] = candidate[o + 1] - prevCand[o + 1];
+      state.history.lastUpdate[o + 2] = candidate[o + 2] - prevCand[o + 2];
     }
     state.history.logScale.set(nnOut.nextLogScale);
   }

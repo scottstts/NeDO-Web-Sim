@@ -47,6 +47,7 @@ import {
   type ClothTopologyData,
   type TetTopologyData,
 } from './mesh/topology.ts';
+import { buildContactExclusionFilters } from './mesh/filters.ts';
 import { validateClothMaterial, validateSoftBodyMaterial } from './mesh/validate.ts';
 import {
   computeLameParameters,
@@ -207,6 +208,7 @@ const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
   frictionEps: 0.01,
   edgeEps: 1e-5,
   filterRings: 1,
+  restExclusionRadius: 0,
   vtPairCapacity: 65_536,
   eePairCapacity: 131_072,
 };
@@ -2044,12 +2046,21 @@ export class NedoWorld implements World {
         survivingGroups.push({ oldGroup, newGroup });
       }
 
+      const restPositions = new Float32Array(numVerts * 3);
+      for (let i = 0; i < numVerts; i++) {
+        restPositions[i * 3] = posMass[i * 4];
+        restPositions[i * 3 + 1] = posMass[i * 4 + 1];
+        restPositions[i * 3 + 2] = posMass[i * 4 + 2];
+      }
       const packed: PackedWorldData = {
         numVerts, numGroups, numClothFaces, numHinges, numTets, numSurfFaces, numSurfEdges,
         posMass, velCurr, velPrev, candPin, pinTargets, extForce, vertProps, bodyParams, bodyRanges,
         clothFaces, clothDmInv, clothMat, hinges, hingeMat,
         tets, tetData, surfFaces, surfEdges, graphEdges,
+        restPositions,
         filterRings: this.contact.filterRings,
+        restExclusionRadius: this.contact.restExclusionRadius,
+        edgeEps: this.contact.edgeEps,
       };
       this.gpu.rebuildTopology(
         packed,
@@ -2071,7 +2082,11 @@ export class NedoWorld implements World {
       const groupIds = new Uint32Array(numVerts);
       const dampingRates = new Float32Array(numVerts);
       const frictionCoefs = new Float32Array(numVerts);
+      const clothFrictionCoefs = new Float32Array(numVerts);
       const contactRadii = new Float32Array(numVerts);
+      const surfVertMask = new Uint8Array(numVerts);
+      const vertBodyIds = new Uint32Array(numVerts);
+      const vertAllowSelf = new Uint8Array(numVerts);
       const faceStrainDamping = new Float32Array(numClothFaces);
       const tetStrainDamping = new Float32Array(numTets);
       let csdOff = 0, tsdOff = 0;
@@ -2119,12 +2134,24 @@ export class NedoWorld implements World {
         externalForces.set(b.extForces, vo * 3);
         const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
         const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
+        const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
         const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
+        const bIdx = this.bodies.indexOf(b);
+        const allowSelf = b.selfContact ? 1 : 0;
         for (let i = 0; i < b.vertexCount; i++) {
           groupIds[vo + i] = b.solverGroup;
           dampingRates[vo + i] = damp;
           frictionCoefs[vo + i] = fric;
+          clothFrictionCoefs[vo + i] = cFric;
           contactRadii[vo + i] = cRadius;
+          vertBodyIds[vo + i] = bIdx;
+          vertAllowSelf[vo + i] = allowSelf;
+          if (b.clothTopo) surfVertMask[vo + i] = 1;
+        }
+        if (b.tetTopo) {
+          for (let k = 0; k < b.tetTopo.surfaceVertexIds.length; k++) {
+            surfVertMask[vo + b.tetTopo.surfaceVertexIds[k]] = 1;
+          }
         }
       }
 
@@ -2162,6 +2189,28 @@ export class NedoWorld implements World {
         tetLam[t] = tetData[o12 + 11];
       }
 
+      const surfTriFlat = new Uint32Array(numSurfFaces * 3);
+      for (let f = 0; f < numSurfFaces; f++) {
+        surfTriFlat[f * 3] = surfFaces[f * 4];
+        surfTriFlat[f * 3 + 1] = surfFaces[f * 4 + 1];
+        surfTriFlat[f * 3 + 2] = surfFaces[f * 4 + 2];
+      }
+      const cpuFilters =
+        this.contact.filterRings <= 1 && this.contact.restExclusionRadius <= 0
+          ? {
+              vtExcluded: { rowPtr: new Uint32Array(numVerts + 1), colIndices: new Uint32Array(0) },
+              eeExcluded: { rowPtr: new Uint32Array(numSurfEdges + 1), colIndices: new Uint32Array(0) },
+            }
+          : buildContactExclusionFilters(
+              surfTriFlat,
+              surfEdges,
+              numVerts,
+              this.contact.filterRings,
+              positions,
+              this.contact.restExclusionRadius,
+              this.contact.edgeEps,
+            );
+
       this.cpuState = {
         numVertices: numVerts,
         numGroups,
@@ -2175,10 +2224,19 @@ export class NedoWorld implements World {
         groupIds,
         dampingRates,
         frictionCoefs,
+        clothFrictionCoefs,
         contactRadii,
         faceStrainDamping,
         tetStrainDamping,
         graph: buildMeshGraphCSR(graphEdges, numVerts),
+        surfFaces,
+        surfEdges,
+        surfVertMask,
+        vertBodyIds,
+        vertAllowSelf,
+        vtExcluded: cpuFilters.vtExcluded,
+        eeExcluded: cpuFilters.eeExcluded,
+        contactSnapshot: null,
         faces: faces3,
         dmInv: clothDmInv,
         faceArea,
@@ -2623,6 +2681,9 @@ export class NedoWorld implements World {
     this.ensureTopologyBuilt();
     this.syncDynamicStateToBackend();
     if (this.cpuState) {
+      const anySelfOrMulti =
+        this.contact.selfContact &&
+        (this.bodies.length > 1 || (this.bodies.length === 1 && this.bodies[0].selfContact));
       for (let s = 0; s < count; s++) {
         const res = stepCpuReference(this.cpuState, this.weights, {
           dt: this.fixedDt,
@@ -2634,6 +2695,14 @@ export class NedoWorld implements World {
           frictionEps: this.contact.frictionEps,
           tetInversionGuard: this.contact.tetInversionGuard,
           tetMinJacobian: this.contact.tetMinJacobian,
+          dat: this.contact.dat,
+          datGamma: this.contact.datGamma,
+          selfContact: anySelfOrMulti,
+          refreshMode: this.contact.refreshMode,
+          queryRadius: this.contact.queryRadius,
+          clothContactRadius: this.contact.clothContactRadius,
+          clothContactStiffness: this.contact.clothContactStiffness,
+          edgeEps: this.contact.edgeEps,
         });
         this.lastCpuGradRms = Array.from(res.gradRms);
         this.lastCpuLogScale = [];

@@ -92,9 +92,10 @@ describe('World public API lifecycle & CPU reference simulation', () => {
 
   it('keeps body.material live, syncs non-density CPU material updates, and guards disposed handles', async () => {
     const world = await createWorld({ backend: 'cpu-ref', solverIterations: 3 });
-    const g = createClothGrid({ width: 0.3, height: 0.3, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0] });
-    const c0 = world.addCloth({ positions: g.positions, triangles: g.triangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
-    const c1 = world.addCloth({ positions: g.positions, triangles: g.triangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
+    const g0 = createClothGrid({ width: 0.3, height: 0.3, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0] });
+    const g1 = createClothGrid({ width: 0.3, height: 0.3, segmentsX: 2, segmentsY: 2, center: [1, 0.5, 0] });
+    const c0 = world.addCloth({ positions: g0.positions, triangles: g0.triangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
+    const c1 = world.addCloth({ positions: g1.positions, triangles: g1.triangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
 
     // 1. Live material getter + CPU material sync
     expect(c0.material.triKe).toBe(ClothPresets.cotton.triKe);

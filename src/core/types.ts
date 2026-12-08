@@ -251,6 +251,12 @@ export interface ContactOptions {
    * whose triangle altitude is smaller than `clothContactRadius`.
    */
   filterRings?: number;
+  /**
+   * Optional rest-proximity exclusion radius in meters (matches upstream `SolverConfig.rest_exclusion_radius`).
+   * Pairs that already start closer than this distance in the rest mesh are excluded from self-contact
+   * so tight seams or acute corners never fight the mesh's own rest geometry. Default: 0 (disabled).
+   */
+  restExclusionRadius?: number;
   /** Initial VT pair buffer capacity (auto-grows on overflow). Default: 65536. */
   vtPairCapacity?: number;
   /** Initial EE pair buffer capacity (auto-grows on overflow). Default: 131072. */

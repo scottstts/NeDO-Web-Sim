@@ -143,4 +143,76 @@ test.describe('nedo-web-sim real WebGPU browser capabilities & numerical parity'
       expect(res.maxDiff).toBeLessThan(2e-3);
     }
   });
+
+  test('matches upstream CPU oracle within < 1e-4 across 10 active self-contact + DAT substeps', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const g0 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 3, segmentsY: 3, center: [0, 0.2, 0] });
+      const g1 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 3, segmentsY: 3, center: [0.005, 0.2028, 0.004] });
+      // Slight skew so edges are generic (non-parallel tie-break) while starting active inside the 4 mm barrier
+      const cA = Math.cos(0.27);
+      const sA = Math.sin(0.27);
+      for (let i = 0; i < g1.positions.length / 3; i++) {
+        const x = g1.positions[i * 3];
+        const y = g1.positions[i * 3 + 1];
+        const z = g1.positions[i * 3 + 2];
+        g1.positions[i * 3] = x * cA - z * sA;
+        g1.positions[i * 3 + 1] = y + 0.001 * Math.sin(i * 1.7);
+        g1.positions[i * 3 + 2] = x * sA + z * cA;
+      }
+
+      const opts = {
+        gravity: [0, -9.81, 0] as const,
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        initialization: 'adaptive' as const,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.02,
+          clothContactRadius: 0.004,
+          clothContactStiffness: 1500,
+          bodyContactRadius: 0.004,
+          bodyContactStiffness: 1500,
+          filterRings: 2,
+          restExclusionRadius: 0.001,
+          refreshMode: 'dat-exact' as const,
+        },
+      };
+
+      const cpuW = await Nedo.createWorld({ ...opts, backend: 'cpu-ref' });
+      const gpuW = await Nedo.createWorld({ ...opts, backend: 'webgpu', precision: 'fp32' });
+      const gpuErrors: string[] = [];
+      gpuW.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const c0 = cpuW.addCloth({ positions: g0.positions, triangles: g0.triangles, pinnedVertices: [0, 3, 12, 15], material: Nedo.ClothPresets.cotton, solverGroup: 0 });
+      const c1 = cpuW.addCloth({ positions: g1.positions, triangles: g1.triangles, material: Nedo.ClothPresets.cotton, solverGroup: 0 });
+      const b0 = gpuW.addCloth({ positions: g0.positions, triangles: g0.triangles, pinnedVertices: [0, 3, 12, 15], material: Nedo.ClothPresets.cotton, solverGroup: 0 });
+      const b1 = gpuW.addCloth({ positions: g1.positions, triangles: g1.triangles, material: Nedo.ClothPresets.cotton, solverGroup: 0 });
+
+      cpuW.step(10);
+      gpuW.step(10);
+
+      const [cp0, gp0, cp1, gp1] = await Promise.all([
+        c0.readPositions(),
+        b0.readPositions(),
+        c1.readPositions(),
+        b1.readPositions(),
+      ]);
+      let maxDiff = 0;
+      for (let i = 0; i < cp0.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(cp0[i] - gp0[i]), Math.abs(cp1[i] - gp1[i]));
+      }
+      const diag = await gpuW.readDiagnostics();
+      cpuW.dispose();
+      gpuW.dispose();
+      return { maxDiff, gpuErrors, vt: diag.activeVtPairs, ee: diag.activeEePairs, nan: diag.nanDetected };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nan).toBe(false);
+    expect(res.vt).toBeGreaterThan(20);
+    expect(res.ee).toBeGreaterThan(50);
+    expect(res.maxDiff).toBeLessThan(1e-4);
+  });
 });
