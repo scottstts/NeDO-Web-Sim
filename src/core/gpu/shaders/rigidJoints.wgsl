@@ -103,7 +103,8 @@ fn right_jac_inv(kappa: vec3<f32>) -> mat3x3<f32> {
   let K2 = K * K;
   var b = 1.0 / 12.0;
   if (theta >= 1e-4) {
-    b = 1.0 / (theta * theta) - (1.0 + cos(theta)) / (2.0 * theta * sin(theta));
+    let halfTheta = 0.5 * theta;
+    b = 1.0 / (theta * theta) - cos(halfTheta) / (2.0 * theta * sin(halfTheta));
   }
   let I = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
   return I + 0.5 * K + b * K2;

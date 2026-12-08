@@ -871,6 +871,16 @@ export interface WorldStats {
   readonly precision: 'fp32' | 'f16';
   readonly simTime: number;
   readonly stepCount: number;
+  /**
+   * Step count of the most recent rigid-body pose snapshot available to synchronous getters
+   * (`RigidBody.getPosition()` etc.). On WebGPU this lags `stepCount` by the non-blocking
+   * readback ring latency; on `cpu-ref` (or when `rigidBodyCount === 0`) it equals `stepCount`.
+   */
+  readonly rigidReadbackStepCount: number;
+  /**
+   * Simulation time (s) corresponding to `rigidReadbackStepCount`.
+   */
+  readonly rigidReadbackSimTime: number;
   readonly bodyCount: number;
   readonly rigidBodyCount: number;
   readonly jointCount: number;

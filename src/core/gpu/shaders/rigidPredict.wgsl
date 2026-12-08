@@ -69,6 +69,7 @@ fn integrate_body(
   invMass: f32,
   invI0: vec3<f32>, invI1: vec3<f32>, invI2: vec3<f32>,
   grav: vec3<f32>,
+  angDamping: f32,
   dt: f32,
 ) -> RigidTransform {
   let xCom = pos + quat_rot(rot, com);
@@ -80,7 +81,9 @@ fn integrate_body(
   let Iwb = mat3_mul_vec(i0, i1, i2, wb);
   let tb = quat_rot_inv(rot, extT) - cross(wb, Iwb);
   let invITb = mat3_mul_vec(invI0, invI1, invI2, tb);
-  let w1 = quat_rot(rot, wb + invITb * dt);
+  let w1Raw = quat_rot(rot, wb + invITb * dt);
+  let damp = select(1.0, exp(-angDamping * dt), angDamping > 0.0);
+  let w1 = w1Raw * damp;
   let wq = quat_mul(vec4<f32>(w1, 0.0), rot);
   let r1 = quat_norm(rot + wq * (0.5 * dt));
   let posNew = x1 - quat_rot(r1, com);
@@ -94,8 +97,6 @@ fn rigid_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let pos = bodyPose[b * 2u].xyz;
   let rot = bodyPose[b * 2u + 1u];
-  bodyPosePrev[b * 2u] = vec4<f32>(pos, 0.0);
-  bodyPosePrev[b * 2u + 1u] = rot;
 
   let mBase = b * 7u;
   let com = bodyMassProps[mBase].xyz;
@@ -109,29 +110,35 @@ fn rigid_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
   let invI2 = bodyMassProps[mBase + 6u].xyz;
 
   if ((flags & 1u) != 0u || invMass == 0.0) {
+    // Preserve kinematic bodyPosePrev from prior substep so coupling and finalize observe
+    // caller-driven setTransform() motion; rigid_finalize advances bodyPosePrev after the substep.
     bodyInertiaPose[b * 2u] = vec4<f32>(pos, 0.0);
     bodyInertiaPose[b * 2u + 1u] = rot;
     return;
   }
+
+  bodyPosePrev[b * 2u] = vec4<f32>(pos, 0.0);
+  bodyPosePrev[b * 2u + 1u] = rot;
 
   let v0 = bodyVel[b * 2u];
   let v1 = bodyVel[b * 2u + 1u];
   let linVel = v0.xyz;
   let adaptScale = v0.w;
   let angVel = v1.xyz;
+  let angDamp = v1.w;
   let extF = bodyExtWrench[b * 2u].xyz;
   let extT = bodyExtWrench[b * 2u + 1u].xyz;
   let grav = vec3<f32>(params.gravityX, params.gravityY, params.gravityZ);
 
-  let inertiaTgt = integrate_body(pos, rot, linVel, angVel, extF, extT, com, i0, i1, i2, invMass, invI0, invI1, invI2, grav, params.dt);
+  let inertiaTgt = integrate_body(pos, rot, linVel, angVel, extF, extT, com, i0, i1, i2, invMass, invI0, invI1, invI2, grav, angDamp, params.dt);
   bodyInertiaPose[b * 2u] = vec4<f32>(inertiaTgt.pos, 0.0);
   bodyInertiaPose[b * 2u + 1u] = inertiaTgt.rot;
 
   var guess = inertiaTgt;
   if (params.initMode == 1u) {
-    guess = integrate_body(pos, rot, linVel, angVel, extF, extT, com, i0, i1, i2, invMass, invI0, invI1, invI2, grav * adaptScale, params.dt);
+    guess = integrate_body(pos, rot, linVel, angVel, extF, extT, com, i0, i1, i2, invMass, invI0, invI1, invI2, grav * adaptScale, angDamp, params.dt);
   } else if (params.initMode == 0u) {
-    guess = integrate_body(pos, rot, linVel, angVel, vec3<f32>(0.0), vec3<f32>(0.0), com, i0, i1, i2, invMass, invI0, invI1, invI2, vec3<f32>(0.0), params.dt);
+    guess = integrate_body(pos, rot, linVel, angVel, vec3<f32>(0.0), vec3<f32>(0.0), com, i0, i1, i2, invMass, invI0, invI1, invI2, vec3<f32>(0.0), angDamp, params.dt);
   }
   bodyPose[b * 2u] = vec4<f32>(guess.pos, 0.0);
   bodyPose[b * 2u + 1u] = guess.rot;

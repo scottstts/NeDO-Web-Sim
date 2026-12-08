@@ -759,8 +759,11 @@ export function integrateRigidBody(
   const wb1: Vec3 = [wb[0] + invITb[0] * dt, wb[1] + invITb[1] * dt, wb[2] + invITb[2] * dt];
   const w1Raw = quatRotate(rot, wb1);
 
+  const damp = angularDamping > 0.0 ? Math.exp(-angularDamping * dt) : 1.0;
+  const w1: Vec3 = [w1Raw[0] * damp, w1Raw[1] * damp, w1Raw[2] * damp];
+
   // r1 = normalize(r0 + quat(w1, 0) * r0 * 0.5 * dt)
-  const wq = quatMul([w1Raw[0], w1Raw[1], w1Raw[2], 0.0], rot);
+  const wq = quatMul([w1[0], w1[1], w1[2], 0.0], rot);
   const halfDt = 0.5 * dt;
   const r1 = quatNormalize([
     rot[0] + wq[0] * halfDt,
@@ -769,8 +772,6 @@ export function integrateRigidBody(
     rot[3] + wq[3] * halfDt,
   ]);
 
-  const damp = 1.0 - angularDamping * dt;
-  const w1: Vec3 = [w1Raw[0] * damp, w1Raw[1] * damp, w1Raw[2] * damp];
   const comRot = quatRotate(r1, com);
   return {
     pos: [x1[0] - comRot[0], x1[1] - comRot[1], x1[2] - comRot[2]],
@@ -881,7 +882,7 @@ export function computeRightJacobianInverse(kappa: Vec3): Mat3 {
   const b =
     theta < SMALL_JAC_EPS
       ? 1.0 / 12.0
-      : 1.0 / (theta * theta) - (1.0 + Math.cos(theta)) / (2.0 * theta * Math.sin(theta));
+      : 1.0 / (theta * theta) - Math.cos(0.5 * theta) / (2.0 * theta * Math.sin(0.5 * theta));
   return [
     1.0 + 0.5 * K[0] + b * K2[0],
     0.5 * K[1] + b * K2[1],
@@ -1554,9 +1555,18 @@ export function beginRigidSubstepCpu(
   initMode: 'adaptive' | 'inertial' | 'gravity',
 ): void {
   const B = scene.numBodies;
-  // Save step start poses & update joint prev angles
-  scene.bodyPosPrev.set(scene.bodyPos);
-  scene.bodyRotPrev.set(scene.bodyRot);
+  // Save step start poses for dynamic bodies (kinematic bodyPosPrev/bodyRotPrev are preserved
+  // so coupling and finalize observe caller-driven setTransform() motion).
+  for (let b = 0; b < B; b++) {
+    if (scene.bodyKinematic[b]) continue;
+    scene.bodyPosPrev[b * 3] = scene.bodyPos[b * 3];
+    scene.bodyPosPrev[b * 3 + 1] = scene.bodyPos[b * 3 + 1];
+    scene.bodyPosPrev[b * 3 + 2] = scene.bodyPos[b * 3 + 2];
+    scene.bodyRotPrev[b * 4] = scene.bodyRot[b * 4];
+    scene.bodyRotPrev[b * 4 + 1] = scene.bodyRot[b * 4 + 1];
+    scene.bodyRotPrev[b * 4 + 2] = scene.bodyRot[b * 4 + 2];
+    scene.bodyRotPrev[b * 4 + 3] = scene.bodyRot[b * 4 + 3];
+  }
 
   for (let j = 0; j < scene.joints.length; j++) {
     const jt = scene.joints[j];
@@ -1633,13 +1643,13 @@ export function beginRigidSubstepCpu(
         invM,
         invI,
         [gravity[0] * s, gravity[1] * s, gravity[2] * s],
-        0.0,
+        scene.bodyAngDamping[b],
         dt,
       );
       guessPos = g.pos;
       guessRot = g.rot;
     } else if (initMode === 'inertial') {
-      const g = integrateRigidBody(pos, rot, lv, av, [0, 0, 0], [0, 0, 0], com, I, invM, invI, [0, 0, 0], 0.0, dt);
+      const g = integrateRigidBody(pos, rot, lv, av, [0, 0, 0], [0, 0, 0], com, I, invM, invI, [0, 0, 0], scene.bodyAngDamping[b], dt);
       guessPos = g.pos;
       guessRot = g.rot;
     }
@@ -1878,5 +1888,12 @@ export function finalizeRigidSubstepCpu(
     scene.bodyAngVel[b * 3] = omega[0];
     scene.bodyAngVel[b * 3 + 1] = omega[1];
     scene.bodyAngVel[b * 3 + 2] = omega[2];
+    scene.bodyPosPrev[b * 3] = pos[0];
+    scene.bodyPosPrev[b * 3 + 1] = pos[1];
+    scene.bodyPosPrev[b * 3 + 2] = pos[2];
+    scene.bodyRotPrev[b * 4] = rot[0];
+    scene.bodyRotPrev[b * 4 + 1] = rot[1];
+    scene.bodyRotPrev[b * 4 + 2] = rot[2];
+    scene.bodyRotPrev[b * 4 + 3] = rot[3];
   }
 }

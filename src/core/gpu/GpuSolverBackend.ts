@@ -1283,11 +1283,11 @@ export class GpuSolverBackend {
     return this.rigid;
   }
 
-  uploadRigidTopology(data: PackedRigidWorldData): void {
+  uploadRigidTopology(data: PackedRigidWorldData, initialStepCount = 0, initialSimTime = 0): void {
     if (!this.rigid) {
       throw new Error('Rigid GPU pipeline not initialized before uploading rigid topology.');
     }
-    this.rigid.uploadTopology(data);
+    this.rigid.uploadTopology(data, initialStepCount, initialSimTime);
   }
 
   schedulePostSubmitTasks(): void {
@@ -1855,7 +1855,13 @@ export class GpuSolverBackend {
    * Encode `substeps` complete implicit Euler NeDO steps + render export into `encoder`
    * inside ONE single GPUComputePassEncoder (zero encoder transitions, zero CPU-GPU sync, zero heap allocs).
    */
-  encodeSubsteps(encoder: GPUCommandEncoder, substeps: number, cfg: GpuStepUniforms): void {
+  encodeSubsteps(
+    encoder: GPUCommandEncoder,
+    substeps: number,
+    cfg: GpuStepUniforms,
+    postBatchStepCount = 0,
+    postBatchSimTime = 0,
+  ): void {
     const r = this.res;
     const rig = this.rigid && this.rigid.bodyCount > 0 ? this.rigid : null;
     if ((!r && !rig) || substeps <= 0) return;
@@ -1892,7 +1898,7 @@ export class GpuSolverBackend {
         rig.encodeFinalizeInPass(pass);
       }
       pass.end();
-      rig.encodeRingReadbackCopy(encoder);
+      rig.encodeRingReadbackCopy(encoder, postBatchStepCount, postBatchSimTime);
       return;
     }
 
@@ -1940,7 +1946,7 @@ export class GpuSolverBackend {
         this.hasInitialSnapshot = true;
       }
       if (cfg.dat) {
-        const predictSweeps = (doSelf && exactRefresh) ? 3 : 1;
+        const predictSweeps = (doSelf && exactRefresh) ? 8 : 1;
         for (let sw = 0; sw < predictSweeps; sw++) {
           this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard);
         }
@@ -2097,7 +2103,7 @@ export class GpuSolverBackend {
     this.encodeRenderExportInPass(pass);
     pass.end();
     if (rig) {
-      rig.encodeRingReadbackCopy(encoder);
+      rig.encodeRingReadbackCopy(encoder, postBatchStepCount, postBatchSimTime);
     }
   }
 

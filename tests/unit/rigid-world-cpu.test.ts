@@ -168,4 +168,77 @@ describe('World CPU-ref NeDORigid + Articulations + Two-Way Coupling', () => {
     world.step(10);
     world.dispose();
   });
+
+  it('applies exponential angularDamping and rejects negative angularDamping', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, 0, 0],
+      fixedDt: 1 / 240,
+      rigid: { iterations: 10 },
+    });
+
+    expect(() => world.addRigidBody({ angularDamping: -0.1 })).toThrow(ConfigValidationError);
+
+    const w0 = 6.0;
+    const damp = 2.0;
+    const undamped = world.addRigidBody({
+      position: [-0.5, 0, 0],
+      angularVelocity: [0, w0, 0],
+      angularDamping: 0,
+      shapes: [{ type: 'box', halfExtents: [0.05, 0.05, 0.05] }],
+    });
+    const damped = world.addRigidBody({
+      position: [0.5, 0, 0],
+      angularVelocity: [0, w0, 0],
+      angularDamping: damp,
+      shapes: [{ type: 'box', halfExtents: [0.05, 0.05, 0.05] }],
+    });
+
+    world.step(120); // t = 0.5 s
+    const wUndamped = undamped.getAngularVelocity()[1];
+    const wDamped = damped.getAngularVelocity()[1];
+    const expected = w0 * Math.exp(-damp * 0.5);
+    expect(Math.abs(wUndamped - w0)).toBeLessThan(0.05);
+    expect(Math.abs(wDamped - expected)).toBeLessThan(0.15);
+    expect(wDamped).toBeLessThan(wUndamped * 0.5);
+
+    const diag = await world.readDiagnostics();
+    expect(diag.nanDetected).toBe(false);
+    expect(diag.rigidReadbackStepCount).toBe(120);
+    expect(diag.rigidReadbackSimTime).toBeCloseTo(0.5, 6);
+    world.dispose();
+  });
+
+  it('preserves kinematic RigidBody velocity across setTransform() and reports rigid diagnostics', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, -9.81, 0],
+      fixedDt: 1 / 200,
+      rigid: { iterations: 8 },
+    });
+
+    const pusher = world.addRigidBody({
+      position: [0, 0.5, 0],
+      kinematic: true,
+      shapes: [{ type: 'box', halfExtents: [0.2, 0.05, 0.2], friction: 0.8 }],
+    });
+    const speedX = 1.2;
+    const dt = 1 / 200;
+    for (let s = 1; s <= 10; s++) {
+      pusher.setTransform([speedX * s * dt, 0.5, 0]);
+      world.step(1);
+    }
+    const v = pusher.getLinearVelocity();
+    expect(Math.abs(v[0] - speedX)).toBeLessThan(1e-3);
+    expect(Math.abs(v[1])).toBeLessThan(1e-4);
+
+    // Holding pose still on next step must drop velocity back to 0
+    world.step(1);
+    expect(Math.hypot(...pusher.getLinearVelocity())).toBeLessThan(1e-4);
+
+    const diag = await world.readDiagnostics();
+    expect(diag.nanDetected).toBe(false);
+    expect(diag.rigidReadbackStepCount).toBe(11);
+    world.dispose();
+  });
 });

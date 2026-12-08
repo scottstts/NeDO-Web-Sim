@@ -13,6 +13,7 @@ import {
   applyRigidBodyUpdate,
   buildRigidFeaturesFromGradients,
   computeKappaAndJacobian,
+  computeRightJacobianInverse,
   createRigidHistory,
   evaluateRigidWorldUpdate,
   integrateRigidBody,
@@ -483,4 +484,26 @@ describe('Joint analytical forces vs central finite differences', () => {
       }
     });
   }
+
+  it('keeps computeRightJacobianInverse smooth and finite at and near theta = pi', () => {
+    const invPiSq = 1 / (Math.PI * Math.PI);
+    // For kappa = [0, 0, pi], K = [[0, -pi, 0], [pi, 0, 0], [0, 0, 0]], K^2 = diag(-pi^2, -pi^2, 0)
+    // Exact limit at theta = pi: I + 0.5*K + (1/pi^2)*K^2 = [[0, -pi/2, 0], [pi/2, 0, 0], [0, 0, 1]]
+    const exactAtPi: Mat3 = [0, -0.5 * Math.PI, 0, 0.5 * Math.PI, 0, 0, 0, 0, 1];
+    for (const delta of [0, 1e-9, 1e-6, 1e-4]) {
+      const theta = Math.PI - delta;
+      const J = computeRightJacobianInverse([0, 0, theta]);
+      for (let i = 0; i < 9; i++) {
+        expect(Number.isFinite(J[i])).toBe(true);
+        expect(Math.abs(J[i] - exactAtPi[i])).toBeLessThan(Math.max(1e-6, delta * 2));
+      }
+    }
+    // Check an arbitrary axis at exact |kappa| = pi
+    const s = Math.PI / Math.sqrt(3);
+    const Jdiag = computeRightJacobianInverse([s, s, s]);
+    // Diagonal entries of K^2 for (s,s,s) are -2*s^2 = -(2/3)*pi^2, so diag(J) = 1 - 2/3 = 1/3
+    expect(Math.abs(Jdiag[0] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
+    expect(Math.abs(Jdiag[4] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
+    expect(Math.abs(Jdiag[8] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
+  });
 });

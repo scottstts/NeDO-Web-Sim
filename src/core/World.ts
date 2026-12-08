@@ -1681,6 +1681,9 @@ export class NedoWorld implements World {
       ? [desc.angularVelocity[0], desc.angularVelocity[1], desc.angularVelocity[2]]
       : [0, 0, 0];
     const angularDamping = desc.angularDamping ?? 0.0;
+    if (!Number.isFinite(angularDamping) || angularDamping < 0) {
+      throw new ConfigValidationError(`RigidBody angularDamping must be finite and >= 0 (got ${angularDamping}).`);
+    }
 
     const id = this.nextId++;
     const rec: InternalRigidBody = {
@@ -1766,7 +1769,7 @@ export class NedoWorld implements World {
         if (world.gpu) {
           const rig = world.gpu.getRigidPipeline();
           if (rig) {
-            const states = await rig.readBodyStatesNow();
+            const states = await rig.readBodyStatesNow(world._stepCount, world._simTime);
             const b = rec.index * 16;
             return {
               position: [states[b], states[b + 1], states[b + 2]],
@@ -3620,7 +3623,7 @@ export class NedoWorld implements World {
         attachments,
         historyAtStepStart: this.rigidCfg.historyAtStepStart,
       };
-      this.gpu.uploadRigidTopology(packed);
+      this.gpu.uploadRigidTopology(packed, this._stepCount, this._simTime);
       this.rigidExtWrenchDirty = false;
       this.collidersDirty = true;
       return;
@@ -3832,20 +3835,22 @@ export class NedoWorld implements World {
     this.syncDynamicStateToBackend(encoder);
     this.syncRigidDynamicState();
     const stepUniforms = this.buildGpuStepUniforms();
+    const postStepCount = this._stepCount + count;
+    const postSimTime = this._simTime + count * this.fixedDt;
     if (count > 1 && this.hasMovedColliders()) {
       // Match CPU reference semantics: apply kinematic collider motion on substep 0, then hold
       // the new pose with zero residual velocity for substeps 1..count-1 inside the same encoder.
-      this.gpu.encodeSubsteps(encoder, 1, stepUniforms);
+      this.gpu.encodeSubsteps(encoder, 1, stepUniforms, this._stepCount + 1, this._simTime + this.fixedDt);
       this.advanceColliderPrevPoses();
       this.syncDynamicStateToBackend(encoder);
-      this.gpu.encodeSubsteps(encoder, count - 1, stepUniforms);
+      this.gpu.encodeSubsteps(encoder, count - 1, stepUniforms, postStepCount, postSimTime);
     } else {
-      this.gpu.encodeSubsteps(encoder, count, stepUniforms);
+      this.gpu.encodeSubsteps(encoder, count, stepUniforms, postStepCount, postSimTime);
       this.advanceColliderPrevPoses();
     }
 
-    this._stepCount += count;
-    this._simTime += count * this.fixedDt;
+    this._stepCount = postStepCount;
+    this._simTime = postSimTime;
     this._overflowStepToken++;
     this._lastSubstepCount = count;
     this._lastEncodeMs = performance.now() - t0;
@@ -4049,11 +4054,16 @@ export class NedoWorld implements World {
       tris += b.clothTopo ? b.clothTopo.numFaces : (b.tetTopo?.numSurfaceFaces ?? 0);
       tets += b.tetTopo?.numTets ?? 0;
     }
+    const rigPipe = this.gpu && this.rigidBodies.length > 0 ? this.gpu.getRigidPipeline() : null;
+    const rigidReadbackStepCount = rigPipe && !this.rigidTopologyDirty ? rigPipe.latestReadbackStepCount : this._stepCount;
+    const rigidReadbackSimTime = rigPipe && !this.rigidTopologyDirty ? rigPipe.latestReadbackSimTime : this._simTime;
     return {
       backend: this.backend,
       precision: this.precision,
       simTime: this._simTime,
       stepCount: this._stepCount,
+      rigidReadbackStepCount,
+      rigidReadbackSimTime,
       bodyCount: this.bodies.length,
       rigidBodyCount: this.rigidBodies.length,
       jointCount: this.joints.length,
@@ -4200,8 +4210,34 @@ export class NedoWorld implements World {
     const base = this.getStats();
     if (this.gpu) {
       this.ensureTopologyBuilt();
+      this.ensureRigidTopologyBuilt();
       const stepToken = this._overflowStepToken;
       const d = await this.gpu.readDiagnostics();
+      let maxSpeed = d.maxSpeed;
+      let nanDetected = d.nanDetected;
+      if (this.rigidBodies.length > 0) {
+        const rig = this.gpu.getRigidPipeline();
+        if (rig) {
+          const states = await rig.readBodyStatesNow(this._stepCount, this._simTime);
+          const B = this.rigidBodies.length;
+          for (let b = 0; b < B; b++) {
+            const o = b * 16;
+            const px = states[o], py = states[o + 1], pz = states[o + 2];
+            const qx = states[o + 4], qy = states[o + 5], qz = states[o + 6], qw = states[o + 7];
+            const vx = states[o + 8], vy = states[o + 9], vz = states[o + 10];
+            const wx = states[o + 12], wy = states[o + 13], wz = states[o + 14];
+            if (
+              !Number.isFinite(px + py + pz + qx + qy + qz + qw + vx + vy + vz + wx + wy + wz)
+            ) {
+              nanDetected = true;
+            } else {
+              const s = Math.hypot(vx, vy, vz);
+              if (s > maxSpeed) maxSpeed = s;
+            }
+          }
+        }
+      }
+      const updatedBase = this.getStats();
       let reportedVtOv = d.vtOverflow;
       let reportedEeOv = d.eeOverflow;
       let vtCap = d.vtCapacity;
@@ -4220,12 +4256,14 @@ export class NedoWorld implements World {
           eeCap = this.contact.eePairCapacity;
         }
       }
-      if (d.nanDetected) {
+      if (nanDetected) {
         this.emit('nanDetected', { stepCount: this._stepCount, simTime: this._simTime });
       }
       return {
-        ...base,
+        ...updatedBase,
         ...d,
+        maxSpeed,
+        nanDetected,
         vtOverflow: reportedVtOv,
         eeOverflow: reportedEeOv,
         vtCapacity: vtCap,
@@ -4257,6 +4295,26 @@ export class NedoWorld implements World {
         const det = e0x * (e1y * e2z - e1z * e2y) + e0y * (e1z * e2x - e1x * e2z) + e0z * (e1x * e2y - e1y * e2x);
         if (det <= 0) invertedTetCount++;
       }
+    }
+    if (this.cpuRigidScene) {
+      const rs = this.cpuRigidScene;
+      for (let b = 0; b < rs.numBodies; b++) {
+        const i3 = b * 3;
+        const i4 = b * 4;
+        const px = rs.bodyPos[i3], py = rs.bodyPos[i3 + 1], pz = rs.bodyPos[i3 + 2];
+        const qx = rs.bodyRot[i4], qy = rs.bodyRot[i4 + 1], qz = rs.bodyRot[i4 + 2], qw = rs.bodyRot[i4 + 3];
+        const vx = rs.bodyLinVel[i3], vy = rs.bodyLinVel[i3 + 1], vz = rs.bodyLinVel[i3 + 2];
+        const wx = rs.bodyAngVel[i3], wy = rs.bodyAngVel[i3 + 1], wz = rs.bodyAngVel[i3 + 2];
+        if (!Number.isFinite(px + py + pz + qx + qy + qz + qw + vx + vy + vz + wx + wy + wz)) {
+          nanDetected = true;
+        } else {
+          const s = Math.hypot(vx, vy, vz);
+          if (s > maxSpeed) maxSpeed = s;
+        }
+      }
+    }
+    if (nanDetected) {
+      this.emit('nanDetected', { stepCount: this._stepCount, simTime: this._simTime });
     }
     return {
       ...base,

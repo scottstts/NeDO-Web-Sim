@@ -89,9 +89,13 @@ interface RigidTopologyResources {
   // Staging ring (non-blocking transform readback)
   ringBufs: GPUBuffer[];
   ringState: Uint8Array; // 0=idle, 1=copied/pendingMap, 2=mapping
+  ringStepCount: Float64Array;
+  ringSimTime: Float64Array;
   ringCopySlot: number;
   latestStates: Float32Array; // [B * 16]: pos(4), quat(4), linVel(4), angVel(4)
   latestSeq: number;
+  latestStepCount: number;
+  latestSimTime: number;
   // Cached static bind groups
   bgPredict: GPUBindGroup;
   bgJointAngles: GPUBindGroup;
@@ -198,12 +202,20 @@ export class RigidGpuPipeline {
     return this.topo?.latestSeq ?? 0;
   }
 
+  get latestReadbackStepCount(): number {
+    return this.topo?.latestStepCount ?? 0;
+  }
+
+  get latestReadbackSimTime(): number {
+    return this.topo?.latestSimTime ?? 0;
+  }
+
   /** Latest non-blocking GPU readback of [pos(4), quat(4), linVel(4), angVel(4)] per body. */
   getLatestBodyStates(): Float32Array | null {
     return this.topo?.latestStates ?? null;
   }
 
-  uploadTopology(data: PackedRigidWorldData): void {
+  uploadTopology(data: PackedRigidWorldData, initialStepCount = 0, initialSimTime = 0): void {
     this.destroyTopology();
     if (data.numBodies <= 0) return;
 
@@ -396,9 +408,13 @@ export class RigidGpuPipeline {
       graphColIdx,
       ringBufs,
       ringState: new Uint8Array(RING_SLOTS),
+      ringStepCount: new Float64Array(RING_SLOTS),
+      ringSimTime: new Float64Array(RING_SLOTS),
       ringCopySlot: -1,
       latestStates: initReadback,
       latestSeq: 0,
+      latestStepCount: initialStepCount,
+      latestSimTime: initialSimTime,
       bgPredict: mkBg(p.pPredict, [
         this.uPredict,
         bodyPose,
@@ -851,23 +867,27 @@ export class RigidGpuPipeline {
   }
 
   /** Non-blocking copy into a free ring slot at the end of a frame's command encoder. */
-  encodeRingReadbackCopy(encoder: GPUCommandEncoder): void {
+  encodeRingReadbackCopy(encoder: GPUCommandEncoder, stepCount = 0, simTime = 0): void {
     const t = this.topo;
     if (!t || t.numBodies === 0) return;
-    t.ringCopySlot = -1;
+    // If multiple encodeSubsteps calls share the same encoder, overwrite the already-reserved slot
+    // instead of leaking a second pending slot.
+    if (t.ringCopySlot >= 0) {
+      const slot = t.ringCopySlot;
+      encoder.copyBufferToBuffer(t.bodyReadback, 0, t.ringBufs[slot], 0, t.numBodies * 64);
+      t.ringStepCount[slot] = stepCount;
+      t.ringSimTime[slot] = simTime;
+      return;
+    }
     // Allow at most 1 in-flight mapAsync
+    for (let k = 0; k < RING_SLOTS; k++) {
+      if (t.ringState[k] === 2) return;
+    }
     for (let i = 0; i < RING_SLOTS; i++) {
       if (t.ringState[i] !== 0) continue;
-      // Ensure we don't queue a second concurrent map if one is already mapping
-      let anyMapping = false;
-      for (let k = 0; k < RING_SLOTS; k++) {
-        if (t.ringState[k] === 2) {
-          anyMapping = true;
-          break;
-        }
-      }
-      if (anyMapping) return;
       encoder.copyBufferToBuffer(t.bodyReadback, 0, t.ringBufs[i], 0, t.numBodies * 64);
+      t.ringStepCount[i] = stepCount;
+      t.ringSimTime[i] = simTime;
       t.ringState[i] = 1;
       t.ringCopySlot = i;
       return;
@@ -883,6 +903,8 @@ export class RigidGpuPipeline {
     t.ringState[slot] = 2;
     const buf = t.ringBufs[slot];
     const expectedTopo = t;
+    const stampedStep = t.ringStepCount[slot];
+    const stampedTime = t.ringSimTime[slot];
     buf
       .mapAsync(GPUMapMode.READ)
       .then(() => {
@@ -896,6 +918,8 @@ export class RigidGpuPipeline {
         }
         const view = new Float32Array(buf.getMappedRange(), 0, expectedTopo.numBodies * 16);
         expectedTopo.latestStates.set(view);
+        expectedTopo.latestStepCount = stampedStep;
+        expectedTopo.latestSimTime = stampedTime;
         expectedTopo.latestSeq += 1;
         buf.unmap();
         expectedTopo.ringState[slot] = 0;
@@ -908,7 +932,7 @@ export class RigidGpuPipeline {
   }
 
   /** Explicit async readback (for tests, diagnostics, and deterministic inspection). */
-  async readBodyStatesNow(): Promise<Float32Array> {
+  async readBodyStatesNow(stepCount?: number, simTime?: number): Promise<Float32Array> {
     const t = this.topo;
     if (!t || t.numBodies === 0) return new Float32Array(0);
     const bytes = alignBufferSize(t.numBodies * 64);
@@ -926,6 +950,8 @@ export class RigidGpuPipeline {
     staging.unmap();
     staging.destroy();
     t.latestStates.set(out);
+    if (stepCount !== undefined) t.latestStepCount = stepCount;
+    if (simTime !== undefined) t.latestSimTime = simTime;
     t.latestSeq += 1;
     return out;
   }

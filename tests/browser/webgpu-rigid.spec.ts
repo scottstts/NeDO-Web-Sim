@@ -589,4 +589,118 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     // Ribbon follows swinging bar within 1.5 cm
     expect(res.attachErr).toBeLessThan(0.015);
   });
+
+  test('angularDamping, theta=pi revolute crossing, kinematic velocity, and rigidReadback timestamps match CPU-ref on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. angularDamping GPU <-> CPU parity + rigidReadbackStepCount/SimTime tracking
+      const runSpin = async (backend: 'webgpu' | 'cpu-ref') => {
+        const w = await Nedo.createWorld({
+          backend,
+          gravity: [0, 0, 0],
+          fixedDt: 1 / 240,
+          rigid: { iterations: 10 },
+        });
+        if (w.device) w.device.onuncapturederror = (e) => gpuErrors.push(`[spin] ${e.error.message}`);
+        const b = w.addRigidBody({
+          position: [0, 0, 0],
+          angularVelocity: [0, 6.0, 0],
+          angularDamping: 2.0,
+          shapes: [{ type: 'box', halfExtents: [0.05, 0.05, 0.05] }],
+        });
+        w.step(120);
+        const diag = await w.readDiagnostics();
+        const st = await b.readState();
+        const stats = w.getStats();
+        w.dispose();
+        return {
+          angVelY: st.angularVelocity[1],
+          nan: diag.nanDetected,
+          rbStep: stats.rigidReadbackStepCount,
+          rbTime: stats.rigidReadbackSimTime,
+        };
+      };
+      const spinGpu = await runSpin('webgpu');
+      const spinCpu = await runSpin('cpu-ref');
+
+      // 2. Revolute joint spinning continuously across theta = +-pi on WebGPU without NaN/singularity
+      const wRev = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        rigid: { iterations: 10 },
+      });
+      wRev.device!.onuncapturederror = (e) => gpuErrors.push(`[revPi] ${e.error.message}`);
+      const bar = wRev.addRigidBody({
+        position: [0.15, 1.0, 0],
+        angularVelocity: [0, 0, 12.0], // fast enough to sweep cleanly past +-pi multiple times
+        shapes: [{ type: 'box', halfExtents: [0.15, 0.02, 0.02] }],
+      });
+      wRev.addJoint({
+        type: 'revolute',
+        parent: null,
+        child: bar,
+        axis: [0, 0, 1],
+        parentAnchor: [0, 1.0, 0],
+        childAnchor: [-0.15, 0, 0],
+        linearStiffness: 1e5,
+        angularStiffness: 1e5,
+      });
+      let crossedLeft = false;
+      for (let k = 0; k < 24; k++) {
+        wRev.step(10);
+        const s = await bar.readState();
+        if (s.position[0] < -0.1) crossedLeft = true;
+      }
+      const revDiag = await wRev.readDiagnostics();
+      wRev.dispose();
+
+      // 3. Kinematic RigidBody velocity preserved across setTransform() on WebGPU
+      const wKin = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 200,
+        rigid: { iterations: 8 },
+      });
+      wKin.device!.onuncapturederror = (e) => gpuErrors.push(`[kin] ${e.error.message}`);
+      const pusher = wKin.addRigidBody({
+        position: [0, 0.5, 0],
+        kinematic: true,
+        shapes: [{ type: 'box', halfExtents: [0.2, 0.05, 0.2], friction: 0.8 }],
+      });
+      const speedX = 1.5;
+      const dt = 1 / 200;
+      for (let s = 1; s <= 10; s++) {
+        pusher.setTransform([speedX * s * dt, 0.5, 0]);
+        wKin.step(1);
+      }
+      const kinMoving = await pusher.readState();
+      wKin.step(1); // hold still
+      const kinStill = await pusher.readState();
+      wKin.dispose();
+
+      return {
+        gpuErrors,
+        spinGpu,
+        spinCpu,
+        crossedLeft,
+        revNan: revDiag.nanDetected,
+        kinVelX: kinMoving.linearVelocity[0],
+        kinStillSpeed: Math.hypot(...kinStill.linearVelocity),
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.spinGpu.nan).toBe(false);
+    expect(res.spinGpu.rbStep).toBe(120);
+    expect(res.spinGpu.rbTime).toBeCloseTo(0.5, 5);
+    expect(Math.abs(res.spinGpu.angVelY - res.spinCpu.angVelY)).toBeLessThan(1e-2);
+    expect(res.spinGpu.angVelY).toBeLessThan(2.5);
+    expect(res.crossedLeft).toBe(true);
+    expect(res.revNan).toBe(false);
+    expect(Math.abs(res.kinVelX - 1.5)).toBeLessThan(1e-2);
+    expect(res.kinStillSpeed).toBeLessThan(1e-3);
+  });
 });
