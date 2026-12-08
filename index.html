@@ -22,7 +22,7 @@
         -webkit-font-smoothing: antialiased;
       }
       a { color: inherit; text-decoration: none; }
-      .wrap { max-width: 1180px; margin: 0 auto; padding: 72px 28px 96px; }
+      .wrap { max-width: 1320px; margin: 0 auto; padding: 72px 28px 96px; }
 
       header { max-width: 720px; margin-bottom: 64px; }
       .eyebrow {
@@ -46,6 +46,7 @@
       h2 span { color: var(--faint); }
 
       .features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+      @media (min-width: 1180px) { .features { grid-template-columns: repeat(3, 1fr); } }
       .feature {
         position: relative; display: flex; flex-direction: column; min-height: 460px;
         border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: var(--panel);
@@ -80,6 +81,7 @@
       /* Cover image per showcase (screenshots in /assets) */
       .atelier { --accent: #e0a868; --art: url('/assets/atelier.jpg'); }
       .gelee { --accent: #f2a7b5; --num: rgba(60, 40, 50, 0.6); --art: url('/assets/gelee.jpg'); }
+      .mecanique { --accent: #cba55c; --art: url('/assets/mecanique.jpg'); }
 
       footer { margin-top: 72px; color: var(--faint); font-size: 12px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 
@@ -94,15 +96,16 @@
     <div class="wrap">
       <header>
         <div class="eyebrow">nedo-web-sim · WebGPU deformable physics</div>
-        <h1>Cloth and gel,<br /><em>solved on the GPU.</em></h1>
+        <h1>Cloth, gel and mechanism,<br /><em>solved on the GPU.</em></h1>
         <p>
-          Two interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
-          compute, penetration-safe contact, and zero-readback rendering through Three.js
+          Three interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
+          compute, penetration-safe contact, rigid articulations coupled two-way to cloth and soft bodies, and
+          rendering through Three.js
           <code>WebGPURenderer</code>. Requires a WebGPU-capable browser.
         </p>
       </header>
 
-      <h2>Showcases <span>02</span></h2>
+      <h2>Showcases <span>03</span></h2>
       <section class="features">
         <a class="feature atelier" href="/examples/atelier/index.html">
           <div class="art"><div class="num">01</div></div>
@@ -121,6 +124,16 @@
             <h3>Gelée</h3>
             <p>Translucent desserts with graded stiffness sit on a porcelain stand. Poke them, jolt the tray, change gravity.</p>
             <div class="tags"><span>Neo-Hookean tets</span><span>tetStiffnessScale</span><span>tetDensity</span><span>barycentric skinning</span></div>
+            <span class="launch">Launch <i>→</i></span>
+          </div>
+        </a>
+        <a class="feature mecanique" href="/examples/mecanique/index.html">
+          <div class="art"><div class="num">03</div></div>
+          <div class="body">
+            <div class="kicker">Mechanism · Instrument</div>
+            <h3>Mécanique</h3>
+            <p>A driven gripper squeezes a rubber ball and a brass pendulum trails silk. Take the sliders, push the chain, lift and drop the weight.</p>
+            <div class="tags"><span>NeDORigid</span><span>PD joints</span><span>rigid ↔ soft</span><span>attachments</span><span>rigid binding</span></div>
             <span class="launch">Launch <i>→</i></span>
           </div>
         </a>

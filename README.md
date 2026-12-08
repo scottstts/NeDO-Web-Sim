@@ -267,7 +267,7 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 ## Development, Testing & Demos
 
 ```bash
-# Launch the showcase gallery (Atelier Nocturne, Gelée — Three.js WebGPURenderer)
+# Launch the showcase gallery (Atelier Nocturne, Gelée, Mécanique — Three.js WebGPURenderer)
 npm run dev
 
 # TypeScript strict typecheck

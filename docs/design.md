@@ -587,7 +587,8 @@ nedo-web-sim/
 │       └── index.ts                    # 'pkg/weights' inline weight helper
 ├── examples/                           # Three.js WebGPURenderer showcases (replaced the original minimal demos)
 │   ├── atelier/                        # Welded shirt (weld + renderToSim) on a kinematic dress form
-│   └── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
+│   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
+│   └── mecanique/                      # NeDORigid: PD-driven gripper + soft ball, revolute pendulum + silk attachments, grabbable weight on a soft cushion
 ├── tests/
 │   ├── unit/                           # Vitest Node tests (weights, parity, FD gradients, mesh)
 │   └── browser/                        # Playwright/browser WebGPU parity, contact & perf suite

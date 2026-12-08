@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Mécanique — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #0f1b19;
+        --ink: #ece6d6;
+        --muted: #8ea39b;
+        --accent: #cba55c;
+        --accent-ink: #14201d;
+        --panel: rgba(15, 27, 25, 0.72);
+        --line: rgba(203, 165, 92, 0.24);
+        --control: rgba(255, 255, 255, 0.05);
+        --track: linear-gradient(90deg, #cba55c, rgba(203, 165, 92, 0.2));
+        --thumb: #14201d;
+      }
+      .buttons.three { grid-template-columns: repeat(3, 1fr); margin-top: 14px; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Mécanique</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+        <div class="buttons three" id="studies">
+          <button class="act" type="button" data-study="grasp">Grasp</button>
+          <button class="act" type="button" data-study="mobile">Mobile</button>
+          <button class="act" type="button" data-study="cushion">Cushion</button>
+        </div>
+
+        <div data-for="grasp">
+          <div class="ctl">
+            <div class="row"><label for="lift">Lift</label><output id="lift-val">0 mm</output></div>
+            <input id="lift" type="range" min="0" max="1000" value="574" />
+          </div>
+          <div class="ctl">
+            <div class="row"><label for="grip">Grip</label><output id="grip-val">0 mm</output></div>
+            <input id="grip" type="range" min="0" max="1000" value="0" />
+          </div>
+          <div class="ctl">
+            <div class="row"><label for="firmness">Firmness</label><output id="firmness-val">20 kPa</output></div>
+            <input id="firmness" type="range" min="12" max="80" value="20" />
+          </div>
+        </div>
+
+        <div class="buttons">
+          <button id="auto-btn" class="act wide primary on" type="button" data-for="grasp">Auto</button>
+          <button id="impulse-btn" class="act wide primary" type="button" data-for="mobile" hidden>Impulse</button>
+          <button id="drop-btn" class="act wide primary" type="button" data-for="cushion" hidden>Drop</button>
+          <button id="reset-btn" class="act" type="button">Reset</button>
+          <button id="pause-btn" class="act" type="button">Pause</button>
+        </div>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <div id="veil"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
