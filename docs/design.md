@@ -655,3 +655,40 @@ nedo-web-sim/
 3. **Full build scope**: Built out completely — analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, static + kinematic), GPU Flat-BVH `trimesh` colliders (static + kinematic refit), full VT/EE spatial hash + separating-plane DAT, `fp32` + `shader-f16` GNN paths, all 3 renderer integrations (bare WebGPU, Three.js WebGPU, Three.js WebGL), full Node + browser WebGPU test suites, Apple M5 benchmarks, and verified npm tarball packaging.
 4. **Three.js peer version**: `three >= 0.180.0` (verified on `0.187.0`).
 5. **Internal build milestones**: Sections 9's stages serve solely as internal engineering verification gates (commit at each green gate) on the way to the complete delivered library.
+
+---
+
+## 11. Extension: Rigid Bodies, Articulations & Two-Way Coupling (`NeDORigid`, Phases 0–2)
+
+To support articulated rigid bodies and two-way rigid–deformable scenes alongside the original deformable optimizer, `nedo-web-sim` adds an opt-in `NeDORigid` pipeline ported clean-room from upstream [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) (`AnkaChan/newton-neural` @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733`, Apache-2.0).
+
+### 11.1 `.nedw` v2 Self-Describing Weights & Lazy Loading (Phase 0)
+
+- `.nedw` v2 extends the 32-byte v1 header to a **64-byte header** carrying `modelKind` (`deformable-v1`, `rigid`, `deformable-local`), `inputSize`, `width`, `depth`, `vectorSize`, `scaleSize`, `historyWindow`, `scaleResponse` (`original` vs `log_reciprocal`), `initialScale`, `initialRotationalScale`, `scaleCarryRatio`, and IEEE-802.3 CRC32.
+- All v1 `.nedw` binaries remain 100% backward-compatible.
+- `scripts/convert-newton-checkpoint.py` converts PyTorch checkpoints using only Python stdlib (`zipfile`, `pickletools`, `struct`, `hashlib` — zero `pickle.load` execution) and bundles:
+  - `assets/weights/nedo-rigid-pr8.{fp32,fp16}.nedw` (`455,048` params, `input=42, width=192, depth=1, vec=6, scale=2, historyWindow=3, log_reciprocal`).
+  - `assets/weights/nedo-deformable-local-pr8.{fp32,fp16}.nedw` (`113,380` params, experimental PR #8 local deformable checkpoint).
+- Rigid weights are **lazy-loaded** only when `createWorld({ rigid: true | RigidOptions })` is requested (or via `loadRigidWeights()` from `nedo-web-sim/weights`), adding zero download/memory cost to deformable-only apps.
+
+### 11.2 `NeDORigid` Solver, Joints & Two-Way Coupling (Phases 1–2)
+
+- **Neural Optimizer (`NeDORigid`)**:
+  - 3-step body-frame history `(grad, unitless_dir)` parallel-transported on every iteration by `relative_rotation(q_cur, q_old)`.
+  - Per-articulation (connected component of joints) translation/rotation gradient RMS normalization (`42D` soft-clipped body features) and `world` or `articulation` log-scale pooling with `log_reciprocal` response (`sign(c)·log1p(log1p(|c|))`) and `scaleCarryRatio = 1e8` carry clamping.
+  - Always executes in **FP32** on GPU even when `precision: 'auto'` / `'f16'` enables `shader-f16` on the deformable GNN.
+- **Plain-Penalty Articulation Joints (Tier 1)**:
+  - `fixed`, `ball`, `revolute`, `prismatic`, and `distance` joints with optional PD drives (`driveStiffness`, `driveDamping`, live `setTargetPosition` / `setTargetVelocity` without topology rebuild) and angle/distance limits (`limitLower`, `limitUpper`, `limitStiffness`, `limitDamping`).
+  - Matches Newton `SolverNeDO` (`rigid_compliant_alm = False`, zero dual multipliers, zero 6×6 Hessians, zero graph coloring).
+- **Compound Primitive Shapes & Analytical Mass/Inertia (`src/core/rigidMass.ts`)**:
+  - Supports `sphere`, `box`, and local-Y `capsule` shapes per body, automatically computing total mass, center of mass, and body-frame 3×3 inertia tensor via the parallel-axis theorem when omitted.
+- **Two-Way Rigid ↔ Deformable Coupling & Attachments**:
+  - Live rigid `bodyPose` syncs into `shapeWorld` inside the single coupled `GPUComputePassEncoder`.
+  - Deformable vertices interact with dynamic rigid shapes via C² cubic contact barrier + C¹ Coulomb friction (`rigidCoupling.wgsl`) with equal-and-opposite reaction forces and torques accumulated onto `bodyForceTorqueAtomic` via CAS `atomicAddF32`, plus anti-tunneling DAT truncation (`rigidDatTruncate.wgsl`).
+  - Two-way particle–rigid-body spring-damper attachments (`world.addAttachment()`, `rigidAttachments.wgsl`) couple cloth or soft-body vertices directly to local points on dynamic or kinematic rigid bodies.
+- **Zero-Stall Readback & Three.js Binding**:
+  - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation.
+- **WebGPU Resource Budget**:
+  - All 20 `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps.
+- **Current Scope Boundary (Phase 3 Deferred)**:
+  - Dynamic rigid–plane contact and two-way rigid–deformable contact are implemented in Phases 0–2. Direct dynamic **rigid–rigid** body-to-body contact manifolds (e.g., box–box SAT + 4-point Sutherland–Hodgman clipping for rigid block stacking) are deferred to Phase 3.
