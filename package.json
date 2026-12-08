@@ -1,6 +1,6 @@
 {
   "name": "nedo-web-sim",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WebGPU-native deformable physics simulation library powered by the Neural Deformable Optimizer (NeDO) for Three.js, WebGPU, and WebGL.",
   "license": "Apache-2.0",
   "keywords": [
