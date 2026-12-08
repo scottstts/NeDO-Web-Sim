@@ -188,7 +188,10 @@ export function evalHingeBending(
   const crz = n1x * n2y - n1y * n2x;
   const cosA = n1x * n2x + n1y * n2y + n1z * n2z;
   const sinA = tx * crx + ty * cry + tz * crz;
-  const angle = Math.atan2(sinA, cosA) - restAngle;
+  let angle = Math.atan2(sinA, cosA) - restAngle;
+  if (restAngle !== 0) {
+    angle -= 2 * Math.PI * Math.round(angle / (2 * Math.PI));
+  }
   const energy = 0.5 * weight * angle * angle;
 
   if (gradOut) {

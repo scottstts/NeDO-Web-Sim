@@ -185,7 +185,18 @@ export function evalAnalyticColliderSDF(
     const nx = len > 1e-7 ? dx / len : 0;
     const ny = len > 1e-7 ? dy / len : 1;
     const nz = len > 1e-7 ? dz / len : 0;
-    return { gap: len - c.radius, nx, ny, nz, dispX: cx - prevCx, dispY: cy - prevCy, dispZ: cz - prevCz };
+    const r = c.radius;
+    const [lx, ly, lz] = quatRotate(quatConj(c.quat), nx * r, ny * r, nz * r);
+    const [prevRx, prevRy, prevRz] = quatRotate(c.prevQuat, lx, ly, lz);
+    return {
+      gap: len - r,
+      nx,
+      ny,
+      nz,
+      dispX: (cx + nx * r) - (prevCx + prevRx),
+      dispY: (cy + ny * r) - (prevCy + prevRy),
+      dispZ: (cz + nz * r) - (prevCz + prevRz),
+    };
   }
   if (c.type === 'cylinder') {
     const [lx, ly, lz] = quatRotate(quatConj(c.quat), px - c.p0[0], py - c.p0[1], pz - c.p0[2]);

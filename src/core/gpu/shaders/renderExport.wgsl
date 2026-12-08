@@ -33,11 +33,6 @@ fn atomic_add_norm_f32(slot: u32, delta: f32) {
 @compute @workgroup_size(64)
 fn export_pack_pos_and_zero_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i == 0u) {
-    atomicStore(&diagU32[0u], 0u);
-    atomicStore(&diagU32[1u], 0u);
-    atomicStore(&diagU32[2u], 0u);
-  }
   if (i >= params.numVerts) { return; }
 
   let p = posMass[i].xyz;

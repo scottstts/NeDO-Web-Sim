@@ -12,6 +12,7 @@ import {
   evalWeightedSpring,
 } from '../../src/core/cpu/energyRef.ts';
 import { buildClothTopology, buildTetTopology } from '../../src/core/mesh/topology.ts';
+import { buildContactExclusionFilters } from '../../src/core/mesh/filters.ts';
 import { createClothGrid, createTetBox } from '../../src/core/mesh/primitives.ts';
 
 function checkFiniteDiff(
@@ -303,5 +304,73 @@ describe('Physical energy analytical gradients vs central finite differences', (
       sumFz += gradCap[i * 3 + 2];
     }
     expect(Math.hypot(sumFx, sumFy, sumFz)).toBeCloseTo(3.5, 5);
+  });
+
+  it('wraps dihedral bending across ±π when preserveRestCurvature is active and matches central FD', () => {
+    const angRest = 2.88; // +165 deg
+    const angPert = -2.88; // -165 deg (30 deg across the ±π cut from angRest)
+    const restPos = new Float32Array([
+      0, 0, 0,
+      0, 0, 1,
+      1, 0, 0.5,
+      Math.cos(Math.PI - angRest), Math.sin(Math.PI - angRest), 0.5,
+    ]);
+    const pertPos = new Float32Array([
+      0, 0, 0,
+      0, 0, 1,
+      1, 0, 0.5,
+      Math.cos(Math.PI - angPert), Math.sin(Math.PI - angPert), 0.5,
+    ]);
+    const tris = new Uint32Array([2, 0, 1, 3, 1, 0]);
+    const topo = buildClothTopology(restPos, tris, true);
+    expect(topo.numHinges).toBe(1);
+    const h = topo.hinges;
+    const w = 0.01 * topo.hingeRestLength[0];
+    const rAng = topo.hingeRestAngle[0];
+
+    // Gradient must push v3 in +Y (shortest 30-deg path through π, NOT -330 deg the long way)
+    const grad = new Float32Array(pertPos.length);
+    const e = evalHingeBending(pertPos, h[0], h[1], h[2], h[3], w, rAng, grad);
+    const expectedDelta = 2 * Math.PI - 2 * angRest; // ~0.5236 rad
+    expect(e).toBeCloseTo(0.5 * w * expectedDelta * expectedDelta, 4);
+    expect(grad[3 * 3 + 1]).toBeLessThan(0); // -grad_y > 0 pulls v3 upward in +Y
+
+    // Central FD must match wrapped analytical gradient
+    checkFiniteDiff(
+      pertPos,
+      (p, g) => evalHingeBending(p, h[0], h[1], h[2], h[3], w, rAng, g),
+      1e-4,
+      1e-3,
+    );
+  });
+
+  it('builds upstream stitch_contact_filter_keys equivalence exclusions for r=0 and fractional stitches', () => {
+    // Two disjoint 1-triangle panels: panel A (0,1,2), panel B (3,4,5)
+    const faces = new Uint32Array([0, 1, 2, 3, 4, 5]);
+    const edges = new Uint32Array([0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3]);
+    // Stitch v0 to v3 (r=0) and v1 to midpoint of edge (4,5) (r=0.5)
+    const filters = buildContactExclusionFilters(faces, edges, 6, 1, undefined, 0, 1e-5, [
+      { i: 0, j: 3, k: 4, r: 0.0 },
+      { i: 1, j: 4, k: 5, r: 0.5 },
+    ]);
+    const hasVt = (v: number, f: number) => {
+      const s = filters.vtExcluded.rowPtr[v];
+      const e = filters.vtExcluded.rowPtr[v + 1];
+      for (let k = s; k < e; k++) if (filters.vtExcluded.colIndices[k] === f) return true;
+      return false;
+    };
+    const hasEe = (e0: number, e1: number) => {
+      const s = filters.eeExcluded.rowPtr[e0];
+      const e = filters.eeExcluded.rowPtr[e0 + 1];
+      for (let k = s; k < e; k++) if (filters.eeExcluded.colIndices[k] === e1) return true;
+      return false;
+    };
+    // v0 merged with v3 -> v0 excludes panel B face 1; v3 excludes panel A face 0
+    expect(hasVt(0, 1)).toBe(true);
+    expect(hasVt(3, 0)).toBe(true);
+    // v1 inserted into edge (4,5) on face 1 -> v1 excludes face 1, edge (0,1) excludes edge (4,5)
+    expect(hasVt(1, 1)).toBe(true);
+    expect(hasEe(0, 4)).toBe(true);
+    expect(hasEe(4, 0)).toBe(true);
   });
 });

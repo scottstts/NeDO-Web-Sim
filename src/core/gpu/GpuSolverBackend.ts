@@ -26,7 +26,7 @@ import {
   buildVertexToCornerCSR,
   type CSRGraph,
 } from '../mesh/topology.ts';
-import { buildContactExclusionFilters } from '../mesh/filters.ts';
+import { buildContactExclusionFilters, type StitchFilterEntry } from '../mesh/filters.ts';
 import type { GPUBufferViewSlice } from '../types.ts';
 
 import {
@@ -105,11 +105,12 @@ export interface PackedWorldData {
   surfEdges: Uint32Array;      // [numSurfEdges * 2]
   // GNN graph edges (undirected, global vertex IDs)
   graphEdges: Uint32Array;     // [E * 2]
-  // Optional topological & rest-proximity VT/EE exclusions
+  // Optional topological, stitch & rest-proximity VT/EE exclusions
   restPositions?: Float32Array;
   filterRings: number;
   restExclusionRadius?: number;
   edgeEps?: number;
+  stitches?: ReadonlyArray<StitchFilterEntry>;
 }
 
 export interface GpuStepUniforms {
@@ -127,6 +128,7 @@ export interface GpuStepUniforms {
   clothContactRadius: number;
   clothContactStiffness: number;
   bodyContactRadius: number;
+  maxBodyContactRadius: number;
   bodyContactStiffness: number;
   frictionEps: number;
   edgeEps: number;
@@ -733,7 +735,8 @@ export class GpuSolverBackend {
     let eeFilterRowPtr: GPUBuffer;
     let eeFilterColIdx: GPUBuffer;
     const restExclR = data.restExclusionRadius ?? 0;
-    if (data.filterRings <= 1 && restExclR <= 0) {
+    const hasStitches = Boolean(data.stitches && data.stitches.length > 0);
+    if (data.filterRings <= 1 && restExclR <= 0 && !hasStitches) {
       // Shared-vertex pairs are already excluded directly in query_vt / query_ee register checks,
       // so empty CSR rows skip the BFS build and make is_filtered() a 0-iteration no-op!
       vtFilterRowPtr = mkData('vtFilterRowPtr', new Uint32Array(data.numVerts + 1));
@@ -755,6 +758,7 @@ export class GpuSolverBackend {
         data.restPositions,
         restExclR,
         data.edgeEps ?? 1e-5,
+        data.stitches,
       );
       vtFilterRowPtr = mkData('vtFilterRowPtr', filters.vtExcluded.rowPtr);
       vtFilterColIdx = mkData(
@@ -1436,6 +1440,46 @@ export class GpuSolverBackend {
     return { vtCapacity: r.vtCap, eeCapacity: r.eeCap };
   }
 
+  /**
+   * Replace VT/EE contact exclusion CSR buffers live (e.g. when stitches are added/removed)
+   * without disturbing GPU simulation state.
+   */
+  updateContactFilters(vtExcluded: CSRGraph, eeExcluded: CSRGraph): void {
+    if (!this.res) return;
+    const r = this.res;
+    const dev = this.device;
+    const replaceBuf = (oldBuf: GPUBuffer, label: string, data: Uint32Array): GPUBuffer => {
+      const nb = createStorageBufferWithData(dev, label, data);
+      const idx = r.allBuffers.indexOf(oldBuf);
+      if (idx >= 0) r.allBuffers[idx] = nb;
+      this.retireBuffer(oldBuf);
+      return nb;
+    };
+    r.vtFilterRowPtr = replaceBuf(r.vtFilterRowPtr, 'vtFilterRowPtr', vtExcluded.rowPtr);
+    r.vtFilterColIdx = replaceBuf(
+      r.vtFilterColIdx,
+      'vtFilterColIdx',
+      vtExcluded.colIndices.length ? vtExcluded.colIndices : new Uint32Array(1),
+    );
+    r.eeFilterRowPtr = replaceBuf(r.eeFilterRowPtr, 'eeFilterRowPtr', eeExcluded.rowPtr);
+    r.eeFilterColIdx = replaceBuf(
+      r.eeFilterColIdx,
+      'eeFilterColIdx',
+      eeExcluded.colIndices.length ? eeExcluded.colIndices : new Uint32Array(1),
+    );
+    if (r.selfContactBound) {
+      const sp = this.getSelfP();
+      const bg = (pipeline: GPUComputePipeline, entries: GPUBuffer[]) =>
+        dev.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+      r.bgQueryVt = bg(sp.pQueryVt, [r.uQueryVt, r.candPin, r.surfFaces, r.hashOffsets, r.faceOrder, r.vtFilterRowPtr, r.vtFilterColIdx, r.vtPairs, r.counters]);
+      r.bgQueryEe = bg(sp.pQueryEe, [r.uQueryEe, r.candPin, r.surfEdges, r.hashOffsets, r.edgeOrder, r.eeFilterRowPtr, r.eeFilterColIdx, r.eePairs, r.counters]);
+    }
+    this.hasInitialSnapshot = false;
+  }
+
   // ── Command-Order Uniform Updates (Zero Allocation) ─────────────────────
 
   private encodeStepUniforms(encoder: GPUCommandEncoder, cfg: GpuStepUniforms): void {
@@ -1616,7 +1660,8 @@ export class GpuSolverBackend {
       const tm = this.triMeshes[i];
       if (!tm.enabled) continue;
       tf[0] = tm.pos[0]; tf[1] = tm.pos[1]; tf[2] = tm.pos[2]; tf[3] = tm.friction;
-      tf[4] = tm.prevPos[0]; tf[5] = tm.prevPos[1]; tf[6] = tm.prevPos[2]; tf[7] = tm.maxQueryDist;
+      tf[4] = tm.prevPos[0]; tf[5] = tm.prevPos[1]; tf[6] = tm.prevPos[2];
+      tf[7] = Math.max(tm.maxQueryDist, cfg.maxBodyContactRadius + 1e-4);
       tf[8] = tm.quat[0]; tf[9] = tm.quat[1]; tf[10] = tm.quat[2]; tf[11] = tm.quat[3];
       tf[12] = tm.prevQuat[0]; tf[13] = tm.prevQuat[1]; tf[14] = tm.prevQuat[2]; tf[15] = tm.prevQuat[3];
       tf[16] = cfg.bodyContactRadius;
@@ -1792,6 +1837,7 @@ export class GpuSolverBackend {
     const selfP = doSelf ? this.ensureSelfContactBound(r) : null;
     const triMeshP = this.triMeshes.length > 0 ? this.getTriMeshP() : null;
 
+    encoder.clearBuffer(r.diagU32, 0, 12);
     const pass = encoder.beginComputePass({ label: 'nedo-substeps' });
     for (let s = 0; s < substeps; s++) {
       // Predict (+ initial spatial hash snapshot on first step or substep/!dat mode, + predict DAT projection)
@@ -1954,6 +2000,7 @@ export class GpuSolverBackend {
 
   encodeRenderExport(encoder: GPUCommandEncoder): void {
     if (!this.res) return;
+    encoder.clearBuffer(this.res.diagU32, 0, 12);
     const pass = encoder.beginComputePass({ label: 'nedo-render-export' });
     this.encodeRenderExportInPass(pass);
     pass.end();

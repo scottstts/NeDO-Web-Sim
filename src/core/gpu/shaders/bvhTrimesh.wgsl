@@ -129,7 +129,7 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  var stack: array<u32, 32>;
+  var stack: array<u32, 64>;
   var sp = 1u;
   stack[0] = 0u;
 
@@ -175,11 +175,11 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
       let dL = aabb_dist_sq(pLocal, cL.minAndLeft.xyz, cL.maxAndRight.xyz);
       let dR = aabb_dist_sq(pLocal, cR.minAndLeft.xyz, cR.maxAndRight.xyz);
       if (dL < dR) {
-        if (dR < bestDistSq && sp < 32u) { stack[sp] = rightOrCount; sp = sp + 1u; }
-        if (dL < bestDistSq && sp < 32u) { stack[sp] = leftOrFirst; sp = sp + 1u; }
+        if (dR < bestDistSq && sp < 64u) { stack[sp] = rightOrCount; sp = sp + 1u; }
+        if (dL < bestDistSq && sp < 64u) { stack[sp] = leftOrFirst; sp = sp + 1u; }
       } else {
-        if (dL < bestDistSq && sp < 32u) { stack[sp] = leftOrFirst; sp = sp + 1u; }
-        if (dR < bestDistSq && sp < 32u) { stack[sp] = rightOrCount; sp = sp + 1u; }
+        if (dL < bestDistSq && sp < 64u) { stack[sp] = leftOrFirst; sp = sp + 1u; }
+        if (dR < bestDistSq && sp < 64u) { stack[sp] = rightOrCount; sp = sp + 1u; }
       }
     }
   }

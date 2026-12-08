@@ -215,4 +215,124 @@ test.describe('nedo-web-sim real WebGPU browser capabilities & numerical parity'
     expect(res.ee).toBeGreaterThan(50);
     expect(res.maxDiff).toBeLessThan(1e-4);
   });
+
+  test('verifies rotating capsule friction, multi-substep collider parity, and multi-group nnReduce straddling', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const axisAngleQ = (ax: number, ay: number, az: number, ang: number): [number, number, number, number] => {
+        const l = Math.hypot(ax, ay, az);
+        const s = Math.sin(ang * 0.5) / l;
+        return [ax * s, ay * s, az * s, Math.cos(ang * 0.5)];
+      };
+
+      // 1. Rotating vertical capsule must impart the same rotational tangential friction as a cylinder
+      const runRot = async (type: 'capsule' | 'cylinder') => {
+        const w = await Nedo.createWorld({
+          precision: 'fp32',
+          gravity: [0, 0, 0],
+          fixedDt: 1 / 300,
+          solverIterations: 8,
+          contact: { dat: false, selfContact: false, bodyContactRadius: 0.004, bodyContactStiffness: 2000 },
+        });
+        const cloth = Nedo.createClothGrid({ width: 0.04, height: 0.04, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+        for (let i = 0; i < cloth.positions.length / 3; i++) {
+          const ox = cloth.positions[i * 3];
+          const oz = cloth.positions[i * 3 + 2];
+          cloth.positions[i * 3] = 0.1015;
+          cloth.positions[i * 3 + 1] = ox;
+          cloth.positions[i * 3 + 2] = oz;
+        }
+        const b = w.addCloth({
+          positions: cloth.positions,
+          triangles: cloth.triangles,
+          material: { ...Nedo.ClothPresets.cotton, friction: 0.8, dampingRate: 0 },
+        });
+        b.applyForce([-2.0, 0, 0]);
+        const col =
+          type === 'capsule'
+            ? w.addCollider({ type: 'capsule', a: [0, -0.1, 0], b: [0, 0.1, 0], radius: 0.1, friction: 0.8 })
+            : w.addCollider({ type: 'cylinder', center: [0, 0, 0], radius: 0.1, halfHeight: 0.1, friction: 0.8 });
+        for (let s = 1; s <= 15; s++) {
+          col.setTransform([0, 0, 0], axisAngleQ(0, 1, 0, s * (2.0 / 300)));
+          w.step(1);
+        }
+        const vel = await b.readVelocities();
+        w.dispose();
+        let meanVz = 0;
+        for (let i = 0; i < vel.length / 3; i++) meanVz += vel[i * 3 + 2];
+        return meanVz / (vel.length / 3);
+      };
+      const vzCyl = await runRot('cylinder');
+      const vzCap = await runRot('capsule');
+
+      // 2. Multi-substep step(5) after single collider move must match CPU reference (no 5x velocity replay)
+      const runMultiMove = async (backend: 'cpu-ref' | 'webgpu') => {
+        const w = await Nedo.createWorld({
+          backend,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: false, selfContact: false },
+        });
+        const cloth = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.001, 0] });
+        const b = w.addCloth({
+          positions: cloth.positions,
+          triangles: cloth.triangles,
+          material: { ...Nedo.ClothPresets.cotton, friction: 0.8 },
+        });
+        const box = w.addCollider({ type: 'box', center: [0, -0.05, 0], halfExtents: [0.5, 0.05, 0.5], friction: 0.8 });
+        box.setTransform([0.05, -0.05, 0]);
+        w.step(5);
+        const pos = await b.readPositions();
+        w.dispose();
+        return pos;
+      };
+      const [mCpu, mGpu] = await Promise.all([runMultiMove('cpu-ref'), runMultiMove('webgpu')]);
+      let multiMoveDiff = 0;
+      for (let i = 0; i < mCpu.length; i++) multiMoveDiff = Math.max(multiMoveDiff, Math.abs(mCpu[i] - mGpu[i]));
+
+      // 3. Multi-solverGroup nnReduce straddling 128-thread workgroup boundaries
+      const sizes: [number, number][] = [[5, 6], [6, 7], [4, 9], [7, 10]];
+      const runMultiGrp = async (backend: 'cpu-ref' | 'webgpu') => {
+        const w = await Nedo.createWorld({
+          backend,
+          precision: 'fp32',
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: false, selfContact: false },
+        });
+        const bodies = sizes.map(([sx, sy], i) => {
+          const g = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: sx, segmentsY: sy, center: [i * 0.5, 0.5, 0] });
+          return w.addCloth({
+            positions: g.positions,
+            triangles: g.triangles,
+            pinnedVertices: [0, sx],
+            solverGroup: i,
+            material: i % 2 === 0 ? Nedo.ClothPresets.silk : Nedo.ClothPresets.canvas,
+          });
+        });
+        w.step(10);
+        const pos = await Promise.all(bodies.map((b) => b.readPositions()));
+        w.dispose();
+        return pos;
+      };
+      const [gCpu, gGpu] = await Promise.all([runMultiGrp('cpu-ref'), runMultiGrp('webgpu')]);
+      let multiGrpDiff = 0;
+      for (let b = 0; b < gCpu.length; b++) {
+        for (let i = 0; i < gCpu[b].length; i++) {
+          multiGrpDiff = Math.max(multiGrpDiff, Math.abs(gCpu[b][i] - gGpu[b][i]));
+        }
+      }
+
+      return { vzCyl, vzCap, multiMoveDiff, multiGrpDiff };
+    });
+
+    expect(res.vzCap).toBeLessThan(-0.1);
+    expect(Math.abs(res.vzCap - res.vzCyl)).toBeLessThan(0.01);
+    expect(res.multiMoveDiff).toBeLessThan(1e-5);
+    expect(res.multiGrpDiff).toBeLessThan(1e-4);
+  });
 });

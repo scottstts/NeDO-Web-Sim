@@ -74,7 +74,7 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
     return SdfSample(lenD - r, n, curSurfWorld - prevSurfWorld);
   }
   if (ctype == 2u) {
-    // Capsule: segment a=p0.xyz, b=p1.xyz, radius=meta.w
+    // Capsule: segment a=p0.xyz, b=p1.xyz, radius=info.w (supports both translation and rigid rotation)
     let ab = c.p1.xyz - c.p0.xyz;
     let abSq = dot(ab, ab);
     var t = 0.0;
@@ -86,7 +86,11 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
     let d = p - curC;
     let lenD = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / lenD, lenD > 1e-7);
-    return SdfSample(lenD - c.info.w, n, curC - prevC);
+    let r = c.info.w;
+    let radLocal = quat_rotate(quat_conj(c.quat), n * r);
+    let prevSurf = prevC + quat_rotate(c.prevQuat, radLocal);
+    let curSurf = curC + n * r;
+    return SdfSample(lenD - r, n, curSurf - prevSurf);
   }
   if (ctype == 4u) {
     // Finite oriented cylinder: center = p0.xyz, radius = info.w, halfHeight = p1.x, local axis Y

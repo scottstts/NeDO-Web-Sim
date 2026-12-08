@@ -16,13 +16,22 @@ export interface ContactExclusionFilters {
   readonly eeExcluded: CSRGraph;
 }
 
+export interface StitchFilterEntry {
+  readonly i: number;
+  readonly j: number;
+  readonly k: number;
+  readonly r: number;
+}
+
 /**
  * Compute k-ring vertex-triangle and edge-edge topological exclusion filters,
- * plus optional rest-proximity exclusions matching upstream `zhojyu/nedo/nedo/collision/hash.py`.
- * Note: shared-vertex pairs are already excluded directly in narrowphase,
- * while k-ring >= 2 excludes nearby faces/edges within `rings - 1` hops, and
- * `restExclusionRadius > 0` excludes non-shared pairs that already start closer than
- * `restExclusionRadius` in the rest mesh.
+ * plus optional stitch equivalence exclusions (matching upstream
+ * `zhojyu/nedo/nedo/collision/topology.py::stitch_contact_filter_keys`) and
+ * optional rest-proximity exclusions (`nedo/collision/hash.py::_add_rest_exclusions`).
+ * Note: raw shared-vertex pairs are already excluded directly in narrowphase,
+ * while stitch exclusions merge stitched seam vertices into topological equivalence classes,
+ * k-ring >= 2 excludes nearby faces/edges within `rings - 1` hops, and
+ * `restExclusionRadius > 0` excludes non-shared pairs closer than `restExclusionRadius` at rest.
  */
 export function buildContactExclusionFilters(
   faces: Uint32Array,
@@ -32,96 +41,193 @@ export function buildContactExclusionFilters(
   restPositions?: Float32Array,
   restExclusionRadius = 0,
   edgeEps = 1e-5,
+  stitches?: ReadonlyArray<StitchFilterEntry>,
 ): ContactExclusionFilters {
   const numFaces = faces.length / 3;
   const numEdges = edges.length / 2;
+  const hasStitches = Boolean(stitches && stitches.length > 0);
 
   const vtSets: Set<number>[] = Array.from({ length: numVertices }, () => new Set<number>());
   const eeSets: Set<number>[] = Array.from({ length: numEdges }, () => new Set<number>());
 
-  if (rings >= 2 && (numFaces > 0 || numEdges > 0)) {
-    // 1-ring adjacency list from edges
-    const adj: number[][] = Array.from({ length: numVertices }, () => []);
-    for (let e = 0; e < numEdges; e++) {
-      const u = edges[e * 2];
-      const v = edges[e * 2 + 1];
-      adj[u].push(v);
-      adj[v].push(u);
+  if ((rings >= 2 || hasStitches) && (numFaces > 0 || numEdges > 0)) {
+    // Union-find equivalence classes for stitched vertices (exact match to upstream stitch_contact_filter_keys)
+    const parent = new Int32Array(numVertices);
+    for (let v = 0; v < numVertices; v++) parent[v] = v;
+    const find = (x: number): number => {
+      let r = x;
+      while (parent[r] !== r) r = parent[r];
+      while (parent[x] !== r) {
+        const nxt = parent[x];
+        parent[x] = r;
+        x = nxt;
+      }
+      return r;
+    };
+    const union = (a: number, b: number): void => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    const inserted = new Map<number, number[]>();
+    if (stitches && stitches.length > 0) {
+      for (let s = 0; s < stitches.length; s++) {
+        const st = stitches[s];
+        if (st.r <= 0.0) {
+          union(st.i, st.j);
+        } else if (st.r >= 1.0) {
+          union(st.i, st.k);
+        }
+      }
+      for (let s = 0; s < stitches.length; s++) {
+        const st = stitches[s];
+        if (st.r > 0.0 && st.r < 1.0) {
+          const gj = find(st.j);
+          const gk = find(st.k);
+          const u = gj < gk ? gj : gk;
+          const v = gj < gk ? gk : gj;
+          const key = u * numVertices + v;
+          let list = inserted.get(key);
+          if (!list) {
+            list = [];
+            inserted.set(key, list);
+          }
+          const gi = find(st.i);
+          if (!list.includes(gi)) list.push(gi);
+        }
+      }
     }
 
-    // Vertex -> incident faces and edges
-    const vertFaces: number[][] = Array.from({ length: numVertices }, () => []);
+    const groups = new Int32Array(numVertices);
+    for (let v = 0; v < numVertices; v++) groups[v] = find(v);
+
+    // Group -> incident faces/edges and 1-ring group adjacency
+    const adj: Set<number>[] = Array.from({ length: numVertices }, () => new Set<number>());
+    const groupFaces: number[][] = Array.from({ length: numVertices }, () => []);
+    const groupEdges: number[][] = Array.from({ length: numVertices }, () => []);
+    const edgeGroupLists: number[][] = new Array(numEdges);
+
+    for (let e = 0; e < numEdges; e++) {
+      const gu = groups[edges[e * 2]];
+      const gv = groups[edges[e * 2 + 1]];
+      const u = gu < gv ? gu : gv;
+      const v = gu < gv ? gv : gu;
+      const ins = inserted.get(u * numVertices + v);
+      const gList: number[] = gu === gv ? [gu] : [gu, gv];
+      if (ins) {
+        for (let k = 0; k < ins.length; k++) {
+          if (!gList.includes(ins[k])) gList.push(ins[k]);
+        }
+      }
+      edgeGroupLists[e] = gList;
+      for (let a = 0; a < gList.length; a++) {
+        const ga = gList[a];
+        groupEdges[ga].push(e);
+        if (rings >= 2) {
+          for (let b = 0; b < gList.length; b++) {
+            if (a !== b) adj[ga].add(gList[b]);
+          }
+        }
+      }
+    }
+
     for (let f = 0; f < numFaces; f++) {
-      vertFaces[faces[f * 3]].push(f);
-      vertFaces[faces[f * 3 + 1]].push(f);
-      vertFaces[faces[f * 3 + 2]].push(f);
-    }
-
-    const vertEdges: number[][] = Array.from({ length: numVertices }, () => []);
-    for (let e = 0; e < numEdges; e++) {
-      vertEdges[edges[e * 2]].push(e);
-      vertEdges[edges[e * 2 + 1]].push(e);
+      const ga = groups[faces[f * 3]];
+      const gb = groups[faces[f * 3 + 1]];
+      const gc = groups[faces[f * 3 + 2]];
+      const fGroups: number[] = [ga];
+      if (!fGroups.includes(gb)) fGroups.push(gb);
+      if (!fGroups.includes(gc)) fGroups.push(gc);
+      if (inserted.size > 0) {
+        const pairs: [number, number][] = [[ga, gb], [gb, gc], [gc, ga]];
+        for (let p = 0; p < 3; p++) {
+          const [p0, p1] = pairs[p];
+          const u = p0 < p1 ? p0 : p1;
+          const v = p0 < p1 ? p1 : p0;
+          const ins = inserted.get(u * numVertices + v);
+          if (ins) {
+            for (let k = 0; k < ins.length; k++) {
+              if (!fGroups.includes(ins[k])) fGroups.push(ins[k]);
+            }
+          }
+        }
+      }
+      for (let k = 0; k < fGroups.length; k++) {
+        groupFaces[fGroups[k]].push(f);
+      }
     }
 
     const hops = Math.max(0, rings - 1);
-
-    // BFS up to `hops` from each vertex to build k-ring neighborhood
-    const nearVerts: number[][] = new Array(numVertices);
+    const nearGroups = new Map<number, number[]>();
     const visited = new Int32Array(numVertices).fill(-1);
     const queue = new Int32Array(numVertices);
     const dist = new Int32Array(numVertices);
 
-    for (let v = 0; v < numVertices; v++) {
+    const getNearGroups = (gRoot: number): number[] => {
+      let ng = nearGroups.get(gRoot);
+      if (ng) return ng;
+      if (hops === 0) {
+        ng = [gRoot];
+        nearGroups.set(gRoot, ng);
+        return ng;
+      }
       let head = 0;
       let tail = 0;
-      visited[v] = v;
-      queue[tail++] = v;
-      dist[v] = 0;
-
+      visited[gRoot] = gRoot;
+      queue[tail++] = gRoot;
+      dist[gRoot] = 0;
       while (head < tail) {
         const cur = queue[head++];
         const d = dist[cur];
         if (d < hops) {
-          const nbrs = adj[cur];
-          for (let k = 0; k < nbrs.length; k++) {
-            const nxt = nbrs[k];
-            if (visited[nxt] !== v) {
-              visited[nxt] = v;
+          for (const nxt of adj[cur]) {
+            if (visited[nxt] !== gRoot) {
+              visited[nxt] = gRoot;
               dist[nxt] = d + 1;
               queue[tail++] = nxt;
             }
           }
         }
       }
+      ng = Array.from(queue.subarray(0, tail));
+      nearGroups.set(gRoot, ng);
+      return ng;
+    };
 
-      const nv = Array.from(queue.subarray(0, tail));
-      nearVerts[v] = nv;
-
+    for (let v = 0; v < numVertices; v++) {
+      const ng = getNearGroups(groups[v]);
       const fSet = vtSets[v];
-      for (let i = 0; i < nv.length; i++) {
-        const vf = vertFaces[nv[i]];
-        for (let j = 0; j < vf.length; j++) {
-          fSet.add(vf[j]);
+      for (let i = 0; i < ng.length; i++) {
+        const gf = groupFaces[ng[i]];
+        for (let j = 0; j < gf.length; j++) {
+          const f = gf[j];
+          // Skip raw shared-vertex faces (already excluded directly in narrowphase registers)
+          if (faces[f * 3] === v || faces[f * 3 + 1] === v || faces[f * 3 + 2] === v) continue;
+          fSet.add(f);
         }
       }
     }
 
-    // Build EE exclusions: edge e excludes all edges incident to k-ring of either endpoint (excluding e itself)
     for (let e = 0; e < numEdges; e++) {
-      const u = edges[e * 2];
-      const v = edges[e * 2 + 1];
+      const a0 = edges[e * 2];
+      const a1 = edges[e * 2 + 1];
       const eSet = eeSets[e];
-      const nu = nearVerts[u];
-      for (let i = 0; i < nu.length; i++) {
-        const ve = vertEdges[nu[i]];
-        for (let j = 0; j < ve.length; j++) eSet.add(ve[j]);
+      const gList = edgeGroupLists[e];
+      for (let gIdx = 0; gIdx < gList.length; gIdx++) {
+        const ng = getNearGroups(gList[gIdx]);
+        for (let i = 0; i < ng.length; i++) {
+          const ge = groupEdges[ng[i]];
+          for (let j = 0; j < ge.length; j++) {
+            const e1 = ge[j];
+            if (e1 === e) continue;
+            const b0 = edges[e1 * 2];
+            const b1 = edges[e1 * 2 + 1];
+            if (a0 === b0 || a0 === b1 || a1 === b0 || a1 === b1) continue;
+            eSet.add(e1);
+          }
+        }
       }
-      const nv = nearVerts[v];
-      for (let i = 0; i < nv.length; i++) {
-        const ve = vertEdges[nv[i]];
-        for (let j = 0; j < ve.length; j++) eSet.add(ve[j]);
-      }
-      eSet.delete(e);
     }
   }
 

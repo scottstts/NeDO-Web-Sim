@@ -55,7 +55,10 @@ fn cloth_bend_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mat = hingeMat[h];
     let weight = mat.x;
     let restAngle = mat.y;
-    let angle = atan2(sinA, cosA) - restAngle;
+    var angle = atan2(sinA, cosA) - restAngle;
+    if (restAngle != 0.0) {
+      angle = angle - 6.283185307179586 * round(angle * 0.15915494309189535);
+    }
     let scale = (weight * angle) / max(cosA * cosA + sinA * sinA, 1e-20);
     let dc = -sinA * scale;
     let ds = cosA * scale;

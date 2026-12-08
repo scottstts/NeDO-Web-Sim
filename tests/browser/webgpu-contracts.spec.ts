@@ -776,4 +776,129 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(res.dropRayleigh).toBeGreaterThan(0.18);
     expect(res.dropRayleigh).toBeLessThan(0.21);
   });
+
+  test('verifies stitch contact-filter closure, trimesh contactRadius & sleep wake, and race-free NaN diagnostics', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Two cloth panels joined by addStitch() with active self-contact + DAT must close tightly without barrier fighting
+      const gA = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 3, segmentsY: 3, center: [-0.1005, 0.5, 0] });
+      const gB = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 3, segmentsY: 3, center: [0.1005, 0.5, 0] });
+      const wSt = await Nedo.createWorld({
+        precision: 'fp32',
+        fixedDt: 1 / 300,
+        solverIterations: 10,
+        contact: { dat: true, selfContact: true, clothContactRadius: 0.002, clothContactStiffness: 1000 },
+      });
+      wSt.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const bA = wSt.addCloth({ positions: gA.positions, triangles: gA.triangles, pinnedVertices: [0, 12], material: { ...Nedo.ClothPresets.cotton, dampingRate: 1.5 } });
+      const bB = wSt.addCloth({ positions: gB.positions, triangles: gB.triangles, pinnedVertices: [3, 15], material: { ...Nedo.ClothPresets.cotton, dampingRate: 1.5 } });
+      for (let r = 0; r < 4; r++) {
+        wSt.addStitch({
+          bodyA: bA,
+          vertexA: r * 4 + 3,
+          bodyB: bB,
+          edgeVertexB0: r * 4,
+          edgeVertexB1: Math.min(r + 1, 3) * 4,
+          ratio: 0,
+          stiffness: 1000,
+        });
+      }
+      wSt.step(900);
+      const [pA, vA, pB, vB, dSt] = await Promise.all([
+        bA.readPositions(),
+        bA.readVelocities(),
+        bB.readPositions(),
+        bB.readVelocities(),
+        wSt.readDiagnostics(),
+      ]);
+      wSt.dispose();
+      const stitchContactPairs = dSt.activeVtPairs + dSt.activeEePairs;
+      let sq = 0;
+      for (let i = 0; i < vA.length; i++) sq += vA[i] * vA[i] + vB[i] * vB[i];
+      const stitchRmsMmS = Math.sqrt(sq / (vA.length + vB.length)) * 1000;
+      let stitchMaxGapMm = 0;
+      for (let r = 0; r < 4; r++) {
+        const ia = (r * 4 + 3) * 3;
+        const ib = (r * 4) * 3;
+        stitchMaxGapMm = Math.max(
+          stitchMaxGapMm,
+          Math.hypot(pA[ia] - pB[ib], pA[ia + 1] - pB[ib + 1], pA[ia + 2] - pB[ib + 2]) * 1000,
+        );
+      }
+
+      // 2. TriMesh collider honors per-body contactRadius > default maxQueryDist (0.05) AND wakes sleeping bodies
+      const triPos = new Float32Array([-1, 0, -1, -1, 0, 1, 1, 0, 1, 1, 0, -1]);
+      const triIdx = new Uint32Array([0, 1, 2, 0, 2, 3]);
+      const small = Nedo.createClothGrid({ width: 0.1, height: 0.1, segmentsX: 2, segmentsY: 2, center: [0, 0.055, 0] });
+      const wTm = await Nedo.createWorld({
+        precision: 'fp32',
+        gravity: [0, 0, 0],
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: { dat: false, selfContact: false, bodyContactRadius: 0.002, bodyContactStiffness: 1000 },
+        sleeping: { enabled: true, speedThreshold: 0.01, quietTime: 0.05 },
+      });
+      wTm.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const bTm = wTm.addCloth({
+        positions: small.positions,
+        triangles: small.triangles,
+        material: { ...Nedo.ClothPresets.cotton, contactRadius: 0.06 },
+      });
+      const tmCol = wTm.addCollider({ type: 'trimesh', positions: triPos, indices: triIdx, friction: 0.5 });
+      wTm.step(10);
+      const tmPos = await bTm.readPositions();
+      const tmPushUpMm = (tmPos[1] - 0.055) * 1000;
+      tmCol.setTransform([0, -2, 0]);
+      bTm.reset(small.positions);
+      for (let k = 0; k < 5; k++) {
+        wTm.step(10);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const slept = bTm.isSleeping;
+      tmCol.setTransform([0, -1.5, 0]);
+      const wokeOnTrimesh = !bTm.isSleeping;
+      for (let k = 0; k < 5; k++) {
+        wTm.step(10);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const slept2 = bTm.isSleeping;
+      const stHandle = wTm.addStitch({ bodyA: bTm, vertexA: 0, bodyB: bTm, edgeVertexB0: 8, edgeVertexB1: 7, ratio: 0.5, stiffness: 500 });
+      const wokeOnStitch = !bTm.isSleeping;
+      stHandle.dispose();
+      wTm.dispose();
+
+      // 3. Race-free renderExport NaN detection on the very last vertex of a multi-workgroup mesh
+      const big = Nedo.createClothGrid({ width: 1.0, height: 1.0, segmentsX: 48, segmentsY: 48, center: [0, 0.5, 0] });
+      const wNan = await Nedo.createWorld({ precision: 'fp32', solverIterations: 1, contact: { dat: false, selfContact: false } });
+      wNan.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const bNan = wNan.addCloth({ positions: big.positions, triangles: big.triangles });
+      const bad = new Float32Array(big.positions);
+      bad[bad.length - 1] = Number.NaN;
+      bNan.reset(bad);
+      let missedNan = 0;
+      for (let k = 0; k < 10; k++) {
+        wNan.step(1);
+        const d = await wNan.readDiagnostics();
+        if (!d.nanDetected) missedNan++;
+      }
+      wNan.dispose();
+
+      return { gpuErrors, stitchRmsMmS, stitchMaxGapMm, stitchContactPairs, tmPushUpMm, slept, wokeOnTrimesh, slept2, wokeOnStitch, missedNan };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.stitchContactPairs).toBe(0);
+    expect(res.stitchMaxGapMm).toBeLessThan(0.25);
+    expect(res.stitchRmsMmS).toBeLessThan(6.0);
+    expect(res.tmPushUpMm).toBeGreaterThan(5.0);
+    expect(res.slept).toBe(true);
+    expect(res.wokeOnTrimesh).toBe(true);
+    expect(res.slept2).toBe(true);
+    expect(res.wokeOnStitch).toBe(true);
+    expect(res.missedNan).toBe(0);
+  });
 });
