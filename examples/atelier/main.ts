@@ -113,7 +113,7 @@ async function main(): Promise<void> {
       clothContactRadius: 0.004,
       clothContactStiffness: 1500,
       bodyContactRadius: 0.004,
-      bodyContactStiffness: 1500,
+      bodyContactStiffness: 3000,
     },
   });
   await world.warmPipelines(['cloth', 'selfContact', 'skinning', 'telemetry']);
@@ -366,12 +366,14 @@ async function main(): Promise<void> {
         const body = bodies[hit.body];
         const cx = p[hit.vertex * 3], cy = p[hit.vertex * 3 + 1], cz = p[hit.vertex * 3 + 2];
         state.target = [cx, cy, cz];
-        // Single weighted, force-capped, damped patch grab (distributes pull across local fabric neighbors).
+        // Single weighted, force-capped, damped patch grab scaled to fabric stiffness so woven cloth
+        // lifts and tugs responsively without rubber-band over-stretching across the shoulder form.
+        const maxPullForce = Math.max(1.2, body.material.triKe * 0.18);
         state.handle = body.grab(hit.vertex, state.target, {
-          stiffness: 200,
+          stiffness: 140,
           radius: 0.045,
-          maxForce: 18,
-          damping: 0.5,
+          maxForce: maxPullForce,
+          damping: 0.4,
         });
         camera.getWorldDirection(tmpV);
         dragPlane.setFromNormalAndCoplanarPoint(tmpV, hitPoint.set(cx, cy, cz));
