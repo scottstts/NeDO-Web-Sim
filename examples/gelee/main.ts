@@ -663,6 +663,7 @@ async function main(): Promise<void> {
       d.cache.set(d.cage.positions);
     }
     cacheValid = true;
+    needsVisualSync = true;
     pulseButton('replate-btn');
   }
 
@@ -712,6 +713,7 @@ async function main(): Promise<void> {
   veil?.classList.add('gone');
 
   let running = true;
+  let needsVisualSync = false;
   let accumulator = 0;
   let prev = performance.now();
   let frame = 0;
@@ -737,18 +739,20 @@ async function main(): Promise<void> {
       stepsToRun = n;
     }
 
-    // Encode all substeps + all 4 visual mesh skinning syncs into ONE GPUCommandEncoder per frame!
-    const enc = device.createCommandEncoder({ label: 'gelee-frame' });
+    let didAdvance = false;
     if (stepsToRun > 0) {
       const tEnd = simClock + stepsToRun * FIXED_DT;
       const triggersAutoJolt = !autoJoltDone && tEnd > 1.25;
       const joltEnd = joltStart + JOLT_DURATION + FIXED_DT * 2;
       const joltActive = triggersAutoJolt || (tEnd >= joltStart && simClock <= joltEnd);
       if (!joltActive) {
-        // Stand is stationary: batch all substeps into a SINGLE GPU compute pass!
+        // Stand is stationary: world.step(n) batches all substeps into 1 compute pass AND runs the
+        // built-in non-blocking sleep & overflow watchdogs (0 GPU work once all desserts sleep!).
         simClock = tEnd;
-        world.encodeStep(enc, stepsToRun);
+        world.step(stepsToRun);
+        didAdvance = world.getStats().lastSubstepCount > 0;
       } else {
+        const enc = device.createCommandEncoder({ label: 'gelee-jolt-frame' });
         for (let i = 0; i < stepsToRun; i++) {
           simClock += FIXED_DT;
           if (!autoJoltDone && simClock > 1.25) { autoJoltDone = true; jolt(); }
@@ -756,10 +760,18 @@ async function main(): Promise<void> {
           world.encodeStep(enc, 1);
         }
         syncVisualKinematics();
+        for (const d of desserts) d.binding.update(enc);
+        device.queue.submit([enc.finish()]);
+        needsVisualSync = false;
+        didAdvance = false; // already synced in enc above
       }
     }
-    for (const d of desserts) d.binding.update(enc);
-    device.queue.submit([enc.finish()]);
+    if (didAdvance || needsVisualSync) {
+      needsVisualSync = false;
+      const enc = device.createCommandEncoder({ label: 'gelee-skin' });
+      for (const d of desserts) d.binding.update(enc);
+      device.queue.submit([enc.finish()]);
+    }
 
     // gentle idle camera drift
     const idle = (now - lastInteraction) / 1000 > 5 && !grab;

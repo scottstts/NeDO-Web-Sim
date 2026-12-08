@@ -532,4 +532,168 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
     }
     expect(report.webglRing.completedSeqId).toBeGreaterThan(0);
   });
+
+  test('benchmarks full rendered showcases (Atelier Nocturne & Gelée) end-to-end on real WebGPU', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // ── 1. Atelier Nocturne (cloth + 41 kinematic colliders + wind + PBR Three.js WebGPURenderer) ──
+    const atelierErrors: string[] = [];
+    const onErrA = (e: Error) => atelierErrors.push(e.message);
+    page.on('pageerror', onErrA);
+    await page.goto('/examples/atelier/?wind=50&turn=50');
+    await page.waitForFunction(() => Boolean((window as unknown as { __atelier?: unknown }).__atelier));
+    await page.waitForTimeout(1800);
+
+    const atelier = await page.evaluate(async () => {
+      const a = (window as unknown as {
+        __atelier: {
+          world: {
+            device: GPUDevice | null;
+            step: (n: number) => void;
+            getStats: () => { vertexCount: number; triangleCount: number; precision: string };
+            readDiagnostics: () => Promise<{ activeVtPairs: number; activeEePairs: number; nanDetected: boolean }>;
+            _gpuBackend?: { uploadArenaSize?: number };
+          };
+        };
+      }).__atelier;
+      const w = a.world;
+      const dev = w.device!;
+
+      // Live rendered rAF frame pacing over 2 seconds
+      const dts: number[] = [];
+      let prev = performance.now();
+      const tEnd = prev + 2000;
+      await new Promise<void>((resolve) => {
+        const tick = (now: number) => {
+          dts.push(now - prev);
+          prev = now;
+          if (now < tEnd) requestAnimationFrame(tick);
+          else resolve();
+        };
+        requestAnimationFrame(tick);
+      });
+      dts.sort((x, y) => x - y);
+      const sum = dts.reduce((acc, x) => acc + x, 0);
+
+      // Pause showcase physics and measure pure physics throughput on the real Atelier rig (60 substeps)
+      (document.getElementById('pause') as HTMLButtonElement).click();
+      await dev.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      for (let f = 0; f < 12; f++) w.step(5);
+      await dev.queue.onSubmittedWorkDone();
+      const totalMs = performance.now() - t0;
+      const msPerSubstep = totalMs / 60;
+
+      const diag = await w.readDiagnostics();
+      const st = w.getStats();
+      return {
+        showcase: 'Atelier Nocturne (wind=50, turn=50)',
+        precision: st.precision,
+        verts: st.vertexCount,
+        tris: st.triangleCount,
+        renderedAvgFps: Number((1000 / (sum / dts.length)).toFixed(1)),
+        renderedP50Ms: Number(dts[Math.floor(dts.length * 0.5)].toFixed(2)),
+        renderedP95Ms: Number(dts[Math.floor(dts.length * 0.95)].toFixed(2)),
+        physicsMsPerSubstep: Number(msPerSubstep.toFixed(3)),
+        physicsEffFps60Hz: Number((1000 / (msPerSubstep * 5)).toFixed(1)),
+        physicsRealTimeFactor: Number(((60 / 300) / (totalMs / 1000)).toFixed(2)),
+        activeVt: diag.activeVtPairs,
+        activeEe: diag.activeEePairs,
+        nanDetected: diag.nanDetected,
+        uploadArenaKB: Math.round(((w._gpuBackend?.uploadArenaSize ?? 0)) / 1024),
+      };
+    });
+    page.off('pageerror', onErrA);
+
+    // ── 2. Gelée (4 volumetric tet desserts + ~60K skinned visual verts + PBR transmission/clearcoat) ──
+    const geleeErrors: string[] = [];
+    const onErrG = (e: Error) => geleeErrors.push(e.message);
+    page.on('pageerror', onErrG);
+    await page.goto('/examples/gelee/');
+    await page.waitForFunction(() => Boolean((window as unknown as { __gelee?: { ready?: boolean } }).__gelee?.ready));
+    await page.waitForTimeout(1500);
+
+    const gelee = await page.evaluate(async () => {
+      const g = (window as unknown as {
+        __gelee: {
+          world: {
+            device: GPUDevice | null;
+            step: (n: number) => void;
+            wakeAll: () => void;
+            getStats: () => { vertexCount: number; tetCount: number; precision: string };
+            _gpuBackend?: { uploadArenaSize?: number };
+          };
+          bindingModes: string[];
+          jolt: () => void;
+          setPaused: (p: boolean) => void;
+          telemetry: () => { skinVerts: number };
+          diagnostics: () => Promise<{ activeVtPairs: number; activeEePairs: number; invertedTetCount: number; nanDetected: boolean }>;
+        };
+      }).__gelee;
+      const w = g.world;
+      const dev = w.device!;
+
+      // Trigger jolt so all 4 desserts are actively wobbling during the 2-second rendered sample
+      g.jolt();
+      const dts: number[] = [];
+      let prev = performance.now();
+      const tEnd = prev + 2000;
+      await new Promise<void>((resolve) => {
+        const tick = (now: number) => {
+          dts.push(now - prev);
+          prev = now;
+          if (now < tEnd) requestAnimationFrame(tick);
+          else resolve();
+        };
+        requestAnimationFrame(tick);
+      });
+      dts.sort((x, y) => x - y);
+      const sum = dts.reduce((acc, x) => acc + x, 0);
+
+      // Pause showcase physics, wake all bodies, and measure pure physics throughput on the 4-dessert rig (60 substeps)
+      g.setPaused(true);
+      w.wakeAll();
+      await dev.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      for (let f = 0; f < 12; f++) w.step(5);
+      await dev.queue.onSubmittedWorkDone();
+      const totalMs = performance.now() - t0;
+      const msPerSubstep = totalMs / 60;
+
+      const diag = await g.diagnostics();
+      const st = w.getStats();
+      return {
+        showcase: 'Gelée (4 desserts, active jolt)',
+        precision: st.precision,
+        simVerts: st.vertexCount,
+        tets: st.tetCount,
+        visualSkinVerts: g.telemetry().skinVerts,
+        bindings: g.bindingModes.length,
+        renderedAvgFps: Number((1000 / (sum / dts.length)).toFixed(1)),
+        renderedP50Ms: Number(dts[Math.floor(dts.length * 0.5)].toFixed(2)),
+        renderedP95Ms: Number(dts[Math.floor(dts.length * 0.95)].toFixed(2)),
+        physicsMsPerSubstep: Number(msPerSubstep.toFixed(3)),
+        physicsEffFps60Hz: Number((1000 / (msPerSubstep * 5)).toFixed(1)),
+        physicsRealTimeFactor: Number(((60 / 300) / (totalMs / 1000)).toFixed(2)),
+        activeVt: diag.activeVtPairs,
+        activeEe: diag.activeEePairs,
+        invertedTets: diag.invertedTetCount,
+        nanDetected: diag.nanDetected,
+        uploadArenaKB: Math.round(((w._gpuBackend?.uploadArenaSize ?? 0)) / 1024),
+      };
+    });
+    page.off('pageerror', onErrG);
+
+    console.log('\n=== NEDO-WEB-SIM FULL RENDERED SHOWCASE BENCHMARKS ===');
+    console.log(JSON.stringify({ atelier, gelee }, null, 2));
+
+    expect(atelierErrors).toEqual([]);
+    expect(geleeErrors).toEqual([]);
+    expect(atelier.nanDetected).toBe(false);
+    expect(atelier.uploadArenaKB).toBeLessThanOrEqual(1024);
+    expect(gelee.nanDetected).toBe(false);
+    expect(gelee.invertedTets).toBe(0);
+    expect(gelee.bindings).toBe(4);
+    expect(gelee.uploadArenaKB).toBeLessThanOrEqual(1024);
+  });
 });

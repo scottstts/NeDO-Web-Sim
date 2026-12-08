@@ -63,12 +63,17 @@ const world = await createWorld({
   solverIterations: 5,
   precision: 'auto', // selects shader-f16 GNN when supported, else fp32
 });
+// Pre-warm only the pipeline groups your scene uses to avoid first-frame shader compilation hitches
+await world.warmPipelines(['cloth', 'selfContact', 'skinning']);
 
 const clothData = createClothGrid({ width: 0.9, height: 0.9, segmentsX: 28, segmentsY: 28, center: [0, 0.7, 0] });
 const cloth = world.addCloth({
   positions: clothData.positions,
   triangles: clothData.triangles,
-  material: ClothPresets.cotton,
+  material: {
+    ...ClothPresets.cotton,
+    strainDamping: 0.001, // rotation-invariant Rayleigh damping (settles flutter without dragging drape)
+  },
 });
 world.addCollider({ type: 'sphere', center: [0, 0.25, 0], radius: 0.22 });
 world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
@@ -81,14 +86,24 @@ const binding = createThreeBinding({ renderer, world, body: cloth, mesh });
 
 // Render loop (zero per-frame heap allocations; real elapsed frame delta)
 let prev = performance.now();
+let needsSync = true;
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.05, (now - prev) / 1000);
   prev = now;
-  world.advance(dt);
-  binding.update(); // GPU-to-GPU copy (mode === 'webgpu-direct')
+  // world.advance(dt) batches all substeps into 1 GPU compute pass and returns how many ran
+  if (world.advance(dt) > 0 || needsSync) {
+    needsSync = false;
+    binding.update(); // GPU-to-GPU copy (mode === 'webgpu-direct'), skipped on 0-substep / sleeping frames
+  }
   renderer.render(scene, camera);
 });
 ```
+
+#### Production Best Practices (Used in [Atelier Nocturne](examples/atelier/main.ts) & [Gelée](examples/gelee/main.ts))
+- **Compact convex soft bodies**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and enable opt-in `sleeping` so settled scenes use 0% GPU compute until disturbed.
+- **High-res embedded visual skins**: bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (default `normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `normalMode: 'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts).
+- **Kinematic colliders vs. stationary scenes**: call `world.advance(dt)` / `world.step(n)` when colliders are stationary (1 GPU compute pass for all `n` substeps); when moving colliders every substep, pose colliders and call `world.step(1)` per substep so the GPU pipelines substep `s` while the CPU poses substep `s+1`.
+- **Interactive controls & picking**: use bulk `body.setExternalForces(buf)` for wind/field forces, a single damped force-capped patch `body.grab(vertex, target, { stiffness, radius, maxForce, damping })` for pointer drags, `body.createReadbackStream()` for non-blocking pick snapshots, and `world.readTelemetry()` for compact 80-byte/body gameplay state.
 
 ### 2. Three.js `WebGLRenderer` (Headless WebGPU + Async Ring Bridge)
 
@@ -100,13 +115,21 @@ import { createWorld, createTetBox, SoftBodyPresets } from 'nedo-web-sim';
 import { createThreeBinding, createGeometryFromTetMesh } from 'nedo-web-sim/three';
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-const world = await createWorld({ fixedDt: 1 / 300, solverIterations: 5 });
+const world = await createWorld({
+  fixedDt: 1 / 300,
+  solverIterations: 5,
+  precision: 'auto',
+  contact: { refreshMode: 'substep', tetInversionGuard: true },
+  sleeping: { enabled: true, speedThreshold: 0.002, quietTime: 1.5 },
+});
+await world.warmPipelines(['tet', 'selfContact', 'skinning']);
 
 const cubeData = createTetBox({ size: [0.24, 0.24, 0.24], cells: [4, 4, 4], center: [0, 0.5, 0] });
 const jelly = world.addSoftBody({
   positions: cubeData.positions,
   tetrahedra: cubeData.tetrahedra,
-  material: SoftBodyPresets.jelly,
+  selfContact: false, // convex solid: skip intra-body VT/EE while keeping inter-body collisions
+  material: { ...SoftBodyPresets.jelly, dampingRate: 0.12, strainDamping: 0.0015 },
 });
 world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
 
@@ -206,21 +229,28 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.710 ms** | **117.0 FPS** | **1.95×** | 0 |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.450 ms** | **137.9 FPS** | **2.30×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.475 ms** | **135.6 FPS** | **2.26×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.198 ms** | **166.9 FPS** | **2.78×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.228 ms** | **162.8 FPS** | **2.71×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.940 ms** | **212.8 FPS** | **3.55×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,640 / 81,513 | **3.117 ms** | **64.2 FPS** | **1.07×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 27,052 / 82,989 | **2.480 ms** | **80.6 FPS** | **1.34×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **7.448 ms** | **26.9 FPS** | **0.45×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **5.380 ms** | **37.2 FPS** | **0.62×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.743 ms** | **114.7 FPS** | **1.91×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.487 ms** | **134.5 FPS** | **2.24×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.488 ms** | **134.4 FPS** | **2.24×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.218 ms** | **164.2 FPS** | **2.74×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.155 ms** | **173.2 FPS** | **2.89×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.968 ms** | **206.5 FPS** | **3.44×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,484 / 81,135 | **2.695 ms** | **74.2 FPS** | **1.24×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,908 / 82,490 | **2.472 ms** | **80.9 FPS** | **1.35×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **7.183 ms** | **27.8 FPS** | **0.46×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **5.153 ms** | **38.8 FPS** | **0.65×** | 0 |
 
-- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`11.3 ms`** cold core compilation (`+3.5 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
-- **72,361-Vertex Barycentric GPU Skinning**: **`0.182 ms/frame`** with `normalMode: 'recompute'` vs. **`0.063 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**2.9× faster**).
-- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.83 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
-- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`31.1 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
+### Full Rendered Showcase Benchmarks (`npm run bench`, Three.js `WebGPURenderer` @ 1280×800)
+
+| Showcase | Sim Mesh | Visual Mesh / Bindings | Precision | Rendered Frame (p50 / p95) | Physics ms / substep | Effective 60 Hz Physics FPS | Real-Time Factor | Inverted Tets |
+| --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
+| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 1,358 v / 2,624 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.7 ms** (60 Hz vsync) | **1.607 ms** | **124.5 FPS** | **2.07×** | 0 |
+| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 16.7 ms** (60 Hz vsync) | **1.482 ms** | **135.0 FPS** | **2.25×** | 0 |
+
+- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`12.1 ms`** cold core compilation (`+12.6 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.5 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
+- **72,361-Vertex Barycentric GPU Skinning**: **`0.200 ms/frame`** with `normalMode: 'recompute'` vs. **`0.052 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.8× faster**).
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.80 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`31.82 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 

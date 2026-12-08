@@ -360,6 +360,8 @@ export class GpuSolverBackend {
   private uploadArenaSize = INITIAL_UPLOAD_ARENA_BYTES;
   private uploadArenaOffset = 0;
   private lastUploadEncoder: GPUCommandEncoder | null = null;
+  private stepUniformsSynced = false;
+  private readonly lastStepUniformKey = new Float64Array(24);
   private retiredBuffers: GPUBuffer[] = [];
 
   // Reusable non-blocking 16-byte overflow monitor staging buffer (at most 1 in flight)
@@ -511,21 +513,13 @@ export class GpuSolverBackend {
     const aligned = (byteLength + 15) & ~15;
     if (encoder !== this.lastUploadEncoder) {
       this.lastUploadEncoder = encoder;
-      if (this.uploadArenaOffset + aligned > this.uploadArenaSize) {
-        if (aligned > this.uploadArenaSize) {
-          let nextSize = this.uploadArenaSize * 2;
-          while (nextSize < aligned * 2) nextSize *= 2;
-          this.retireBuffer(this.uploadArena);
-          this.uploadArenaSize = nextSize;
-          this.uploadArena = this.device.createBuffer({
-            label: 'nedo-upload-arena',
-            size: this.uploadArenaSize,
-            usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-          });
-        }
+      // Wrap to 0 at new-encoder boundary once past halfway (or if this copy doesn't fit) so
+      // sequential encoders ping-pong in fixed GPU memory without ever crossing the end mid-encoder.
+      if (this.uploadArenaOffset >= (this.uploadArenaSize >>> 1) || this.uploadArenaOffset + aligned > this.uploadArenaSize) {
         this.uploadArenaOffset = 0;
       }
-    } else if (this.uploadArenaOffset + aligned > this.uploadArenaSize) {
+    }
+    if (this.uploadArenaOffset + aligned > this.uploadArenaSize) {
       let nextSize = this.uploadArenaSize * 2;
       while (nextSize < aligned * 2) nextSize *= 2;
       this.retireBuffer(this.uploadArena);
@@ -627,6 +621,7 @@ export class GpuSolverBackend {
     survivingBodies?: SurvivingBodyCopy[],
     survivingGroups?: SurvivingGroupCopy[],
   ): void {
+    this.stepUniformsSynced = false;
     const oldRes = this.res;
     const maxCap = this.getMaxPairCapacity();
     vtCap = Math.max(1, Math.min(vtCap, maxCap));
@@ -1416,6 +1411,7 @@ export class GpuSolverBackend {
         r.bgDatEe = bg(sp.pDatEe, [r.uDatPair, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.fractionsU32]);
       }
       this.hasInitialSnapshot = false;
+      this.stepUniformsSynced = false;
     }
     return { vtCapacity: r.vtCap, eeCapacity: r.eeCap };
   }
@@ -1427,115 +1423,171 @@ export class GpuSolverBackend {
     const f = this._f32Scratch;
     const u = this._u32Scratch;
     const [gx, gy, gz] = cfg.gravity;
-    const gMag = Math.hypot(gx, gy, gz);
 
-    // uPredict (48 B)
-    f[0] = cfg.dt;
-    f[1] = 1.0 / cfg.dt;
-    f[2] = gx;
-    f[3] = gy;
-    f[4] = gz;
-    f[5] = gMag;
-    u[6] = cfg.initMode;
-    u[7] = r.numVerts;
-    u[8] = cfg.dat ? 1 : 0;
-    u[9] = 0; u[10] = 0; u[11] = 0;
-    this.stageCopy(encoder, r.uPredict, 0, u, 48);
+    // Fast skip when step uniforms haven't changed since last upload (saves ~18 queue.writeBuffer + copyBufferToBuffer calls/substep!)
+    const k = this.lastStepUniformKey;
+    const keyUnchanged =
+      this.stepUniformsSynced &&
+      k[0] === cfg.dt &&
+      k[1] === gx &&
+      k[2] === gy &&
+      k[3] === gz &&
+      k[4] === cfg.initMode &&
+      k[5] === (cfg.dat ? 1 : 0) &&
+      k[6] === cfg.datGamma &&
+      k[7] === (cfg.tetInversionGuard ? 1 : 0) &&
+      k[8] === cfg.tetMinJacobian &&
+      k[9] === (cfg.selfContact ? 1 : 0) &&
+      k[10] === (cfg.refreshMode === 'dat-exact' ? 1 : 0) &&
+      k[11] === cfg.queryRadius &&
+      k[12] === cfg.clothContactRadius &&
+      k[13] === cfg.clothContactStiffness &&
+      k[14] === cfg.bodyContactRadius &&
+      k[15] === cfg.bodyContactStiffness &&
+      k[16] === cfg.frictionEps &&
+      k[17] === cfg.edgeEps &&
+      k[18] === cfg.numAnalyticColliders &&
+      k[19] === cfg.numSprings &&
+      k[20] === cfg.numStitches &&
+      k[21] === r.vtCap &&
+      k[22] === r.eeCap;
 
-    // uClothStretch (16 B): numFaces, invDt, 0, 0
-    if (r.numClothFaces > 0) {
-      u[0] = r.numClothFaces; f[1] = 1.0 / cfg.dt; u[2] = 0; u[3] = 0;
-      this.stageCopy(encoder, r.uClothStretch, 0, u, 16);
-    }
+    if (!keyUnchanged) {
+      k[0] = cfg.dt;
+      k[1] = gx;
+      k[2] = gy;
+      k[3] = gz;
+      k[4] = cfg.initMode;
+      k[5] = cfg.dat ? 1 : 0;
+      k[6] = cfg.datGamma;
+      k[7] = cfg.tetInversionGuard ? 1 : 0;
+      k[8] = cfg.tetMinJacobian;
+      k[9] = cfg.selfContact ? 1 : 0;
+      k[10] = cfg.refreshMode === 'dat-exact' ? 1 : 0;
+      k[11] = cfg.queryRadius;
+      k[12] = cfg.clothContactRadius;
+      k[13] = cfg.clothContactStiffness;
+      k[14] = cfg.bodyContactRadius;
+      k[15] = cfg.bodyContactStiffness;
+      k[16] = cfg.frictionEps;
+      k[17] = cfg.edgeEps;
+      k[18] = cfg.numAnalyticColliders;
+      k[19] = cfg.numSprings;
+      k[20] = cfg.numStitches;
+      k[21] = r.vtCap;
+      k[22] = r.eeCap;
+      this.stepUniformsSynced = true;
 
-    // uTet (16 B): numTets, invDt, inversionGuard, barrierJ
-    if (r.numTets > 0) {
-      const barrierJ = Math.max(cfg.tetMinJacobian * 2.5, 0.15);
-      u[0] = r.numTets;
+      const gMag = Math.hypot(gx, gy, gz);
+
+      // uPredict (48 B)
+      f[0] = cfg.dt;
       f[1] = 1.0 / cfg.dt;
-      u[2] = cfg.tetInversionGuard ? 1 : 0;
-      f[3] = barrierJ;
-      this.stageCopy(encoder, r.uTet, 0, u, 16);
+      f[2] = gx;
+      f[3] = gy;
+      f[4] = gz;
+      f[5] = gMag;
+      u[6] = cfg.initMode;
+      u[7] = r.numVerts;
+      u[8] = cfg.dat ? 1 : 0;
+      u[9] = 0; u[10] = 0; u[11] = 0;
+      this.stageCopy(encoder, r.uPredict, 0, u, 48);
 
-      // uDatTet (16 B): numTets, gamma, minJacobian, 0
-      u[0] = r.numTets;
-      f[1] = cfg.datGamma;
-      f[2] = cfg.tetMinJacobian;
+      // uClothStretch (16 B): numFaces, invDt, 0, 0
+      if (r.numClothFaces > 0) {
+        u[0] = r.numClothFaces; f[1] = 1.0 / cfg.dt; u[2] = 0; u[3] = 0;
+        this.stageCopy(encoder, r.uClothStretch, 0, u, 16);
+      }
+
+      // uTet (16 B): numTets, invDt, inversionGuard, barrierJ
+      if (r.numTets > 0) {
+        const barrierJ = Math.max(cfg.tetMinJacobian * 2.5, 0.15);
+        u[0] = r.numTets;
+        f[1] = 1.0 / cfg.dt;
+        u[2] = cfg.tetInversionGuard ? 1 : 0;
+        f[3] = barrierJ;
+        this.stageCopy(encoder, r.uTet, 0, u, 16);
+
+        // uDatTet (16 B): numTets, gamma, minJacobian, 0
+        u[0] = r.numTets;
+        f[1] = cfg.datGamma;
+        f[2] = cfg.tetMinJacobian;
+        u[3] = 0;
+        this.stageCopy(encoder, r.uDatTet, 0, u, 16);
+      }
+
+      // uVertexBase (48 B)
+      f[0] = 1.0 / (cfg.dt * cfg.dt);
+      f[1] = gx;
+      f[2] = gy;
+      f[3] = gz;
+      f[4] = cfg.bodyContactRadius;
+      f[5] = cfg.bodyContactStiffness;
+      f[6] = cfg.frictionEps * cfg.dt;
+      u[7] = r.numVerts;
+      u[8] = cfg.numAnalyticColliders;
+      u[9] = 0; u[10] = 0; u[11] = 0;
+      this.stageCopy(encoder, r.uVertexBase, 0, u, 48);
+
+      // uConstraints (16 B): numSprings, numStitches, invDt, pad
+      u[0] = cfg.numSprings;
+      u[1] = cfg.numStitches;
+      f[2] = 1.0 / cfg.dt;
       u[3] = 0;
-      this.stageCopy(encoder, r.uDatTet, 0, u, 16);
+      this.stageCopy(encoder, r.uConstraints, 0, u, 16);
+
+      // uContactEval (32 B)
+      f[0] = cfg.clothContactRadius;
+      f[1] = cfg.selfContact ? cfg.clothContactStiffness : 0.0;
+      f[2] = cfg.frictionEps * cfg.dt;
+      f[3] = cfg.edgeEps;
+      u[4] = r.vtCap;
+      u[5] = r.eeCap;
+      u[6] = 0; u[7] = 0;
+      this.stageCopy(encoder, r.uContactEval, 0, u, 32);
+
+      // uHashFace & uHashEdge (32 B each)
+      u[0] = r.numSurfFaces; u[1] = 0; f[2] = cfg.queryRadius; u[3] = r.hashCells;
+      u[4] = r.hashMaskXY; u[5] = r.hashShiftY; u[6] = r.hashShiftZ; u[7] = r.hashModZ;
+      this.stageCopy(encoder, r.uHashFace, 0, u, 32);
+      u[0] = r.numSurfEdges; u[1] = 1; f[2] = cfg.queryRadius; u[3] = r.hashCells;
+      this.stageCopy(encoder, r.uHashEdge, 0, u, 32);
+
+      // uQueryVt & uQueryEe (48 B each)
+      u[0] = r.numVerts; u[1] = r.numSurfFaces; f[2] = cfg.queryRadius; u[3] = r.vtCap;
+      u[4] = r.hashCells; u[5] = r.hashMaskXY; u[6] = r.hashShiftY; u[7] = r.hashShiftZ;
+      u[8] = r.hashModZ; u[9] = 0; u[10] = 0; u[11] = 0;
+      this.stageCopy(encoder, r.uQueryVt, 0, u, 48);
+      u[0] = r.numSurfEdges; f[1] = cfg.queryRadius; f[2] = cfg.edgeEps; u[3] = r.eeCap;
+      u[4] = r.hashCells; u[5] = r.hashMaskXY; u[6] = r.hashShiftY; u[7] = r.hashShiftZ;
+      u[8] = r.hashModZ; u[9] = r.hashCells + 2; u[10] = 0; u[11] = 0;
+      this.stageCopy(encoder, r.uQueryEe, 0, u, 48);
+
+      // uDatInit (16 B)
+      u[0] = r.numVerts; u[1] = cfg.numAnalyticColliders; f[2] = cfg.datGamma; f[3] = cfg.bodyContactRadius;
+      this.stageCopy(encoder, r.uDatInit, 0, u, 16);
+
+      // uDatPair (16 B)
+      f[0] = cfg.datGamma; u[1] = r.vtCap; u[2] = r.eeCap; u[3] = 0;
+      this.stageCopy(encoder, r.uDatPair, 0, u, 16);
+
+      // uDatCommitIter & uDatCommitInit (16 B)
+      const hasSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
+      const useExactBudget = hasSelf && cfg.refreshMode === 'dat-exact';
+      const budgetR = useExactBudget ? 0.5 * cfg.datGamma * cfg.queryRadius : 0.0;
+      const refreshR = budgetR * (1.0 - 1e-6);
+      u[0] = r.numVerts; f[1] = budgetR; f[2] = refreshR; u[3] = 1;
+      this.stageCopy(encoder, r.uDatCommitIter, 0, u, 16);
+      u[3] = 0;
+      this.stageCopy(encoder, r.uDatCommitInit, 0, u, 16);
+
+      // uIndirectForce & uIndirectCond (32 B)
+      u[0] = r.numVerts; u[1] = r.numSurfFaces; u[2] = r.numSurfEdges;
+      u[3] = r.vtCap; u[4] = r.eeCap; u[5] = 1; u[6] = r.hashCells; u[7] = r.smallScan ? 1 : 0;
+      this.stageCopy(encoder, r.uIndirectForce, 0, u, 32);
+      u[5] = 0;
+      this.stageCopy(encoder, r.uIndirectCond, 0, u, 32);
     }
-
-    // uVertexBase (48 B)
-    f[0] = 1.0 / (cfg.dt * cfg.dt);
-    f[1] = gx;
-    f[2] = gy;
-    f[3] = gz;
-    f[4] = cfg.bodyContactRadius;
-    f[5] = cfg.bodyContactStiffness;
-    f[6] = cfg.frictionEps * cfg.dt;
-    u[7] = r.numVerts;
-    u[8] = cfg.numAnalyticColliders;
-    u[9] = 0; u[10] = 0; u[11] = 0;
-    this.stageCopy(encoder, r.uVertexBase, 0, u, 48);
-
-    // uConstraints (16 B): numSprings, numStitches, invDt, pad
-    u[0] = cfg.numSprings;
-    u[1] = cfg.numStitches;
-    f[2] = 1.0 / cfg.dt;
-    u[3] = 0;
-    this.stageCopy(encoder, r.uConstraints, 0, u, 16);
-
-    // uContactEval (32 B)
-    f[0] = cfg.clothContactRadius;
-    f[1] = cfg.selfContact ? cfg.clothContactStiffness : 0.0;
-    f[2] = cfg.frictionEps * cfg.dt;
-    f[3] = cfg.edgeEps;
-    u[4] = r.vtCap;
-    u[5] = r.eeCap;
-    u[6] = 0; u[7] = 0;
-    this.stageCopy(encoder, r.uContactEval, 0, u, 32);
-
-    // uHashFace & uHashEdge (32 B each)
-    u[0] = r.numSurfFaces; u[1] = 0; f[2] = cfg.queryRadius; u[3] = r.hashCells;
-    u[4] = r.hashMaskXY; u[5] = r.hashShiftY; u[6] = r.hashShiftZ; u[7] = r.hashModZ;
-    this.stageCopy(encoder, r.uHashFace, 0, u, 32);
-    u[0] = r.numSurfEdges; u[1] = 1; f[2] = cfg.queryRadius; u[3] = r.hashCells;
-    this.stageCopy(encoder, r.uHashEdge, 0, u, 32);
-
-    // uQueryVt & uQueryEe (48 B each)
-    u[0] = r.numVerts; u[1] = r.numSurfFaces; f[2] = cfg.queryRadius; u[3] = r.vtCap;
-    u[4] = r.hashCells; u[5] = r.hashMaskXY; u[6] = r.hashShiftY; u[7] = r.hashShiftZ;
-    u[8] = r.hashModZ; u[9] = 0; u[10] = 0; u[11] = 0;
-    this.stageCopy(encoder, r.uQueryVt, 0, u, 48);
-    u[0] = r.numSurfEdges; f[1] = cfg.queryRadius; f[2] = cfg.edgeEps; u[3] = r.eeCap;
-    u[4] = r.hashCells; u[5] = r.hashMaskXY; u[6] = r.hashShiftY; u[7] = r.hashShiftZ;
-    u[8] = r.hashModZ; u[9] = r.hashCells + 2; u[10] = 0; u[11] = 0;
-    this.stageCopy(encoder, r.uQueryEe, 0, u, 48);
-
-    // uDatInit (16 B)
-    u[0] = r.numVerts; u[1] = cfg.numAnalyticColliders; f[2] = cfg.datGamma; f[3] = cfg.bodyContactRadius;
-    this.stageCopy(encoder, r.uDatInit, 0, u, 16);
-
-    // uDatPair (16 B)
-    f[0] = cfg.datGamma; u[1] = r.vtCap; u[2] = r.eeCap; u[3] = 0;
-    this.stageCopy(encoder, r.uDatPair, 0, u, 16);
-
-    // uDatCommitIter & uDatCommitInit (16 B)
-    const hasSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
-    const useExactBudget = hasSelf && cfg.refreshMode === 'dat-exact';
-    const budgetR = useExactBudget ? 0.5 * cfg.datGamma * cfg.queryRadius : 0.0;
-    const refreshR = budgetR * (1.0 - 1e-6);
-    u[0] = r.numVerts; f[1] = budgetR; f[2] = refreshR; u[3] = 1;
-    this.stageCopy(encoder, r.uDatCommitIter, 0, u, 16);
-    u[3] = 0;
-    this.stageCopy(encoder, r.uDatCommitInit, 0, u, 16);
-
-    // uIndirectForce & uIndirectCond (32 B)
-    u[0] = r.numVerts; u[1] = r.numSurfFaces; u[2] = r.numSurfEdges;
-    u[3] = r.vtCap; u[4] = r.eeCap; u[5] = 1; u[6] = r.hashCells; u[7] = r.smallScan ? 1 : 0;
-    this.stageCopy(encoder, r.uIndirectForce, 0, u, 32);
-    u[5] = 0;
-    this.stageCopy(encoder, r.uIndirectCond, 0, u, 32);
 
     // TriMesh collider uniforms (zero-alloc scratch, staged in command order)
     const tf = this._tmUniformF32;

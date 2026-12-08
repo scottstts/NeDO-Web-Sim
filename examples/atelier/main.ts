@@ -280,6 +280,7 @@ async function main(): Promise<void> {
     });
     forcesActive = false;
     studio.turntable.rotation.y = 0;
+    needsVisualSync = true;
   }
 
   // ── Grab picking ──
@@ -553,6 +554,7 @@ async function main(): Promise<void> {
   let lastSnapshot = 0;
   let breathPrevX = 0;
   let breathPrevY = 0;
+  let needsVisualSync = true;
   const wallT0 = prev;
   const stats0 = world.getStats();
 
@@ -574,35 +576,24 @@ async function main(): Promise<void> {
       stepsToRun = n;
     }
 
-    if (device) {
-      // Encode all substeps + visual mesh sync into ONE GPUCommandEncoder and 1 queue.submit() per frame.
-      const enc = device.createCommandEncoder({ label: 'atelier-frame' });
+    if (stepsToRun > 0 || needsVisualSync) {
+      needsVisualSync = false;
       if (stepsToRun > 0) {
         const tEnd = sceneTime + stepsToRun * FIXED_DT;
         updateWind(tEnd);
         if (Math.abs(turnSpeed) < 1e-6) {
+          // Stationary turntable: world.step(n) batches all substeps into ONE single GPU compute pass.
           sceneTime = tEnd;
-          world.encodeStep(enc, stepsToRun);
+          world.step(stepsToRun);
         } else {
+          // Turning turntable: submit each kinematic substep immediately so the GPU pipelines
+          // substep s while CPU poses the 41 colliders for substep s+1.
           for (let s = 0; s < stepsToRun; s++) {
             sceneTime += FIXED_DT;
             turnAngle += turnSpeed * FIXED_DT;
             poseColliders(turnAngle);
-            world.encodeStep(enc, 1);
+            world.step(1);
           }
-        }
-      }
-      for (const b of bindings) b.update(enc);
-      device.queue.submit([enc.finish()]);
-    } else {
-      if (stepsToRun > 0) {
-        const tEnd = sceneTime + stepsToRun * FIXED_DT;
-        updateWind(tEnd);
-        for (let s = 0; s < stepsToRun; s++) {
-          sceneTime += FIXED_DT;
-          turnAngle += turnSpeed * FIXED_DT;
-          poseColliders(turnAngle);
-          world.step(1);
         }
       }
       for (const b of bindings) b.update();
