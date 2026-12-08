@@ -1,0 +1,292 @@
+{
+  "format": "NEDW",
+  "version": 2,
+  "kind": "rigid",
+  "license": "Apache-2.0",
+  "upstream": {
+    "repository": "https://github.com/newton-physics/newton-neural/pull/8",
+    "commit": "64911417bcb9b3fcd5105087c52ba47da4ac3733",
+    "sourcePath": "newton_neural/_src/nedo/weights/nedo_rigid.pt",
+    "sourceSha256": "1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be"
+  },
+  "network": {
+    "modelKind": "rigid",
+    "inputSize": 42,
+    "width": 192,
+    "depth": 1,
+    "vectorSize": 6,
+    "scaleSize": 2,
+    "historyWindow": 3,
+    "scaleResponse": "log_reciprocal",
+    "initialScale": 0.0001,
+    "initialRotationalScale": 0.0001,
+    "scaleCarryRatio": 100000000.0,
+    "paramCount": 455048,
+    "layerNormEps": 1e-05
+  },
+  "artifacts": {
+    "fp32": {
+      "file": "nedo-rigid-pr8.fp32.nedw",
+      "byteLength": 1820256,
+      "sha256": "e7608610bdf80dfa95b05abaae7ca88761f9c720d1fa1523c344de4e86648538",
+      "payloadCrc32": 3399061994
+    },
+    "fp16": {
+      "file": "nedo-rigid-pr8.fp16.nedw",
+      "byteLength": 910160,
+      "sha256": "4513b83d66a18a214e61fc77bc82e6925725134870c7894517dcf101aefaba91",
+      "payloadCrc32": 748161579
+    }
+  },
+  "tensors": [
+    {
+      "name": "input_encoder.0.weight",
+      "shape": [
+        192,
+        42
+      ],
+      "numel": 8064,
+      "elementOffset": 0,
+      "fp32ByteOffset": 64,
+      "fp16ByteOffset": 64
+    },
+    {
+      "name": "input_encoder.0.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 8064,
+      "fp32ByteOffset": 32320,
+      "fp16ByteOffset": 16192
+    },
+    {
+      "name": "input_encoder.2.weight",
+      "shape": [
+        192,
+        192
+      ],
+      "numel": 36864,
+      "elementOffset": 8256,
+      "fp32ByteOffset": 33088,
+      "fp16ByteOffset": 16576
+    },
+    {
+      "name": "input_encoder.2.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 45120,
+      "fp32ByteOffset": 180544,
+      "fp16ByteOffset": 90304
+    },
+    {
+      "name": "blocks.0.norm1.weight",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 45312,
+      "fp32ByteOffset": 181312,
+      "fp16ByteOffset": 90688
+    },
+    {
+      "name": "blocks.0.norm1.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 45504,
+      "fp32ByteOffset": 182080,
+      "fp16ByteOffset": 91072
+    },
+    {
+      "name": "blocks.0.projection.weight",
+      "shape": [
+        192,
+        192
+      ],
+      "numel": 36864,
+      "elementOffset": 45696,
+      "fp32ByteOffset": 182848,
+      "fp16ByteOffset": 91456
+    },
+    {
+      "name": "blocks.0.projection.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 82560,
+      "fp32ByteOffset": 330304,
+      "fp16ByteOffset": 165184
+    },
+    {
+      "name": "blocks.0.norm2.weight",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 82752,
+      "fp32ByteOffset": 331072,
+      "fp16ByteOffset": 165568
+    },
+    {
+      "name": "blocks.0.norm2.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 82944,
+      "fp32ByteOffset": 331840,
+      "fp16ByteOffset": 165952
+    },
+    {
+      "name": "blocks.0.mlp.0.weight",
+      "shape": [
+        768,
+        192
+      ],
+      "numel": 147456,
+      "elementOffset": 83136,
+      "fp32ByteOffset": 332608,
+      "fp16ByteOffset": 166336
+    },
+    {
+      "name": "blocks.0.mlp.0.bias",
+      "shape": [
+        768
+      ],
+      "numel": 768,
+      "elementOffset": 230592,
+      "fp32ByteOffset": 922432,
+      "fp16ByteOffset": 461248
+    },
+    {
+      "name": "blocks.0.mlp.2.weight",
+      "shape": [
+        192,
+        768
+      ],
+      "numel": 147456,
+      "elementOffset": 231360,
+      "fp32ByteOffset": 925504,
+      "fp16ByteOffset": 462784
+    },
+    {
+      "name": "blocks.0.mlp.2.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 378816,
+      "fp32ByteOffset": 1515328,
+      "fp16ByteOffset": 757696
+    },
+    {
+      "name": "output_norm.weight",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 379008,
+      "fp32ByteOffset": 1516096,
+      "fp16ByteOffset": 758080
+    },
+    {
+      "name": "output_norm.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 379200,
+      "fp32ByteOffset": 1516864,
+      "fp16ByteOffset": 758464
+    },
+    {
+      "name": "direction_head.0.weight",
+      "shape": [
+        192,
+        192
+      ],
+      "numel": 36864,
+      "elementOffset": 379392,
+      "fp32ByteOffset": 1517632,
+      "fp16ByteOffset": 758848
+    },
+    {
+      "name": "direction_head.0.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 416256,
+      "fp32ByteOffset": 1665088,
+      "fp16ByteOffset": 832576
+    },
+    {
+      "name": "direction_head.2.weight",
+      "shape": [
+        6,
+        192
+      ],
+      "numel": 1152,
+      "elementOffset": 416448,
+      "fp32ByteOffset": 1665856,
+      "fp16ByteOffset": 832960
+    },
+    {
+      "name": "direction_head.2.bias",
+      "shape": [
+        6
+      ],
+      "numel": 6,
+      "elementOffset": 417600,
+      "fp32ByteOffset": 1670464,
+      "fp16ByteOffset": 835264
+    },
+    {
+      "name": "scale_head.0.weight",
+      "shape": [
+        192,
+        192
+      ],
+      "numel": 36864,
+      "elementOffset": 417606,
+      "fp32ByteOffset": 1670488,
+      "fp16ByteOffset": 835276
+    },
+    {
+      "name": "scale_head.0.bias",
+      "shape": [
+        192
+      ],
+      "numel": 192,
+      "elementOffset": 454470,
+      "fp32ByteOffset": 1817944,
+      "fp16ByteOffset": 909004
+    },
+    {
+      "name": "scale_head.2.weight",
+      "shape": [
+        2,
+        192
+      ],
+      "numel": 384,
+      "elementOffset": 454662,
+      "fp32ByteOffset": 1818712,
+      "fp16ByteOffset": 909388
+    },
+    {
+      "name": "scale_head.2.bias",
+      "shape": [
+        2
+      ],
+      "numel": 2,
+      "elementOffset": 455046,
+      "fp32ByteOffset": 1820248,
+      "fp16ByteOffset": 910156
+    }
+  ]
+}

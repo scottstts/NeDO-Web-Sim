@@ -9,7 +9,16 @@ This product includes software algorithms and pretrained weights derived from:
    Checkpoint: checkpoints/2026-12-05.pt (SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f)
    License: Apache License, Version 2.0
 
-2. Newton Physics Engine (Divide and Truncate / DAT & separating-plane collision utilities)
+2. Newton Physics Engine (Divide and Truncate / DAT, separating-plane collision utilities,
+   and VBD rigid-body/joint penalty formulations)
    Copyright (c) 2025-2026 The Newton Developers
    Source: https://github.com/newton-physics/newton
+   License: Apache License, Version 2.0
+
+3. Newton Neural — SolverNeDO & NeDORigid / NeDODeformable Pretrained Weights
+   Copyright (c) 2026 The Newton Developers
+   Source: https://github.com/newton-physics/newton-neural/pull/8 (commit 64911417bcb9b3fcd5105087c52ba47da4ac3733)
+   Checkpoints:
+     - nedo_rigid.pt (SHA-256: 1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be)
+     - nedo_deformable.pt (SHA-256: 11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005)
    License: Apache License, Version 2.0
