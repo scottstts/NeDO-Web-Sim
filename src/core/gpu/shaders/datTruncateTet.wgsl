@@ -60,6 +60,13 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let jMin = params.minJacobian;
 
+  // Never deadlock an already-compressed or inverted tet: when k0 <= jMin + 1e-4, let Stable
+  // Neo-Hookean + the C^1 soft Jacobian barrier in energyTet.wgsl pop vertices freely back toward
+  // J = +1 instead of having neighboring compressed tets mutually veto recovery with tSafe = 0.0.
+  if (k0 <= jMin + 1e-4) {
+    return;
+  }
+
   // Cubic Bernstein / Bézier control points on [0, 1]
   let bz0 = k0;
   let bz1 = k0 + k1 * (1.0 / 3.0);
@@ -107,43 +114,24 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var tSafe = 1.0;
 
-  if (k0 > jMin) {
-    // Valid starting state: find the earliest crossing J(s) == jMin across monotone intervals
-    for (var m = 0u; m + 1u < nPts; m = m + 1u) {
-      let u0 = pts[m];
-      let u1 = pts[m + 1u];
-      let v1 = eval_cubic(k0, k1, k2, k3, u1);
-      if (v1 < jMin) {
-        var lo = u0;
-        var hi = u1;
-        for (var it = 0u; it < 12u; it = it + 1u) {
-          let mid = 0.5 * (lo + hi);
-          if (eval_cubic(k0, k1, k2, k3, mid) >= jMin) {
-            lo = mid;
-          } else {
-            hi = mid;
-          }
+  // Valid starting state (k0 > jMin + 1e-4): find the earliest crossing J(s) == jMin across monotone intervals.
+  for (var m = 0u; m + 1u < nPts; m = m + 1u) {
+    let u0 = pts[m];
+    let u1 = pts[m + 1u];
+    let v1 = eval_cubic(k0, k1, k2, k3, u1);
+    if (v1 < jMin) {
+      var lo = u0;
+      var hi = u1;
+      for (var it = 0u; it < 12u; it = it + 1u) {
+        let mid = 0.5 * (lo + hi);
+        if (eval_cubic(k0, k1, k2, k3, mid) >= jMin) {
+          lo = mid;
+        } else {
+          hi = mid;
         }
-        tSafe = clamp(lo * params.gamma, 0.0, 1.0);
-        break;
       }
-    }
-  } else {
-    // Already compressed/inverted below jMin: allow recovery toward higher J, block deeper inversion
-    var bestT = 0.0;
-    var bestJ = k0;
-    for (var m = 1u; m < nPts; m = m + 1u) {
-      let u = pts[m];
-      let val = eval_cubic(k0, k1, k2, k3, u);
-      if (val > bestJ) {
-        bestJ = val;
-        bestT = u;
-      }
-    }
-    if (bestJ <= k0 + 1e-7) {
-      tSafe = 0.0;
-    } else if (bz3 < bestJ) {
-      tSafe = clamp(bestT, 0.0, 1.0);
+      tSafe = clamp(lo * params.gamma, 0.0, 1.0);
+      break;
     }
   }
 

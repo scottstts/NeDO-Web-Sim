@@ -137,8 +137,8 @@ async function main(): Promise<void> {
     contact: {
       dat: true,
       selfContact: true,
-      queryRadius: 0.008,
-      refreshMode: 'substep',
+      queryRadius: 0.012,
+      refreshMode: 'dat-exact',
       tetInversionGuard: true,
     },
     sleeping: {

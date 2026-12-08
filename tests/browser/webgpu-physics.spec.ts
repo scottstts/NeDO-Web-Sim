@@ -384,4 +384,64 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
     expect(res.maxIntersections).toBe(0);
     expect(res.finalIntersections).toBe(0);
   });
+
+  test('Tet-DAT inversion guard never deadlocks an inverted dent and recovers cleanly to J ~ 1', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        precision: 'fp32',
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        gravity: [0, 0, 0],
+        contact: { dat: true, selfContact: false, tetInversionGuard: true },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const sphere = Nedo.createTetSphere({ radius: 0.08, resolution: 4, center: [0, 0.2, 0] });
+      const body = world.addSoftBody({
+        positions: sphere.positions,
+        tetrahedra: sphere.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.jelly, dampingRate: 0.12, strainDamping: 0.0012 },
+      });
+
+      // Push one surface vertex deeply inward (inverting its incident tets!) to verify zero deadlock
+      let outerV = 0, bestR = -1;
+      for (let i = 0; i < sphere.vertexCount; i++) {
+        const r = Math.hypot(sphere.positions[i * 3], sphere.positions[i * 3 + 1] - 0.2, sphere.positions[i * 3 + 2]);
+        if (r > bestR) { bestR = r; outerV = i; }
+      }
+      const dented = new Float32Array(sphere.positions);
+      dented[outerV * 3] = 0;
+      dented[outerV * 3 + 1] = 0.2;
+      dented[outerV * 3 + 2] = 0;
+      body.reset(dented);
+
+      const diagStart = await world.readDiagnostics();
+      world.step(240); // 0.8s recovery
+      const diagEnd = await world.readDiagnostics();
+      const endPos = await body.readPositions();
+      const endR = Math.hypot(endPos[outerV * 3], endPos[outerV * 3 + 1] - 0.2, endPos[outerV * 3 + 2]);
+
+      world.dispose();
+      return {
+        gpuErrors,
+        startInverted: diagStart.invertedTetCount,
+        endInverted: diagEnd.invertedTetCount,
+        nanDetected: diagEnd.nanDetected,
+        bestR,
+        endR,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.startInverted).toBeGreaterThan(0);
+    expect(res.endInverted).toBe(0);
+    // Vertex must pop back out to > 90% of its rest radius (not stuck dented inward!)
+    expect(res.endR).toBeGreaterThan(res.bestR * 0.9);
+  });
 });
