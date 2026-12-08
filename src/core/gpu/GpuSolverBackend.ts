@@ -725,28 +725,41 @@ export class GpuSolverBackend {
     const surfFaces = mkData('surfFaces', data.surfFaces.length ? data.surfFaces : new Uint32Array(4));
     const surfEdges = mkData('surfEdges', data.surfEdges.length ? data.surfEdges : new Uint32Array(2));
 
-    const surfTriFlat = new Uint32Array(data.numSurfFaces * 3);
-    for (let f = 0; f < data.numSurfFaces; f++) {
-      surfTriFlat[f * 3] = data.surfFaces[f * 4];
-      surfTriFlat[f * 3 + 1] = data.surfFaces[f * 4 + 1];
-      surfTriFlat[f * 3 + 2] = data.surfFaces[f * 4 + 2];
+    let vtFilterRowPtr: GPUBuffer;
+    let vtFilterColIdx: GPUBuffer;
+    let eeFilterRowPtr: GPUBuffer;
+    let eeFilterColIdx: GPUBuffer;
+    if (data.filterRings <= 1) {
+      // Shared-vertex pairs are already excluded directly in query_vt / query_ee register checks,
+      // so empty CSR rows skip the BFS build and make is_filtered() a 0-iteration no-op!
+      vtFilterRowPtr = mkData('vtFilterRowPtr', new Uint32Array(data.numVerts + 1));
+      vtFilterColIdx = mkData('vtFilterColIdx', new Uint32Array(1));
+      eeFilterRowPtr = mkData('eeFilterRowPtr', new Uint32Array(data.numSurfEdges + 1));
+      eeFilterColIdx = mkData('eeFilterColIdx', new Uint32Array(1));
+    } else {
+      const surfTriFlat = new Uint32Array(data.numSurfFaces * 3);
+      for (let f = 0; f < data.numSurfFaces; f++) {
+        surfTriFlat[f * 3] = data.surfFaces[f * 4];
+        surfTriFlat[f * 3 + 1] = data.surfFaces[f * 4 + 1];
+        surfTriFlat[f * 3 + 2] = data.surfFaces[f * 4 + 2];
+      }
+      const filters = buildContactExclusionFilters(
+        surfTriFlat,
+        data.surfEdges,
+        data.numVerts,
+        data.filterRings,
+      );
+      vtFilterRowPtr = mkData('vtFilterRowPtr', filters.vtExcluded.rowPtr);
+      vtFilterColIdx = mkData(
+        'vtFilterColIdx',
+        filters.vtExcluded.colIndices.length ? filters.vtExcluded.colIndices : new Uint32Array(1),
+      );
+      eeFilterRowPtr = mkData('eeFilterRowPtr', filters.eeExcluded.rowPtr);
+      eeFilterColIdx = mkData(
+        'eeFilterColIdx',
+        filters.eeExcluded.colIndices.length ? filters.eeExcluded.colIndices : new Uint32Array(1),
+      );
     }
-    const filters = buildContactExclusionFilters(
-      surfTriFlat,
-      data.surfEdges,
-      data.numVerts,
-      data.filterRings,
-    );
-    const vtFilterRowPtr = mkData('vtFilterRowPtr', filters.vtExcluded.rowPtr);
-    const vtFilterColIdx = mkData(
-      'vtFilterColIdx',
-      filters.vtExcluded.colIndices.length ? filters.vtExcluded.colIndices : new Uint32Array(1),
-    );
-    const eeFilterRowPtr = mkData('eeFilterRowPtr', filters.eeExcluded.rowPtr);
-    const eeFilterColIdx = mkData(
-      'eeFilterColIdx',
-      filters.eeExcluded.colIndices.length ? filters.eeExcluded.colIndices : new Uint32Array(1),
-    );
 
     // Adaptive spatial hash buffers (small 16x16x7=2048 1-pass scan vs large 32x32x31=32768 3-level scan)
     // Unified [face | edge] histogram/offset buffers halve scan & clear dispatches.

@@ -240,7 +240,12 @@ export interface ContactOptions {
   frictionEps?: number;
   /** Edge-edge closest-point degeneracy epsilon. Default: 1e-5. */
   edgeEps?: number;
-  /** Topological exclusion ring radius (default 2: excludes 2-ring neighborhood). */
+  /**
+   * Topological contact exclusion ring radius.
+   * Default: `1` (excludes only pairs that share a vertex, giving full DAT anti-penetration
+   * protection across sharp folds and welded seams). Increase to `2` only for ultra-dense meshes
+   * whose triangle altitude is smaller than `clothContactRadius`.
+   */
   filterRings?: number;
   /** Initial VT pair buffer capacity (auto-grows on overflow). Default: 65536. */
   vtPairCapacity?: number;

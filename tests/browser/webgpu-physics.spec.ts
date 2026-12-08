@@ -305,4 +305,83 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
     expect(res.activeVt).toBeGreaterThan(0);
     expect(res.clothComY).toBeGreaterThan(0.15);
   });
+
+  test('sharp cloth fold & aggressive corner drag stay 100% self-intersection-free with default filterRings=1', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const res = await page.evaluate(async () => {
+      const { Nedo, NedoTesting } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        precision: 'fp32',
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.015,
+          clothContactRadius: 0.004,
+          clothContactStiffness: 1500,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // Hanging cloth pinned along top edge, then aggressively folded onto itself by grabbing the bottom corner
+      const grid = Nedo.createClothGrid({ width: 0.5, height: 0.5, segmentsX: 12, segmentsY: 12, center: [0, 0.6, 0] });
+      const topRow: number[] = [];
+      for (let i = 0; i <= 12; i++) topRow.push(i);
+      const cloth = world.addCloth({
+        positions: grid.positions,
+        triangles: grid.triangles,
+        material: { ...Nedo.ClothPresets.cotton, strainDamping: 0.001 },
+        pinnedVertices: topRow,
+      });
+
+      // Let hang down briefly
+      world.step(40);
+      const p0 = await cloth.readPositions();
+      // Grab bottom-right corner and drag sharply across and up through the opposite side of the hanging sheet!
+      const cornerIdx = 12 * 13 + 12;
+      const handle = cloth.grab(
+        cornerIdx,
+        [p0[cornerIdx * 3], p0[cornerIdx * 3 + 1], p0[cornerIdx * 3 + 2]],
+        { stiffness: 220, radius: 0.045, maxForce: 18, damping: 0.5 },
+      );
+
+      let maxIntersections = 0;
+      for (let s = 1; s <= 120; s++) {
+        const t = s / 120;
+        handle.setTarget([0.25 - 0.55 * t, 0.35 + 0.3 * Math.sin(t * Math.PI), 0.12 - 0.28 * t]);
+        world.step(1);
+        if (s % 40 === 0) {
+          const cur = await cloth.readPositions();
+          maxIntersections = Math.max(maxIntersections, NedoTesting.countTriangleIntersections(cur, grid.triangles));
+        }
+      }
+      handle.release();
+      // Settle after release
+      world.step(80);
+      const finalPos = await cloth.readPositions();
+      const finalIntersections = NedoTesting.countTriangleIntersections(finalPos, grid.triangles);
+      const diag = await world.readDiagnostics();
+      world.dispose();
+
+      return {
+        gpuErrors,
+        maxIntersections,
+        finalIntersections,
+        nanDetected: diag.nanDetected,
+        ovVt: diag.vtOverflow,
+        ovEe: diag.eeOverflow,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.ovVt).toBe(0);
+    expect(res.ovEe).toBe(0);
+    expect(res.maxIntersections).toBe(0);
+    expect(res.finalIntersections).toBe(0);
+  });
 });

@@ -206,7 +206,7 @@ const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
   bodyContactStiffness: 1000.0,
   frictionEps: 0.01,
   edgeEps: 1e-5,
-  filterRings: 2,
+  filterRings: 1,
   vtPairCapacity: 65_536,
   eePairCapacity: 131_072,
 };
