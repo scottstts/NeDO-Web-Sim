@@ -315,7 +315,6 @@ export async function buildGrasp(ctx: StudyContext): Promise<Study> {
     view: { position: [0.56, 0.42, 1.12], target: [0, 0.255, -0.04], minDistance: 0.45, maxDistance: 2.6 },
     rigidBindings: kit.rigidBindings,
     softVisuals: kit.softVisuals,
-    clock: kit.clock,
     preStep,
     grasp: controls,
     dispose: () => kit.dispose(),

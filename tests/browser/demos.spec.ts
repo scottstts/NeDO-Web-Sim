@@ -175,7 +175,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         diagnostics: () => Promise<{ invertedTetCount: number; nanDetected: boolean; contactOverflowCount: number }>;
         bindingModes: () => string[];
         bodyTelemetry: () => Promise<Array<{ centerOfMass: Vec3 }>>;
-        rigidStates: () => Promise<Array<{ label?: string; position: Vec3; rotation: Quat; angularVelocity: Vec3 }>>;
+        rigidStates: () => Promise<Array<{ label?: string; position: Vec3; rotation: Quat; linearVelocity: Vec3; angularVelocity: Vec3 }>>;
         telemetry: () => { fps: number; realTimeFactor: number; substepCap: number };
         syncStats: () => { synced: number; sumAbsGap: number; delay: number };
         gpuErrors: string[];
@@ -226,6 +226,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
             fps: m.telemetry().fps,
             realTimeFactor: m.telemetry().realTimeFactor,
             substepCap: m.telemetry().substepCap,
+            syncSynced: sync.synced,
             meanSyncGapMs: sync.synced > 0 ? (1000 * sync.sumAbsGap) / sync.synced : 0,
             stats_text: document.getElementById('stats')?.textContent ?? '',
           };
@@ -274,6 +275,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       if (captureDir) await page.screenshot({ path: `${captureDir}/mecanique-grasp.png` });
       const grasp = await snapshot();
       expectHealthy(grasp, 'grasp');
+      expect(grasp.syncSynced, 'grasp readback sync active').toBeGreaterThan(0);
       expect(grasp.study).toBe('grasp');
       expect(grasp.stats).toMatchObject({ rigidBodyCount: 3, jointCount: 3 });
       expect(grasp.modes.length).toBe(1);
@@ -313,22 +315,76 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       expect(autoOff).toBe(false);
       await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.setAuto(true));
 
-      // 4b. Mobile: revolute chain + two-way attached silk pennants
+      // 4b. Mobile: revolute chain + two-way attached silk pennants (stress test for energy stability,
+      // bearing/angular damping, settling without phantom kicks, tight joint anchors, and explicit Impulse)
       await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.setStudy('mobile'));
       await waitReady();
+      const mobileEnergy = (links: Array<{ position: Vec3; rotation: Quat; linearVelocity: Vec3; angularVelocity: Vec3 }>) => {
+        const hx = 0.1, hy = 0.025, m = 0.5;
+        const ix = (m * (hy * hy + hy * hy)) / 3;
+        const iyz = (m * (hx * hx + hy * hy)) / 3;
+        let ke = 0, pe = 0;
+        for (let i = 0; i < links.length; i++) {
+          const b = links[i];
+          pe += m * 9.81 * b.position[1];
+          const v = b.linearVelocity;
+          const qInv: Quat = [-b.rotation[0], -b.rotation[1], -b.rotation[2], b.rotation[3]];
+          const wb = qRot(qInv, b.angularVelocity);
+          ke += 0.5 * m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) +
+            0.5 * (ix * wb[0] * wb[0] + iyz * wb[1] * wb[1] + iyz * wb[2] * wb[2]);
+        }
+        return { ke, pe, total: ke + pe };
+      };
+      const E0 = 6 * 0.5 * 9.81 * 1.45; // all 6 links horizontal at ROOT_Y = 1.45 m
+      const PE_REST = [0, 1, 2, 3, 4, 5].reduce((acc, i) => acc + 0.5 * 9.81 * (1.45 - (0.1 + 0.2 * i)), 0);
+
       await waitSim(0.55); // released from horizontal: by now the free end has fallen well below the pivot
       const falling = await snapshot();
       expect(falling.rigid[5].position[1], 'chain tip has swung down (m)').toBeLessThan(1.2);
-      await waitSim(1.2);
-      await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.impulse());
-      await waitSim(1.8);
       if (captureDir) await page.screenshot({ path: `${captureDir}/mecanique-mobile.png` });
-      const mobile = await snapshot();
-      expectHealthy(mobile, 'mobile');
-      expect(mobile.study).toBe('mobile');
-      expect(mobile.stats).toMatchObject({ rigidBodyCount: 6, jointCount: 6 });
-      expect(mobile.modes.length).toBe(2);
-      expect(maxAnchorGap(mobile.rigid, 0.1), 'revolute anchor gap (m)').toBeLessThan(5e-3);
+
+      let prevE = mobileEnergy(falling.rigid).total;
+      let maxE = prevE;
+      let maxEnergyJump = 0;
+      let worstGap = maxAnchorGap(falling.rigid, 0.1);
+      expectHealthy(falling, 'mobile initial swing');
+      expect(prevE, 'mobile initial energy <= E0').toBeLessThanOrEqual(E0 + 0.1);
+
+      // Sample across 8 seconds of free damped swinging: no unprompted energy spikes, steady dissipation
+      for (const targetT of [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 8.0]) {
+        await waitSim(targetT);
+        const s = await snapshot();
+        expectHealthy(s, `mobile t=${targetT}s`);
+        const e = mobileEnergy(s.rigid).total;
+        maxE = Math.max(maxE, e);
+        maxEnergyJump = Math.max(maxEnergyJump, e - prevE);
+        worstGap = Math.max(worstGap, maxAnchorGap(s.rigid, 0.1));
+        prevE = e;
+      }
+      const settledMobile = await snapshot();
+      expectHealthy(settledMobile, 'mobile damped');
+      expect(settledMobile.syncSynced, 'mobile readback sync active').toBeGreaterThan(0);
+      expect(settledMobile.study).toBe('mobile');
+      expect(settledMobile.stats).toMatchObject({ rigidBodyCount: 6, jointCount: 6 });
+      expect(settledMobile.modes.length).toBe(2);
+      expect(worstGap, 'revolute anchor gap across 8 s swing (m)').toBeLessThan(5e-3);
+      expect(maxE, 'mobile peak energy never exceeds release energy').toBeLessThanOrEqual(E0 + 0.1);
+      expect(maxEnergyJump, 'mobile has no unprompted energy spikes (J)').toBeLessThan(0.15);
+      // Excess energy above vertical rest must damp down substantially (no perpetual swing / auto-kick)
+      const excessInit = E0 - PE_REST;
+      const excessAfter = mobileEnergy(settledMobile.rigid).total - PE_REST;
+      expect(excessAfter / excessInit, 'mobile excess energy decays by >= 65% over 8 s').toBeLessThan(0.35);
+
+      // Explicit Impulse button/hook cleanly adds energy while staying well below E0
+      const eBeforeImpulse = mobileEnergy(settledMobile.rigid).total;
+      await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.impulse());
+      await waitSim(settledMobile.simTime + 0.6);
+      const afterImpulse = await snapshot();
+      expectHealthy(afterImpulse, 'mobile after impulse');
+      const eAfterImpulse = mobileEnergy(afterImpulse.rigid).total;
+      expect(eAfterImpulse - eBeforeImpulse, 'explicit Impulse adds mechanical energy (J)').toBeGreaterThan(0.3);
+      expect(eAfterImpulse, 'energy after Impulse stays below release energy').toBeLessThan(E0);
+      expect(maxAnchorGap(afterImpulse.rigid, 0.1), 'revolute anchor gap after impulse (m)').toBeLessThan(5e-3);
 
       // 4c. Cushion: weight sinks into a big soft cushion and can be picked up with the pointer
       await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.setStudy('cushion'));
@@ -337,6 +393,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       if (captureDir) await page.screenshot({ path: `${captureDir}/mecanique-cushion.png` });
       const cushion = await snapshot();
       expectHealthy(cushion, 'cushion');
+      expect(cushion.syncSynced, 'cushion readback sync active').toBeGreaterThan(0);
       expect(cushion.study).toBe('cushion');
       expect(cushion.stats).toMatchObject({ rigidBodyCount: 1, jointCount: 0 });
       expect(cushion.modes.length).toBe(2); // cover + piping, both skinned by the cushion's cage

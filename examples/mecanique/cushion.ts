@@ -249,7 +249,6 @@ export async function buildCushion(ctx: StudyContext): Promise<Study> {
     view: { position: [0.82, 0.62, 1.3], target: [0, 0.13, 0], minDistance: 0.6, maxDistance: 4 },
     rigidBindings: kit.rigidBindings,
     softVisuals: kit.softVisuals,
-    clock: kit.clock,
     preStep() {},
     drop,
     grab,

@@ -2,7 +2,7 @@
  * Mécanique — rigid bodies, articulations and two-way rigid↔deformable coupling (`NeDORigid`).
  *
  * Three studies share one studio: a PD-driven soft-grasp gantry, a six-link pendulum trailing
- * silk pennants, and a weight-on-cushion drop beside a ball-jointed capsule chain. Each study owns
+ * silk pennants, and a proof weight dropped onto a deep, soft cushion. Each study owns
  * a `World` on the renderer's `GPUDevice`; rigid, cloth and tet solves run in the same compute pass.
  *
  * Frame order (no awaits, no blocking readbacks on the hot path):
@@ -158,7 +158,9 @@ async function main(): Promise<void> {
     frameStamp = 0;
     snapStamp = 0;
     holdStamp = 0;
+    holdStep = 0;
     lagAvg = 2;
+    stampStep.fill(-1);
     stampTime.fill(-1);
     study = next;
     ready = true;
@@ -313,43 +315,50 @@ async function main(): Promise<void> {
   // Rigid poses arrive through the non-blocking readback ring a few frames after they are solved;
   // deformable skins are available on the GPU immediately. To show both at the same simulated
   // instant:
-  //  • every `advance()` is numbered. The kinematic clock body carries that number (x) through the
-  //    pose ring, so the exact simulation time of the rigid snapshot in hand is known;
+  //  • `world.getStats()` reports `rigidReadbackStepCount` and `rigidReadbackSimTime`, the exact
+  //    simulation step and time of the rigid snapshot currently in hand (no dummy body needed);
   //  • each advance's deformable skin is captured into its own GPU history slot (`SoftVisual`);
   //  • each frame shows the history slot `delay` advances back — `delay` tracks the measured ring
   //    latency — and nudges the rigid poses across the small remaining gap (≈ ±1 frame) with the
   //    snapshot's own velocities.
-  // `setTransform()` also updates the CPU-side pose cache, so right after `advance()` the clock is
-  // re-written with a different y: a cache entry at CLOCK_GPU_Y can then only have come from a real
-  // GPU snapshot, and one at CLOCK_CPU_Y means no new snapshot has landed yet.
   const STAMPS = 64;
-  const CLOCK_GPU_Y = -50;
-  const CLOCK_CPU_Y = -60;
+  const stampStep = new Float64Array(STAMPS).fill(-1);
   const stampTime = new Float64Array(STAMPS).fill(-1);
   let frameStamp = 0; // number of the last completed advance
-  let snapStamp = 0; // advance number of the snapshot the rigid bodies currently report
+  let snapStamp = 0; // advance number corresponding to `rigidReadbackStepCount`
   let lagAvg = 2; // running mean of (frameStamp − snapStamp), in advances
-  const clockPos: [number, number, number] = [0, CLOCK_GPU_Y, 0];
   const v3: [number, number, number] = [0, 0, 0];
   const w3: [number, number, number] = [0, 0, 0];
   const syncStats = { frames: 0, synced: 0, unknown: 0, held: 0, delay: 0, lagAvg: 0, sumAbsGap: 0, maxAbsGap: 0 };
   // A teleport (`setTransform`) rewrites the CPU pose cache at once, but snapshots taken before it
-  // are still in flight and would overwrite it again. `holdStamp` is the first advance that runs
+  // are still in flight and would overwrite it again. `holdStep` is the first solver step that runs
   // after the teleport: until a snapshot at least that new arrives, rigid visuals keep their last
   // pose and the skins stay on pre-teleport slots, then both switch over together.
   let holdStamp = 0;
+  let holdStep = 0;
 
   function syncVisuals(s: Study): void {
-    s.clock.getPosition(v3);
-    if (Math.abs(v3[1] - CLOCK_GPU_Y) < 1) snapStamp = Math.round(v3[0]);
+    const st = s.world.getStats();
+    const snapStep = st.rigidReadbackStepCount;
+    const snapTime = st.rigidReadbackSimTime;
+    if (snapStep > 0 && frameStamp >= 1) {
+      const oldest = Math.max(1, frameStamp - STAMPS + 1);
+      for (let k = frameStamp; k >= oldest; k--) {
+        const recStep = stampStep[k % STAMPS];
+        if (recStep > 0 && recStep <= snapStep) {
+          snapStamp = k;
+          break;
+        }
+      }
+    }
     syncStats.frames++;
     if (snapStamp >= 1) lagAvg += (frameStamp - snapStamp - lagAvg) * 0.04;
     const delay = Math.min(HISTORY - 2, Math.max(0, Math.round(lagAvg)));
     let shown = Math.max(1, frameStamp - delay);
-    const held = holdStamp > 0 && snapStamp < holdStamp;
-    if (holdStamp > 0) {
+    const held = holdStep > 0 && snapStep < holdStep;
+    if (holdStep > 0) {
       if (held) shown = Math.max(1, frameStamp - (HISTORY - 2), Math.min(shown, holdStamp - 1));
-      else if (shown >= holdStamp) holdStamp = 0;
+      else if (shown >= holdStamp) { holdStamp = 0; holdStep = 0; }
       else shown = holdStamp;
     }
     if (!held) for (let i = 0; i < s.rigidBindings.length; i++) s.rigidBindings[i].update();
@@ -363,12 +372,12 @@ async function main(): Promise<void> {
       syncStats.held++;
       return;
     }
-    if (snapStamp < 1 || frameStamp - snapStamp >= STAMPS || stampTime[snapStamp % STAMPS] < 0 || stampTime[shown % STAMPS] < 0) {
+    if (snapStep <= 0 || frameStamp < 1 || stampTime[shown % STAMPS] < 0) {
       syncStats.unknown++;
       return;
     }
     // gap > 0: the snapshot is older than the skin being shown; gap < 0: it is newer
-    const gap = Math.min(0.1, Math.max(-0.1, stampTime[shown % STAMPS] - stampTime[snapStamp % STAMPS]));
+    const gap = Math.min(0.1, Math.max(-0.1, stampTime[shown % STAMPS] - snapTime));
     syncStats.synced++;
     const absGap = Math.abs(gap);
     syncStats.sumAbsGap += absGap;
@@ -395,6 +404,7 @@ async function main(): Promise<void> {
 
   function notifyTeleport(): void {
     holdStamp = frameStamp + 1;
+    holdStep = (study?.world.stepCount ?? 0) + 1;
   }
 
   // ── substep governor ──────────────────────────────────────────────────────
@@ -476,17 +486,13 @@ async function main(): Promise<void> {
       syncVisuals(s);
       s.preStep(world.simTime, dt);
       frameStamp++;
-      clockPos[0] = frameStamp;
-      clockPos[1] = CLOCK_GPU_Y;
-      s.clock.setTransform(clockPos);
       const before = world.simTime;
       world.advance(Math.min(dt, (governor.cap + 0.25) * world.fixedDt));
       governor.simAdvanced += world.simTime - before;
       governor.wall += rawDt;
       govern(rawDt);
+      stampStep[frameStamp % STAMPS] = world.stepCount;
       stampTime[frameStamp % STAMPS] = world.simTime;
-      clockPos[1] = CLOCK_CPU_Y;
-      s.clock.setTransform(clockPos);
       // capture this advance's deformable state into its history slot (GPU-to-GPU, no readback)
       const enc = device.createCommandEncoder({ label: 'mecanique-skin' });
       const slot = frameStamp % HISTORY;
@@ -519,10 +525,10 @@ async function main(): Promise<void> {
     get study() { return studyId; },
     setStudy,
     simTime: () => study?.world.simTime ?? 0,
-    /** Simulated bodies and joints, not counting the shapeless kinematic sync clock. */
+    /** Simulated rigid bodies and joints. */
     rigidStats: () => {
       const st = study?.world.getStats();
-      return { rigidBodyCount: st ? st.rigidBodyCount - 1 : 0, jointCount: st?.jointCount ?? 0, syncClockBodies: st ? 1 : 0 };
+      return { rigidBodyCount: st?.rigidBodyCount ?? 0, jointCount: st?.jointCount ?? 0 };
     },
     diagnostics: (): Promise<WorldDiagnostics> => {
       if (!study) return Promise.reject(new Error('no study loaded'));

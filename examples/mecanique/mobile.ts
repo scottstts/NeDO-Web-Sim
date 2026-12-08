@@ -131,7 +131,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   const world = await createStudyWorld(ctx, {
     fixedDt: 1 / 300,
     bodyContactRadius: CONTACT_R,
-    bodyContactStiffness: 2e4,
+    bodyContactStiffness: 4000,
     rigidContactStiffness: 2e4,
   });
   const kit = new StudyKit(ctx, world, 'mobile');
@@ -146,6 +146,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
     const link = world.addRigidBody({
       position: [HX + 2 * HX * i, ROOT_Y, 0],
       density: 1000,
+      angularDamping: 0.16,
       shapes: [{ type: 'box', halfExtents: [HX, HY, HY] }],
       label: `link-${i}`,
     });
@@ -158,7 +159,8 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
       childAnchor: [-HX, 0, 0],
       linearStiffness: 1e5,
       angularStiffness: 1e5,
-      ...(i > 0 ? { limitLower: -HINGE_LIMIT, limitUpper: HINGE_LIMIT } : {}),
+      driveDamping: i === 0 ? 0.24 : 0.1,
+      ...(i > 0 ? { limitLower: -HINGE_LIMIT, limitUpper: HINGE_LIMIT, limitDamping: 0.6 } : {}),
       label: `hinge-${i}`,
     });
     links.push(link);
@@ -189,14 +191,15 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
       label: `pennant-${li}`,
     });
     // row 0 of an 'xy' grid is its top edge; every top vertex gets a two-way attachment
+    // matched to silk vertex inertia so the clamp stays tight without over-stiffening the cloth GNN
     for (let v = 0; v <= RIBBON_SX; v++) {
       world.addAttachment({
         body: links[li],
         deformable: cloth,
         vertexIndex: v,
         localPoint: [(v / RIBBON_SX - 0.5) * RIBBON_W, CLAMP_Y, 0],
-        stiffness: 1e4,
-        damping: 5,
+        stiffness: 500,
+        damping: 0.5,
       });
     }
     kit.addSoftVisual(
@@ -214,7 +217,6 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   let pushUntil = -1;
   let pushing = false;
   let pushSign = 1;
-  let quietSince = 0;
   let pendingUntil = -1; // a requested impulse waits (briefly) for the energy gate to open
   const pos: [number, number, number] = [0, 0, 0];
   const linkMass = links[0].mass;
@@ -240,14 +242,12 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
       tip.clearForces();
       pushing = false;
     }
-    // keep the piece alive: once the tip has been nearly still for a while, nudge it again
-    tip.getLinearVelocity(vel);
-    if (Math.hypot(vel[0], vel[1], vel[2]) > 0.25 || simTime < 2) quietSince = simTime;
-    const wanted = simTime < pendingUntil || simTime - quietSince > 3;
+    // Only apply an impulse when explicitly requested via the Impulse button / hook;
+    // otherwise let bearing and air damping bring the pendulum naturally to rest.
+    const wanted = simTime < pendingUntil;
     // one push adds at most ~IMPULSE_BUDGET joules (12.7 N over the distance the tip covers in 0.12 s)
     if (wanted && !pushing && energyAboveRelease() + IMPULSE_BUDGET <= 0) {
       pendingUntil = -1;
-      quietSince = simTime;
       pushSign = -pushSign;
       // 0.5 kg link × ~3 m/s: 12 N for 0.12 s, mostly in the swing plane with a little out-of-plane
       push[0] = 12 * pushSign;
@@ -268,7 +268,6 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
     view: { position: [1.0, 0.95, 3.85], target: [0.14, 0.82, 0], minDistance: 1.6, maxDistance: 7 },
     rigidBindings: kit.rigidBindings,
     softVisuals: kit.softVisuals,
-    clock: kit.clock,
     preStep,
     impulse() {
       pendingUntil = world.simTime + 4;

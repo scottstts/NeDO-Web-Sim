@@ -8,7 +8,6 @@ import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   computeBarycentricEmbedding,
   createWorld,
-  type RigidBody,
   type SoftBody,
   type SoftBodyMaterial,
   type TetMeshData,
@@ -122,11 +121,9 @@ export interface Study {
   readonly id: StudyId;
   readonly world: World;
   readonly view: StudyView;
-  /** Dynamic bodies bound to visuals (excludes the kinematic sync clock). */
+  /** Dynamic bodies bound to visuals. */
   readonly rigidBindings: readonly ThreeRigidBinding[];
   readonly softVisuals: readonly SoftVisual[];
-  /** Kinematic, shapeless body whose x coordinate carries a frame stamp through the pose readback ring. */
-  readonly clock: RigidBody;
   /** Called once per rendered frame before `world.advance()`; must not allocate. */
   preStep(simTime: number, frameDt: number): void;
   readonly grasp?: GraspControls;
@@ -182,7 +179,6 @@ export class StudyKit {
   readonly root = new THREE.Group();
   readonly rigidBindings: ThreeRigidBinding[] = [];
   readonly softVisuals: SoftVisual[] = [];
-  readonly clock: RigidBody;
   readonly ctx: StudyContext;
   readonly world: World;
 
@@ -191,11 +187,10 @@ export class StudyKit {
     this.world = world;
     this.root.name = name;
     ctx.scene.add(this.root);
-    this.clock = world.addRigidBody({ position: [0, -60, 0], kinematic: true, label: 'sync-clock' });
   }
 
   /** Binds a visual group (authored in the body's local frame) to a rigid body. */
-  bindRigid(body: RigidBody, visual: THREE.Object3D): ThreeRigidBinding {
+  bindRigid(body: Parameters<typeof createThreeRigidBinding>[0], visual: THREE.Object3D): ThreeRigidBinding {
     this.root.add(visual);
     const b = createThreeRigidBinding(body, visual);
     this.rigidBindings.push(b);
