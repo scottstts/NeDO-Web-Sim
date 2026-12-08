@@ -1,20 +1,23 @@
-// Deterministic element-centric cloth stretching gradient pass.
+// Deterministic element-centric cloth stretching gradient pass
+// with optional rotation-invariant 2D Rayleigh strain-rate damping.
 // Writes per-corner gradients (zero atomics!) for subsequent static CSR vertex gather.
-// Storage buffers: 5 (<= 8 WebGPU baseline limit).
+// Storage buffers: 7 (<= 8 WebGPU baseline limit).
 
 struct ClothStretchParams {
   numFaces: u32,
-  _pad0: u32,
+  invDt: f32,
   _pad1: u32,
   _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ClothStretchParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> faces: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> faceDmInv: array<vec4<f32>>; // dm00, dm01, dm10, dm11
-@group(0) @binding(4) var<storage, read> faceMat: array<vec4<f32>>;   // area, mu, bulk, slope
-@group(0) @binding(5) var<storage, read_write> faceCornerGrad: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> posMass: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> faces: array<vec4<u32>>;     // w = bodyIdx
+@group(0) @binding(4) var<storage, read> faceDmInv: array<vec4<f32>>; // dm00, dm01, dm10, dm11
+@group(0) @binding(5) var<storage, read> faceMat: array<vec4<f32>>;   // area, mu, bulk, slope
+@group(0) @binding(6) var<storage, read> bodyParams: array<vec4<f32>>;// x = strainDamping (s)
+@group(0) @binding(7) var<storage, read_write> faceCornerGrad: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn cloth_stretch_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -46,8 +49,31 @@ fn cloth_stretch_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
     deriv = slope;
   }
 
-  let p0 = area * (mu * f0 + 2.0 * deriv * cross(f1, cr));
-  let p1 = area * (mu * f1 + 2.0 * deriv * cross(cr, f0));
+  var p0 = area * (mu * f0 + 2.0 * deriv * cross(f1, cr));
+  var p1 = area * (mu * f1 + 2.0 * deriv * cross(cr, f0));
+
+  // Optional 2D rotation-invariant Rayleigh strain-rate damping
+  let beta = bodyParams[tri.w].x;
+  if (beta > 0.0) {
+    let pxi = posMass[tri.x].xyz;
+    let pa = posMass[tri.y].xyz - pxi;
+    let pb = posMass[tri.z].xyz - pxi;
+    let fp0 = pa * dm.x + pb * dm.z;
+    let fp1 = pa * dm.y + pb * dm.w;
+
+    let d00 = 0.5 * (dot(f0, f0) - dot(fp0, fp0));
+    let d11 = 0.5 * (dot(f1, f1) - dot(fp1, fp1));
+    let d01 = 0.5 * (dot(f0, f1) - dot(fp0, fp1));
+    let tr = d00 + d11;
+    let rate = area * beta * params.invDt;
+    let s00 = rate * (2.0 * mu * d00 + bulk * tr);
+    let s11 = rate * (2.0 * mu * d11 + bulk * tr);
+    let s01 = rate * (2.0 * mu * d01);
+
+    p0 = p0 + f0 * s00 + f1 * s01;
+    p1 = p1 + f0 * s01 + f1 * s11;
+  }
+
   let g1 = p0 * dm.x + p1 * dm.y;
   let g2 = p0 * dm.z + p1 * dm.w;
   let g0 = -g1 - g2;

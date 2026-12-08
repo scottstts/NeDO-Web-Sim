@@ -35,6 +35,12 @@ export function validateClothMaterial(mat: ClothMaterial): void {
   if (mat.dampingRate !== undefined && (!Number.isFinite(mat.dampingRate) || mat.dampingRate < 0)) {
     throw new ConfigValidationError(`Cloth material dampingRate must be >= 0 (got ${mat.dampingRate}).`);
   }
+  if (mat.strainDamping !== undefined && (!Number.isFinite(mat.strainDamping) || mat.strainDamping < 0)) {
+    throw new ConfigValidationError(`Cloth material strainDamping must be >= 0 (got ${mat.strainDamping}).`);
+  }
+  if (mat.contactRadius !== undefined && (!Number.isFinite(mat.contactRadius) || mat.contactRadius < 0)) {
+    throw new ConfigValidationError(`Cloth material contactRadius must be >= 0 (got ${mat.contactRadius}).`);
+  }
 }
 
 export function validateSoftBodyMaterial(mat: SoftBodyMaterial): void {
@@ -57,6 +63,12 @@ export function validateSoftBodyMaterial(mat: SoftBodyMaterial): void {
   }
   if (mat.dampingRate !== undefined && (!Number.isFinite(mat.dampingRate) || mat.dampingRate < 0)) {
     throw new ConfigValidationError(`SoftBody dampingRate must be >= 0 (got ${mat.dampingRate}).`);
+  }
+  if (mat.strainDamping !== undefined && (!Number.isFinite(mat.strainDamping) || mat.strainDamping < 0)) {
+    throw new ConfigValidationError(`SoftBody strainDamping must be >= 0 (got ${mat.strainDamping}).`);
+  }
+  if (mat.contactRadius !== undefined && (!Number.isFinite(mat.contactRadius) || mat.contactRadius < 0)) {
+    throw new ConfigValidationError(`SoftBody contactRadius must be >= 0 (got ${mat.contactRadius}).`);
   }
 }
 

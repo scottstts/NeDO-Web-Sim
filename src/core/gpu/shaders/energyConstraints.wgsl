@@ -1,18 +1,21 @@
-// Point spring (grab/attachment) and garment edge stitch gradient passes.
+// Point / barycentric / patch spring (grab/attachment with optional force cap & damping)
+// and garment edge stitch gradient passes.
 // Uses lock-free CAS atomicAddF32 on gradBuf viewed as array<atomic<u32>> (4 u32/vertex).
-// Storage buffers: 4 (<= 8 WebGPU baseline limit).
+// Storage buffers: 5 (<= 8 WebGPU baseline limit).
 
 struct ConstraintParams {
   numSprings: u32,
   numStitches: u32,
-  _pad0: u32,
+  invDt: f32,
   _pad1: u32,
 }
 
-// 32-byte spring record
+// 64-byte spring record supporting 1-to-4 weighted vertices (single, triangle, tet, or patch grab)
 struct SpringRecord {
-  targetAndK: vec4<f32>, // xyz = target, w = stiffness
-  info: vec4<u32>,       // x = vertexId, y = enabled (0/1)
+  targetAndK: vec4<f32>,  // xyz = target, w = stiffness (N/m)
+  verts: vec4<u32>,       // up to 4 global vertex IDs
+  weights: vec4<f32>,     // normalized weights summing to 1 (unused slots = 0)
+  extra: vec4<f32>,       // x = maxForce (N, 0 = uncapped), y = damping (N*s/m), z = enabled (>0.5), w = 0
 }
 
 // 32-byte stitch record
@@ -23,9 +26,10 @@ struct StitchRecord {
 
 @group(0) @binding(0) var<uniform> cParams: ConstraintParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> springs: array<SpringRecord>;
-@group(0) @binding(3) var<storage, read> stitches: array<StitchRecord>;
-@group(0) @binding(4) var<storage, read_write> gradU32: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> posMass: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> springs: array<SpringRecord>;
+@group(0) @binding(4) var<storage, read> stitches: array<StitchRecord>;
+@group(0) @binding(5) var<storage, read_write> gradU32: array<atomic<u32>>;
 
 fn atomic_add_f32(slot: u32, delta: f32) {
   if (delta == 0.0) { return; }
@@ -51,10 +55,49 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (idx < cParams.numSprings) {
     let sp = springs[idx];
-    if (sp.info.y != 0u && sp.targetAndK.w > 0.0) {
-      let v = sp.info.x;
-      let gap = candPin[v].xyz - sp.targetAndK.xyz;
-      atomic_add_vec3(v, sp.targetAndK.w * gap);
+    if (sp.extra.z > 0.5 && sp.targetAndK.w > 0.0) {
+      let w = sp.weights;
+      var p = vec3<f32>(0.0);
+      var pPrev = vec3<f32>(0.0);
+      if (w.x > 0.0) {
+        p = p + w.x * candPin[sp.verts.x].xyz;
+        pPrev = pPrev + w.x * posMass[sp.verts.x].xyz;
+      }
+      if (w.y > 0.0) {
+        p = p + w.y * candPin[sp.verts.y].xyz;
+        pPrev = pPrev + w.y * posMass[sp.verts.y].xyz;
+      }
+      if (w.z > 0.0) {
+        p = p + w.z * candPin[sp.verts.z].xyz;
+        pPrev = pPrev + w.z * posMass[sp.verts.z].xyz;
+      }
+      if (w.w > 0.0) {
+        p = p + w.w * candPin[sp.verts.w].xyz;
+        pPrev = pPrev + w.w * posMass[sp.verts.w].xyz;
+      }
+
+      let gap = p - sp.targetAndK.xyz;
+      var f = sp.targetAndK.w * gap;
+
+      // Optional velocity damping opposing anchor motion: +damping * (p - pPrev) / dt
+      let damp = sp.extra.y;
+      if (damp > 0.0) {
+        f = f + (damp * cParams.invDt) * (p - pPrev);
+      }
+
+      // Optional smooth force magnitude cap (Newtons)
+      let maxF = sp.extra.x;
+      if (maxF > 0.0) {
+        let fLen = length(f);
+        if (fLen > maxF) {
+          f = f * (maxF / fLen);
+        }
+      }
+
+      if (w.x > 0.0) { atomic_add_vec3(sp.verts.x, w.x * f); }
+      if (w.y > 0.0) { atomic_add_vec3(sp.verts.y, w.y * f); }
+      if (w.z > 0.0) { atomic_add_vec3(sp.verts.z, w.z * f); }
+      if (w.w > 0.0) { atomic_add_vec3(sp.verts.w, w.w * f); }
     }
   }
 

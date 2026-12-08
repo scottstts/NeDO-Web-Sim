@@ -98,6 +98,10 @@ export interface ClothMaterial {
   clothFriction?: number;
   /** Velocity damping rate in 1/s (v *= exp(-dampingRate * dt)). Default: 0. */
   dampingRate?: number;
+  /** Rotation-invariant internal Rayleigh strain-rate damping in seconds (e.g. 0.001–0.01 s). Default: 0. */
+  strainDamping?: number;
+  /** Optional per-body collider contact barrier radius in meters (0 or omitted uses world `bodyContactRadius`). */
+  contactRadius?: number;
 }
 
 /** Physical material properties for volumetric tetrahedral soft bodies (SI units). */
@@ -116,6 +120,10 @@ export interface SoftBodyMaterial {
   lameShift?: boolean;
   /** Velocity damping rate in 1/s (v *= exp(-dampingRate * dt)). Default: 0. */
   dampingRate?: number;
+  /** Rotation-invariant internal Rayleigh strain-rate damping in seconds (damps wobble/ringing without air drag). Default: 0. */
+  strainDamping?: number;
+  /** Optional per-body collider contact barrier radius in meters (0 or omitted uses world `bodyContactRadius`). */
+  contactRadius?: number;
 }
 
 export const ClothPresets = {
@@ -203,8 +211,21 @@ export interface ContactOptions {
   dat?: boolean;
   /** DAT truncation safety factor in (0, 1). Default: 0.85. */
   datGamma?: number;
+  /**
+   * Enable cubic Bézier tetrahedral inversion guard in DAT + soft C¹ Jacobian barrier for soft bodies.
+   * Prevents element inversion under violent pulls and high Poisson ratios (`ν > 0.48`). Default: true.
+   */
+  tetInversionGuard?: boolean;
+  /** Minimum protected Jacobian ratio `J = det(F)` for `tetInversionGuard` in (0, 0.5). Default: 0.05. */
+  tetMinJacobian?: number;
   /** Enable deformable self-contact and inter-body VT/EE contact. Default: true. */
   selfContact?: boolean;
+  /**
+   * Broadphase spatial-hash refresh cadence when `selfContact` is enabled:
+   * - `'dat-exact'` (default): GPU-resident conditional refresh after every DAT commit (penetration-free guarantee).
+   * - `'substep'`: 1 spatial-hash rebuild per substep (significantly lower dispatch overhead on small/medium meshes).
+   */
+  refreshMode?: 'dat-exact' | 'substep';
   /** Spatial hash candidate detection radius in meters. Default: 0.01. */
   queryRadius?: number;
   /** Deformable contact barrier thickness in meters. Default: 0.002. */
@@ -225,6 +246,17 @@ export interface ContactOptions {
   vtPairCapacity?: number;
   /** Initial EE pair buffer capacity (auto-grows on overflow). Default: 131072. */
   eePairCapacity?: number;
+}
+
+export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry';
+
+export interface SleepingOptions {
+  /** Enable automatic sleep for settled bodies/groups (skips GPU compute when all groups are quiet). Default: false. */
+  enabled: boolean;
+  /** Maximum vertex speed in m/s below which a group counts as quiet. Default: 0.01. */
+  speedThreshold?: number;
+  /** Continuous quiet simulation time in seconds before entering sleep. Default: 0.5. */
+  quietTime?: number;
 }
 
 export interface WorldOptions {
@@ -250,6 +282,15 @@ export interface WorldOptions {
   initialization?: 'adaptive' | 'inertial' | 'gravity';
   /** Contact and DAT parameters. */
   contact?: ContactOptions;
+  /** Optional automatic sleeping for settled scenes (default disabled). */
+  sleeping?: SleepingOptions;
+  /**
+   * Optional compute pipeline groups to pre-compile asynchronously during `createWorld()`.
+   * By default only core pipelines compile upfront in parallel (`createComputePipelineAsync`),
+   * and optional feature groups (`cloth`, `tet`, `selfContact`, `trimesh`, `skinning`) compile
+   * lazily on first use and are cached per `GPUDevice`. Pass `'all'` or a list to pre-warm.
+   */
+  preloadPipelines?: PipelineGroupName[] | 'all';
 }
 
 export interface ClothDescriptor {
@@ -269,6 +310,8 @@ export interface ClothDescriptor {
   solverGroup?: number;
   /** Optional non-zero rest dihedral angles; false (default) assumes flat rest angle 0. */
   preserveRestCurvature?: boolean;
+  /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
+  selfContact?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -296,6 +339,8 @@ export interface SoftBodyDescriptor {
   fixInvertedRestTets?: boolean;
   /** Exclude rest-state surface pairs closer than this distance (m) from self-contact. Default: 0. */
   restExclusionRadius?: number;
+  /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
+  selfContact?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -332,6 +377,15 @@ export type ColliderDescriptor =
       label?: string;
     }
   | {
+      type: 'cylinder';
+      center: Vec3Tuple;
+      radius: number;
+      halfHeight: number;
+      rotation?: QuatTuple;
+      friction?: number;
+      label?: string;
+    }
+  | {
       type: 'trimesh';
       positions: Float32Array;
       indices: Uint32Array | Uint16Array;
@@ -347,10 +401,39 @@ export type ColliderDescriptor =
 
 export interface SpringDescriptor {
   body: DeformableBody;
-  vertexIndex: number;
+  /** Single vertex index anchor (omit if providing `vertices`). */
+  vertexIndex?: number;
+  /** Optional multi-vertex weighted anchor (up to 4 vertices, e.g. 3-node triangle or 4-node tet barycentric stencil). */
+  vertices?: Uint32Array | number[];
+  /** Optional weights matching `vertices` (automatically normalized to sum to 1). */
+  weights?: Float32Array | number[];
+  /** Optional Euclidean falloff radius in meters around `vertexIndex` to distribute grab load across nearby nodes. */
+  radius?: number;
   target: Vec3Tuple;
   /** Spring stiffness in N/m (E = 0.5 * stiffness * ||x - target||²). Default: 500. */
   stiffness?: number;
+  /** Optional maximum spring force magnitude in Newtons (N). 0 or undefined = uncapped. */
+  maxForce?: number;
+  /** Optional anchor velocity damping in N·s/m opposing anchor motion. Default: 0. */
+  damping?: number;
+}
+
+export type GrabAnchor =
+  | number
+  | {
+      vertices: Uint32Array | number[];
+      weights?: Float32Array | number[];
+    };
+
+export interface GrabOptions {
+  /** Spring stiffness in N/m. Default: 500. */
+  stiffness?: number;
+  /** Optional maximum force magnitude in Newtons (N). 0 or undefined = uncapped. */
+  maxForce?: number;
+  /** Optional anchor velocity damping in N·s/m. Default: 0. */
+  damping?: number;
+  /** Optional spatial falloff radius in meters around a single vertexIndex to create a smooth patch grab. */
+  radius?: number;
 }
 
 export interface StitchDescriptor {
@@ -380,6 +463,8 @@ export interface GrabHandle {
   readonly id: number;
   setTarget(target: Vec3Tuple): void;
   setStiffness(stiffness: number): void;
+  setMaxForce(maxForce: number): void;
+  setDamping(damping: number): void;
   release(): void;
 }
 
@@ -387,6 +472,8 @@ export interface SpringHandle {
   readonly id: number;
   setTarget(target: Vec3Tuple): void;
   setStiffness(stiffness: number): void;
+  setMaxForce(maxForce: number): void;
+  setDamping(damping: number): void;
   dispose(): void;
 }
 
@@ -408,6 +495,32 @@ export interface Collider {
   setEnabled(enabled: boolean): void;
 }
 
+export interface BodyReadbackStreamOptions {
+  /** Also read back smooth vertex normals (packed float32x3). Default: false. */
+  includeNormals?: boolean;
+  /** Also read back vertex velocities (packed float32x3 in m/s). Default: false. */
+  includeVelocities?: boolean;
+  /** Number of staging ring slots (2..4). Default: 3. */
+  ringSize?: number;
+}
+
+export interface BodyReadbackStream {
+  /** Schedule a non-blocking GPU-to-staging copy (no-op if a readback is already in flight). */
+  scheduleReadback(encoder?: GPUCommandEncoder): boolean;
+  /**
+   * Synchronously copy the latest completed GPU snapshot into caller-provided typed arrays (zero allocation).
+   * Returns true if a newer snapshot was written since the previous call.
+   */
+  consumeLatest(
+    outPositions: Float32Array,
+    outVelocities?: Float32Array,
+    outNormals?: Float32Array,
+  ): boolean;
+  readonly completedSequence: number;
+  readonly inFlight: boolean;
+  dispose(): void;
+}
+
 export interface DeformableBody {
   readonly id: number;
   readonly kind: 'cloth' | 'softbody';
@@ -415,6 +528,11 @@ export interface DeformableBody {
   readonly vertexCount: number;
   readonly solverGroup: number;
   readonly isDisposed: boolean;
+  /** True when this body's solver group is currently asleep (requires `sleeping.enabled: true`). */
+  readonly isSleeping: boolean;
+
+  /** Immediately wakes this body's solver group from sleep. */
+  wake(): void;
 
   pinVertex(vertexIndex: number, target?: Vec3Tuple): void;
   unpinVertex(vertexIndex: number): void;
@@ -422,22 +540,32 @@ export interface DeformableBody {
 
   /** Applies force in Newtons (N) for the upcoming step(s). Omit vertexIndex to distribute by mass. */
   applyForce(force: Vec3Tuple, vertexIndex?: number): void;
+  /** Overwrites all per-vertex external forces in bulk (packed [fx0, fy0, fz0, ...] in N, zero-alloc). */
+  setExternalForces(forces: Float32Array): void;
+  /** Overwrites external forces on specific vertices (forces length = indices.length * 3 in N). */
+  setVertexForces(indices: Uint32Array | number[], forces: Float32Array): void;
   /** Applies instantaneous impulse in N·s (Δv = J / m). Omit vertexIndex to apply uniformly. */
   applyImpulse(impulse: Vec3Tuple, vertexIndex?: number): void;
   /** Clears accumulated external forces on this body. */
   clearForces(): void;
 
-  /** Creates a soft spring grab handle at a vertex for interactive dragging. */
-  grab(vertexIndex: number, target: Vec3Tuple, stiffness?: number): GrabHandle;
+  /**
+   * Creates a soft spring grab handle for interactive dragging.
+   * Supports single-vertex, spatial radius-weighted patch, and multi-vertex barycentric anchors,
+   * with optional `maxForce` (N) cap and velocity `damping` (N·s/m).
+   */
+  grab(anchor: GrabAnchor, target: Vec3Tuple, stiffnessOrOptions?: number | GrabOptions): GrabHandle;
 
   /** Packed float32x3 GPU position buffer slice (valid until topology rebuild or dispose). */
   getPositionBufferView(): GPUBufferViewSlice;
   /** Packed float32x3 GPU smooth normal buffer slice (valid until topology rebuild or dispose). */
   getNormalBufferView(): GPUBufferViewSlice;
-  /** Async CPU snapshot of vertex positions (reuses staging buffer; optional `out` for zero-alloc). */
+  /** Async CPU snapshot of vertex positions (reuses persistent staging buffer; optional `out` for zero-alloc). */
   readPositions(out?: Float32Array): Promise<Float32Array>;
-  /** Async CPU snapshot of vertex velocities (m/s). */
+  /** Async CPU snapshot of vertex velocities (m/s, reuses persistent staging buffer). */
   readVelocities(out?: Float32Array): Promise<Float32Array>;
+  /** Creates a non-blocking triple-buffered MAP_READ stream for zero-stall CPU gameplay coupling. */
+  createReadbackStream(options?: BodyReadbackStreamOptions): BodyReadbackStream;
 
   /** Resets body positions, velocities, and NeDO optimizer history. */
   reset(positions?: Float32Array, velocities?: Float32Array): void;
@@ -456,6 +584,20 @@ export interface SoftBody extends DeformableBody {
   readonly surfaceTriangleCount: number;
   readonly material: Readonly<SoftBodyMaterial>;
   setMaterial(patch: Partial<SoftBodyMaterial>): void;
+}
+
+export interface BodyTelemetry {
+  readonly bodyId: number;
+  readonly centerOfMass: [number, number, number];
+  readonly meanVelocity: [number, number, number];
+  readonly totalMass: number;
+  readonly kineticEnergy: number;
+  readonly maxSpeed: number;
+  readonly aabbMin: [number, number, number];
+  readonly aabbMax: [number, number, number];
+  readonly contactVertexCount: number;
+  readonly groundedMassFraction: number;
+  readonly totalContactLoad: number;
 }
 
 export interface WorldStats {
@@ -549,8 +691,22 @@ export interface World {
    */
   growContactCapacities(vtCapacity: number, eeCapacity: number): { vtCapacity: number; eeCapacity: number };
 
+  /**
+   * Pre-compile optional WebGPU compute pipeline groups asynchronously in parallel
+   * (`'cloth'`, `'tet'`, `'selfContact'`, `'trimesh'`, `'skinning'`, or `'all'`).
+   * Safe no-op on `cpu-ref` backend.
+   */
+  warmPipelines(groups?: PipelineGroupName[] | 'all'): Promise<void>;
   /** Synchronous non-blocking telemetry snapshot. */
   getStats(): WorldStats;
+  /**
+   * Async compact GPU (or sync CPU) per-body telemetry reduction (~80 bytes/body):
+   * center of mass, mass-weighted velocity, kinetic energy, max speed, world AABB,
+   * active collider contact vertex count, grounded mass fraction, and total contact load.
+   */
+  readTelemetry(): Promise<BodyTelemetry[]>;
+  /** Immediately wake all sleeping bodies/groups. */
+  wakeAll(): void;
   /**
    * Async GPU readback of full solver/contact diagnostics.
    * Consumes any unacknowledged overflow incident once (idempotent across repeated reads without stepping).

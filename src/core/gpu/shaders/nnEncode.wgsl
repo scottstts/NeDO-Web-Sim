@@ -75,7 +75,7 @@ fn nn_encode(
     if (vid < params.numVerts) {
       let flags = bitcast<u32>(candPin[vid].w);
       let isPinned = (flags & 1u) != 0u;
-      let g = (flags >> 1u) & 0x3fffffffu;
+      let g = (flags >> 1u) & 0x7fffu;
       let gs = groupState[g];
       let invRms = 1.0 / gs.w;
       let rg = rawGrad[vid].xyz;

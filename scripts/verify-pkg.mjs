@@ -43,6 +43,9 @@ try {
       createTetBox,
       weldSurfaceMesh,
       computeBarycentricEmbedding,
+      createTetSurfaceSocket,
+      createClothSurfaceSocket,
+      sampleSurfaceSocket,
       ClothPresets,
       SoftBodyPresets,
     } from 'nedo-web-sim';
@@ -67,12 +70,18 @@ try {
     const soft = world.addSoftBody({ positions: b.positions, tetrahedra: b.tetrahedra, material: SoftBodyPresets.firmGel });
     const emb = computeBarycentricEmbedding(b.positions, b.positions, b.tetrahedra);
     if (emb.tetIds.length !== b.vertexCount) throw new Error('Unexpected embedding size');
+    const sock = createTetSurfaceSocket([0, 0.05, 0], [0, 1, 0], b.positions, b.tetrahedra);
+    const frame = sampleSurfaceSocket(sock, b.positions);
+    if (!Number.isFinite(frame.position[0])) throw new Error('Invalid socket frame');
 
     const cap = world.growContactCapacities(1024, 2048);
     if (cap.vtCapacity < 1024 || cap.eeCapacity < 2048) throw new Error('growContactCapacities failed');
 
     world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+    world.addCollider({ type: 'cylinder', center: [1, 0, 0], radius: 0.1, halfHeight: 0.2 });
     world.step(2);
+    const tel = await world.readTelemetry();
+    if (tel.length !== 2) throw new Error('Unexpected telemetry count');
     const pos = await cloth.readPositions();
     if (!Number.isFinite(pos[12])) throw new Error('Non-finite position in consumer smoke test');
     if (typeof createWebGLReadbackBridge !== 'function') throw new Error('Missing webgl export');
@@ -86,15 +95,36 @@ try {
 
   console.log('5. Verifying TypeScript .d.ts declarations (including /three)...');
   const tsCheck = `
-    import { createWorld, weldSurfaceMesh, ClothPresets, SoftBodyPresets, type World } from 'nedo-web-sim';
-    import { createThreeBinding, createGeometryFromCloth, createGeometryFromTetMesh, getWebGPUDevice } from 'nedo-web-sim/three';
+    import {
+      createWorld,
+      weldSurfaceMesh,
+      createTetSurfaceSocket,
+      createClothSurfaceSocket,
+      sampleSurfaceSocket,
+      ClothPresets,
+      SoftBodyPresets,
+      type World,
+      type BodyTelemetry,
+      type GrabOptions,
+      type PipelineGroupName,
+      type SurfaceSocket,
+    } from 'nedo-web-sim';
+    import { createThreeBinding, createGeometryFromCloth, createGeometryFromTetMesh, getWebGPUDevice, type ThreeBindingOptions } from 'nedo-web-sim/three';
     import { loadDefaultWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
     export type Check = [
       World,
+      BodyTelemetry,
+      GrabOptions,
+      PipelineGroupName,
+      SurfaceSocket,
+      ThreeBindingOptions,
       typeof createWorld,
       typeof weldSurfaceMesh,
+      typeof createTetSurfaceSocket,
+      typeof createClothSurfaceSocket,
+      typeof sampleSurfaceSocket,
       typeof ClothPresets.cotton,
       typeof SoftBodyPresets.firmGel,
       typeof createThreeBinding,

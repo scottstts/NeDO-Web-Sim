@@ -51,6 +51,9 @@ export function evalTriangleStretching(
   bulk: number,
   slope: number,
   gradOut?: Float32Array,
+  prevPos?: Float32Array | null,
+  strainDamping = 0,
+  invDt = 0,
 ): number {
   const ax = pos[j * 3] - pos[i * 3];
   const ay = pos[j * 3 + 1] - pos[i * 3 + 1];
@@ -77,7 +80,28 @@ export function evalTriangleStretching(
   if (det < 1e-20) {
     density += slope * (det - 1e-20);
   }
-  const energy = area * density;
+  let energy = area * density;
+
+  let s00 = 0, s11 = 0, s01 = 0;
+  if (prevPos && strainDamping > 0 && invDt > 0) {
+    const pax = prevPos[j * 3] - prevPos[i * 3];
+    const pay = prevPos[j * 3 + 1] - prevPos[i * 3 + 1];
+    const paz = prevPos[j * 3 + 2] - prevPos[i * 3 + 2];
+    const pbx = prevPos[k * 3] - prevPos[i * 3];
+    const pby = prevPos[k * 3 + 1] - prevPos[i * 3 + 1];
+    const pbz = prevPos[k * 3 + 2] - prevPos[i * 3 + 2];
+    const fp0x = pax * dm00 + pbx * dm10, fp0y = pay * dm00 + pby * dm10, fp0z = paz * dm00 + pbz * dm10;
+    const fp1x = pax * dm01 + pbx * dm11, fp1y = pay * dm01 + pby * dm11, fp1z = paz * dm01 + pbz * dm11;
+    const d00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
+    const d11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
+    const d01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
+    const tr = d00 + d11;
+    const rate = area * strainDamping * invDt;
+    energy += rate * (mu * (d00 * d00 + d11 * d11 + 2.0 * d01 * d01) + 0.5 * bulk * tr * tr);
+    s00 = rate * (2.0 * mu * d00 + bulk * tr);
+    s11 = rate * (2.0 * mu * d11 + bulk * tr);
+    s01 = rate * (2.0 * mu * d01);
+  }
 
   if (gradOut) {
     const deriv = det < 1e-20 ? slope : (bulk * (ratio - 1.0) - mu) / (2.0 * ratio);
@@ -90,12 +114,12 @@ export function evalTriangleStretching(
     const c0y = crz * f0x - crx * f0z;
     const c0z = crx * f0y - cry * f0x;
 
-    const p0x = area * (mu * f0x + 2.0 * deriv * c1x);
-    const p0y = area * (mu * f0y + 2.0 * deriv * c1y);
-    const p0z = area * (mu * f0z + 2.0 * deriv * c1z);
-    const p1x = area * (mu * f1x + 2.0 * deriv * c0x);
-    const p1y = area * (mu * f1y + 2.0 * deriv * c0y);
-    const p1z = area * (mu * f1z + 2.0 * deriv * c0z);
+    const p0x = area * (mu * f0x + 2.0 * deriv * c1x) + f0x * s00 + f1x * s01;
+    const p0y = area * (mu * f0y + 2.0 * deriv * c1y) + f0y * s00 + f1y * s01;
+    const p0z = area * (mu * f0z + 2.0 * deriv * c1z) + f0z * s00 + f1z * s01;
+    const p1x = area * (mu * f1x + 2.0 * deriv * c0x) + f0x * s01 + f1x * s11;
+    const p1y = area * (mu * f1y + 2.0 * deriv * c0y) + f0y * s01 + f1y * s11;
+    const p1z = area * (mu * f1z + 2.0 * deriv * c0z) + f0z * s01 + f1z * s11;
 
     const g1x = p0x * dm00 + p1x * dm01;
     const g1y = p0y * dm00 + p1y * dm01;
@@ -238,6 +262,10 @@ export function evalTetStableNeoHookean(
   mu: number,
   lam: number,
   gradOut?: Float32Array,
+  prevPos?: Float32Array | null,
+  strainDamping = 0,
+  invDt = 0,
+  barrierJ = 0,
 ): number {
   const e0x = pos[i1 * 3] - pos[i0 * 3], e0y = pos[i1 * 3 + 1] - pos[i0 * 3 + 1], e0z = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
   const e1x = pos[i2 * 3] - pos[i0 * 3], e1y = pos[i2 * 3 + 1] - pos[i0 * 3 + 1], e1z = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
@@ -271,14 +299,55 @@ export function evalTetStableNeoHookean(
     f0x * f0x + f0y * f0y + f0z * f0z +
     f1x * f1x + f1y * f1y + f1z * f1z +
     f2x * f2x + f2y * f2y + f2z * f2z;
-  const energy = volume * (0.5 * mu * (iC - 3.0) + 0.5 * lam * stretch * stretch - (0.5 * mu * mu) / lam);
+  let density = 0.5 * mu * (iC - 3.0) + 0.5 * lam * stretch * stretch - (0.5 * mu * mu) / lam;
+  let pressure = lam * stretch;
+  if (barrierJ > 0 && J < barrierJ) {
+    const kBar = 4.0 * Math.max(lam, mu);
+    const diffJ = J - barrierJ;
+    density += 0.5 * kBar * diffJ * diffJ;
+    pressure += kBar * diffJ;
+  }
+
+  let s00 = 0, s11 = 0, s22 = 0, s01 = 0, s02 = 0, s12 = 0;
+  if (prevPos && strainDamping > 0 && invDt > 0) {
+    const pe0x = prevPos[i1 * 3] - prevPos[i0 * 3], pe0y = prevPos[i1 * 3 + 1] - prevPos[i0 * 3 + 1], pe0z = prevPos[i1 * 3 + 2] - prevPos[i0 * 3 + 2];
+    const pe1x = prevPos[i2 * 3] - prevPos[i0 * 3], pe1y = prevPos[i2 * 3 + 1] - prevPos[i0 * 3 + 1], pe1z = prevPos[i2 * 3 + 2] - prevPos[i0 * 3 + 2];
+    const pe2x = prevPos[i3 * 3] - prevPos[i0 * 3], pe2y = prevPos[i3 * 3 + 1] - prevPos[i0 * 3 + 1], pe2z = prevPos[i3 * 3 + 2] - prevPos[i0 * 3 + 2];
+    const fp0x = pe0x * d00 + pe1x * d10 + pe2x * d20, fp0y = pe0y * d00 + pe1y * d10 + pe2y * d20, fp0z = pe0z * d00 + pe1z * d10 + pe2z * d20;
+    const fp1x = pe0x * d01 + pe1x * d11 + pe2x * d21, fp1y = pe0y * d01 + pe1y * d11 + pe2y * d21, fp1z = pe0z * d01 + pe1z * d11 + pe2z * d21;
+    const fp2x = pe0x * d02 + pe1x * d12 + pe2x * d22, fp2y = pe0y * d02 + pe1y * d12 + pe2y * d22, fp2z = pe0z * d02 + pe1z * d12 + pe2z * d22;
+
+    const e00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
+    const e11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
+    const e22 = 0.5 * ((f2x * f2x + f2y * f2y + f2z * f2z) - (fp2x * fp2x + fp2y * fp2y + fp2z * fp2z));
+    const e01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
+    const e02 = 0.5 * ((f0x * f2x + f0y * f2y + f0z * f2z) - (fp0x * fp2x + fp0y * fp2y + fp0z * fp2z));
+    const e12 = 0.5 * ((f1x * f2x + f1y * f2y + f1z * f2z) - (fp1x * fp2x + fp1y * fp2y + fp1z * fp2z));
+    const tr = e00 + e11 + e22;
+    const rate = strainDamping * invDt;
+    const frobSq = e00 * e00 + e11 * e11 + e22 * e22 + 2.0 * (e01 * e01 + e02 * e02 + e12 * e12);
+    density += rate * (mu * frobSq + 0.5 * lam * tr * tr);
+    const twoMu = 2.0 * mu;
+    s00 = rate * (twoMu * e00 + lam * tr);
+    s11 = rate * (twoMu * e11 + lam * tr);
+    s22 = rate * (twoMu * e22 + lam * tr);
+    s01 = rate * (twoMu * e01);
+    s02 = rate * (twoMu * e02);
+    s12 = rate * (twoMu * e12);
+  }
+  const energy = volume * density;
 
   if (gradOut) {
-    const pressure = lam * stretch;
     // P columns p0, p1, p2
-    const p0x = mu * f0x + pressure * c0x, p0y = mu * f0y + pressure * c0y, p0z = mu * f0z + pressure * c0z;
-    const p1x = mu * f1x + pressure * c1x, p1y = mu * f1y + pressure * c1y, p1z = mu * f1z + pressure * c1z;
-    const p2x = mu * f2x + pressure * c2x, p2y = mu * f2y + pressure * c2y, p2z = mu * f2z + pressure * c2z;
+    const p0x = mu * f0x + pressure * c0x + f0x * s00 + f1x * s01 + f2x * s02;
+    const p0y = mu * f0y + pressure * c0y + f0y * s00 + f1y * s01 + f2y * s02;
+    const p0z = mu * f0z + pressure * c0z + f0z * s00 + f1z * s01 + f2z * s02;
+    const p1x = mu * f1x + pressure * c1x + f0x * s01 + f1x * s11 + f2x * s12;
+    const p1y = mu * f1y + pressure * c1y + f0y * s01 + f1y * s11 + f2y * s12;
+    const p1z = mu * f1z + pressure * c1z + f0z * s01 + f1z * s11 + f2z * s12;
+    const p2x = mu * f2x + pressure * c2x + f0x * s02 + f1x * s12 + f2x * s22;
+    const p2y = mu * f2y + pressure * c2y + f0y * s02 + f1y * s12 + f2y * s22;
+    const p2z = mu * f2z + pressure * c2z + f0z * s02 + f1z * s12 + f2z * s22;
 
     // H = volume * P * Dm_inv^T -> column c of H is volume * (P * row c of Dm_inv)
     const gjx = volume * (p0x * d00 + p1x * d01 + p2x * d02);
@@ -379,6 +448,73 @@ export function evalPointSpring(
     gradOut[vIdx * 3] += stiffness * dx;
     gradOut[vIdx * 3 + 1] += stiffness * dy;
     gradOut[vIdx * 3 + 2] += stiffness * dz;
+  }
+  return 0.5 * stiffness * (dx * dx + dy * dy + dz * dz);
+}
+
+/**
+ * Evaluate a 1-to-4 vertex weighted spring (barycentric / patch grab) with optional
+ * force magnitude cap (`maxForce` in N) and velocity damping (`damping` in N·s/m).
+ */
+export function evalWeightedSpring(
+  pos: Float32Array,
+  prevPos: Float32Array | null,
+  verts: readonly [number, number, number, number],
+  weights: readonly [number, number, number, number],
+  tx: number,
+  ty: number,
+  tz: number,
+  stiffness: number,
+  maxForce = 0,
+  damping = 0,
+  invDt = 0,
+  gradOut?: Float32Array,
+): number {
+  let px = 0, py = 0, pz = 0;
+  let ppx = 0, ppy = 0, ppz = 0;
+  for (let c = 0; c < 4; c++) {
+    const w = weights[c];
+    if (w <= 0) continue;
+    const o = verts[c] * 3;
+    px += w * pos[o];
+    py += w * pos[o + 1];
+    pz += w * pos[o + 2];
+    if (prevPos && damping > 0) {
+      ppx += w * prevPos[o];
+      ppy += w * prevPos[o + 1];
+      ppz += w * prevPos[o + 2];
+    }
+  }
+  const dx = px - tx;
+  const dy = py - ty;
+  const dz = pz - tz;
+  let fx = stiffness * dx;
+  let fy = stiffness * dy;
+  let fz = stiffness * dz;
+  if (prevPos && damping > 0 && invDt > 0) {
+    const scale = damping * invDt;
+    fx += scale * (px - ppx);
+    fy += scale * (py - ppy);
+    fz += scale * (pz - ppz);
+  }
+  if (maxForce > 0) {
+    const fLen = Math.hypot(fx, fy, fz);
+    if (fLen > maxForce) {
+      const s = maxForce / fLen;
+      fx *= s;
+      fy *= s;
+      fz *= s;
+    }
+  }
+  if (gradOut) {
+    for (let c = 0; c < 4; c++) {
+      const w = weights[c];
+      if (w <= 0) continue;
+      const o = verts[c] * 3;
+      gradOut[o] += w * fx;
+      gradOut[o + 1] += w * fy;
+      gradOut[o + 2] += w * fz;
+    }
   }
   return 0.5 * stiffness * (dx * dx + dy * dy + dz * dz);
 }

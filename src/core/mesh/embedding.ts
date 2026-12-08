@@ -222,3 +222,204 @@ export function computeBarycentricEmbedding(
 
   return { tetIds, weights, exteriorCount };
 }
+
+// ── Barycentric Surface Attachment Sockets ──────────────────────────────────
+
+export interface SurfaceSocket {
+  readonly kind: 'triangle' | 'tet';
+  /** Local vertex indices of the enclosing triangle (3) or tetrahedron (4). */
+  readonly vertices: readonly number[];
+  /** Barycentric weights matching `vertices`. */
+  readonly weights: readonly number[];
+  /** Rest-frame local normal (unit vector) used to orient attached props/features. */
+  readonly restNormal: readonly [number, number, number];
+  /** Rest-frame local tangent (unit vector orthogonal to `restNormal`). */
+  readonly restTangent: readonly [number, number, number];
+  /** Inverse rest edge matrix Dm_inv (9 floats for tet, 0 for triangle). */
+  readonly restDmInv?: Float32Array;
+}
+
+export interface SocketSample {
+  position: [number, number, number];
+  normal: [number, number, number];
+  tangent: [number, number, number];
+  bitangent: [number, number, number];
+}
+
+function normalize3(x: number, y: number, z: number, fallback: [number, number, number]): [number, number, number] {
+  const l = Math.hypot(x, y, z);
+  return l > 1e-12 ? [x / l, y / l, z / l] : [fallback[0], fallback[1], fallback[2]];
+}
+
+/**
+ * Create a surface attachment socket embedded in a tetrahedral cage at `restPoint`.
+ * Use `sampleSurfaceSocket(socket, deformedPositions)` to track position + orthonormal frame
+ * for rigid accessories (eyes, hats, cameras, particles) pinned to a deforming soft body.
+ */
+export function createTetSurfaceSocket(
+  restPoint: readonly [number, number, number],
+  restNormal: readonly [number, number, number],
+  tetPositions: Float32Array,
+  tetrahedra: Uint32Array,
+  restTangent?: readonly [number, number, number],
+): SurfaceSocket {
+  const pt = new Float32Array([restPoint[0], restPoint[1], restPoint[2]]);
+  const emb = computeBarycentricEmbedding(pt, tetPositions, tetrahedra);
+  const t = emb.tetIds[0];
+  const i0 = tetrahedra[t * 4];
+  const i1 = tetrahedra[t * 4 + 1];
+  const i2 = tetrahedra[t * 4 + 2];
+  const i3 = tetrahedra[t * 4 + 3];
+
+  const x0 = tetPositions[i0 * 3], y0 = tetPositions[i0 * 3 + 1], z0 = tetPositions[i0 * 3 + 2];
+  const e0x = tetPositions[i1 * 3] - x0, e0y = tetPositions[i1 * 3 + 1] - y0, e0z = tetPositions[i1 * 3 + 2] - z0;
+  const e1x = tetPositions[i2 * 3] - x0, e1y = tetPositions[i2 * 3 + 1] - y0, e1z = tetPositions[i2 * 3 + 2] - z0;
+  const e2x = tetPositions[i3 * 3] - x0, e2y = tetPositions[i3 * 3 + 1] - y0, e2z = tetPositions[i3 * 3 + 2] - z0;
+
+  const c00 = e1y * e2z - e1z * e2y, c01 = e1z * e2x - e1x * e2z, c02 = e1x * e2y - e1y * e2x;
+  const c10 = e2y * e0z - e2z * e0y, c11 = e2z * e0x - e2x * e0z, c12 = e2x * e0y - e2y * e0x;
+  const c20 = e0y * e1z - e0z * e1y, c21 = e0z * e1x - e0x * e1z, c22 = e0x * e1y - e0y * e1x;
+  const det = e0x * c00 + e0y * c01 + e0z * c02;
+  const invDet = Math.abs(det) > 1e-20 ? 1.0 / det : 0.0;
+  const restDmInv = new Float32Array([
+    c00 * invDet, c01 * invDet, c02 * invDet,
+    c10 * invDet, c11 * invDet, c12 * invDet,
+    c20 * invDet, c21 * invDet, c22 * invDet,
+  ]);
+
+  const n = normalize3(restNormal[0], restNormal[1], restNormal[2], [0, 1, 0]);
+  let tVec: [number, number, number];
+  if (restTangent) {
+    const d = restTangent[0] * n[0] + restTangent[1] * n[1] + restTangent[2] * n[2];
+    tVec = normalize3(restTangent[0] - d * n[0], restTangent[1] - d * n[1], restTangent[2] - d * n[2], [1, 0, 0]);
+  } else {
+    const ax = Math.abs(n[0]) < 0.9 ? 1 : 0;
+    const ay = Math.abs(n[0]) < 0.9 ? 0 : 1;
+    tVec = normalize3(n[1] * 0 - n[2] * ay, n[2] * ax - n[0] * 0, n[0] * ay - n[1] * ax, [1, 0, 0]);
+  }
+
+  return {
+    kind: 'tet',
+    vertices: [i0, i1, i2, i3],
+    weights: [emb.weights[0], emb.weights[1], emb.weights[2], emb.weights[3]],
+    restNormal: n,
+    restTangent: tVec,
+    restDmInv,
+  };
+}
+
+/**
+ * Create a surface attachment socket on a cloth triangle `(v0, v1, v2)` with barycentric weights `(w0, w1, w2)`.
+ */
+export function createClothSurfaceSocket(
+  v0: number,
+  v1: number,
+  v2: number,
+  w0: number,
+  w1: number,
+  w2: number,
+): SurfaceSocket {
+  const sum = w0 + w1 + w2;
+  const inv = sum > 1e-12 ? 1 / sum : 1 / 3;
+  return {
+    kind: 'triangle',
+    vertices: [v0, v1, v2],
+    weights: [w0 * inv, w1 * inv, w2 * inv],
+    restNormal: [0, 1, 0],
+    restTangent: [1, 0, 0],
+  };
+}
+
+/**
+ * Evaluate a `SurfaceSocket` on any deformed vertex position array (`Float32Array`, length = 3 * vertexCount).
+ * Pass `out` to avoid allocations in per-frame loops.
+ */
+export function sampleSurfaceSocket(
+  socket: SurfaceSocket,
+  positions: Float32Array,
+  out?: SocketSample,
+): SocketSample {
+  const res: SocketSample = out ?? {
+    position: [0, 0, 0],
+    normal: [0, 1, 0],
+    tangent: [1, 0, 0],
+    bitangent: [0, 0, 1],
+  };
+
+  if (socket.kind === 'triangle') {
+    const i0 = socket.vertices[0] * 3;
+    const i1 = socket.vertices[1] * 3;
+    const i2 = socket.vertices[2] * 3;
+    const w0 = socket.weights[0], w1 = socket.weights[1], w2 = socket.weights[2];
+    const ax = positions[i0], ay = positions[i0 + 1], az = positions[i0 + 2];
+    const bx = positions[i1], by = positions[i1 + 1], bz = positions[i1 + 2];
+    const cx = positions[i2], cy = positions[i2 + 1], cz = positions[i2 + 2];
+    res.position[0] = w0 * ax + w1 * bx + w2 * cx;
+    res.position[1] = w0 * ay + w1 * by + w2 * cy;
+    res.position[2] = w0 * az + w1 * bz + w2 * cz;
+
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const n = normalize3(aby * acz - abz * acy, abz * acx - abx * acz, abx * acy - aby * acx, [0, 1, 0]);
+    const t = normalize3(abx, aby, abz, [1, 0, 0]);
+    const b = normalize3(n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0], [0, 0, 1]);
+    res.normal[0] = n[0]; res.normal[1] = n[1]; res.normal[2] = n[2];
+    res.tangent[0] = t[0]; res.tangent[1] = t[1]; res.tangent[2] = t[2];
+    res.bitangent[0] = b[0]; res.bitangent[1] = b[1]; res.bitangent[2] = b[2];
+    return res;
+  }
+
+  const i0 = socket.vertices[0] * 3;
+  const i1 = socket.vertices[1] * 3;
+  const i2 = socket.vertices[2] * 3;
+  const i3 = socket.vertices[3] * 3;
+  const w0 = socket.weights[0], w1 = socket.weights[1], w2 = socket.weights[2], w3 = socket.weights[3];
+  const x0 = positions[i0], y0 = positions[i0 + 1], z0 = positions[i0 + 2];
+  const x1 = positions[i1], y1 = positions[i1 + 1], z1 = positions[i1 + 2];
+  const x2 = positions[i2], y2 = positions[i2 + 1], z2 = positions[i2 + 2];
+  const x3 = positions[i3], y3 = positions[i3 + 1], z3 = positions[i3 + 2];
+
+  res.position[0] = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+  res.position[1] = w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3;
+  res.position[2] = w0 * z0 + w1 * z1 + w2 * z2 + w3 * z3;
+
+  const dm = socket.restDmInv!;
+  const e0x = x1 - x0, e0y = y1 - y0, e0z = z1 - z0;
+  const e1x = x2 - x0, e1y = y2 - y0, e1z = z2 - z0;
+  const e2x = x3 - x0, e2y = y3 - y0, e2z = z3 - z0;
+
+  const f0x = e0x * dm[0] + e1x * dm[3] + e2x * dm[6];
+  const f0y = e0y * dm[0] + e1y * dm[3] + e2y * dm[6];
+  const f0z = e0z * dm[0] + e1z * dm[3] + e2z * dm[6];
+  const f1x = e0x * dm[1] + e1x * dm[4] + e2x * dm[7];
+  const f1y = e0y * dm[1] + e1y * dm[4] + e2y * dm[7];
+  const f1z = e0z * dm[1] + e1z * dm[4] + e2z * dm[7];
+  const f2x = e0x * dm[2] + e1x * dm[5] + e2x * dm[8];
+  const f2y = e0y * dm[2] + e1y * dm[5] + e2y * dm[8];
+  const f2z = e0z * dm[2] + e1z * dm[5] + e2z * dm[8];
+
+  // Cofactor columns transform normals accurately under arbitrary deformation
+  const c0x = f1y * f2z - f1z * f2y, c0y = f1z * f2x - f1x * f2z, c0z = f1x * f2y - f1y * f2x;
+  const c1x = f2y * f0z - f2z * f0y, c1y = f2z * f0x - f2x * f0z, c1z = f2x * f0y - f2y * f0x;
+  const c2x = f0y * f1z - f0z * f1y, c2y = f0z * f1x - f0x * f1z, c2z = f0x * f1y - f0y * f1x;
+
+  const rn = socket.restNormal;
+  const n = normalize3(
+    c0x * rn[0] + c1x * rn[1] + c2x * rn[2],
+    c0y * rn[0] + c1y * rn[1] + c2y * rn[2],
+    c0z * rn[0] + c1z * rn[1] + c2z * rn[2],
+    [rn[0], rn[1], rn[2]],
+  );
+  const rt = socket.restTangent;
+  const rawTx = f0x * rt[0] + f1x * rt[1] + f2x * rt[2];
+  const rawTy = f0y * rt[0] + f1y * rt[1] + f2y * rt[2];
+  const rawTz = f0z * rt[0] + f1z * rt[1] + f2z * rt[2];
+  const tn = rawTx * n[0] + rawTy * n[1] + rawTz * n[2];
+  const t = normalize3(rawTx - tn * n[0], rawTy - tn * n[1], rawTz - tn * n[2], [rt[0], rt[1], rt[2]]);
+  const b = normalize3(n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0], [0, 0, 1]);
+
+  res.normal[0] = n[0]; res.normal[1] = n[1]; res.normal[2] = n[2];
+  res.tangent[0] = t[0]; res.tangent[1] = t[1]; res.tangent[2] = t[2];
+  res.bitangent[0] = b[0]; res.bitangent[1] = b[1]; res.bitangent[2] = b[2];
+  return res;
+}

@@ -11,7 +11,13 @@ import {
   buildVertexToCornerCSR,
 } from '../../src/core/mesh/topology.ts';
 import { buildContactExclusionFilters } from '../../src/core/mesh/filters.ts';
-import { computeBarycentricEmbedding, weldSurfaceMesh } from '../../src/core/mesh/embedding.ts';
+import {
+  computeBarycentricEmbedding,
+  createClothSurfaceSocket,
+  createTetSurfaceSocket,
+  sampleSurfaceSocket,
+  weldSurfaceMesh,
+} from '../../src/core/mesh/embedding.ts';
 import { validateClothMesh, validateTetMesh } from '../../src/core/mesh/validate.ts';
 import { MeshValidationError } from '../../src/core/types.ts';
 
@@ -106,5 +112,39 @@ describe('Mesh primitives, validation, topology, filters, welding, and embedding
       expect(ry).toBeCloseTo(probes[v * 3 + 1], 5);
       expect(rz).toBeCloseTo(probes[v * 3 + 2], 5);
     }
+  });
+
+  it('evaluates tet and cloth surface sockets accurately under rigid rotation and deformation', () => {
+    const box = createTetBox({ size: [0.4, 0.4, 0.4], cells: [2, 2, 2], center: [0, 0, 0] });
+    const socket = createTetSurfaceSocket([0.1, 0.2, 0.05], [0, 1, 0], box.positions, box.tetrahedra);
+
+    // 90-deg rotation around Z + translation [1, 2, 3]
+    const rotated = new Float32Array(box.positions.length);
+    for (let i = 0; i < box.vertexCount; i++) {
+      const x = box.positions[i * 3], y = box.positions[i * 3 + 1], z = box.positions[i * 3 + 2];
+      rotated[i * 3] = -y + 1.0;
+      rotated[i * 3 + 1] = x + 2.0;
+      rotated[i * 3 + 2] = z + 3.0;
+    }
+    const sample = sampleSurfaceSocket(socket, rotated);
+    expect(sample.position[0]).toBeCloseTo(-0.2 + 1.0, 4);
+    expect(sample.position[1]).toBeCloseTo(0.1 + 2.0, 4);
+    expect(sample.position[2]).toBeCloseTo(0.05 + 3.0, 4);
+    // Rest normal [0, 1, 0] rotates to [-1, 0, 0]
+    expect(sample.normal[0]).toBeCloseTo(-1.0, 4);
+    expect(sample.normal[1]).toBeCloseTo(0.0, 4);
+    expect(sample.normal[2]).toBeCloseTo(0.0, 4);
+    // Orthonormal frame check
+    const dotNT = sample.normal[0] * sample.tangent[0] + sample.normal[1] * sample.tangent[1] + sample.normal[2] * sample.tangent[2];
+    expect(Math.abs(dotNT)).toBeLessThan(1e-5);
+
+    // Cloth triangle socket
+    const triPos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const cSocket = createClothSurfaceSocket(0, 1, 2, 0.25, 0.5, 0.25);
+    const cSample = sampleSurfaceSocket(cSocket, triPos);
+    expect(cSample.position[0]).toBeCloseTo(0.5, 5);
+    expect(cSample.position[1]).toBeCloseTo(0.0, 5);
+    expect(cSample.position[2]).toBeCloseTo(0.25, 5);
+    expect(Math.abs(cSample.normal[1])).toBeCloseTo(1.0, 5);
   });
 });

@@ -575,4 +575,205 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(res.glPosErr).toBeLessThan(1e-4);
     expect(res.glNormErr).toBeLessThan(1e-3);
   });
+
+  test('verifies per-body contactRadius, Rayleigh free-fall invariance, GPU telemetry, readback stream, cofactor skinning, multi-mesh binding, sleeping, and cached pipeline init', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const res = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Shared GPUDevice pipeline cache & async init speed
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const tW1 = performance.now();
+      const w1 = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: { dat: true, selfContact: false },
+      });
+      const firstInitMs = performance.now() - tW1;
+      await w1.warmPipelines(['tet', 'skinning', 'telemetry']);
+      w1.dispose();
+
+      const tW2 = performance.now();
+      const w2 = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: { dat: true, selfContact: false },
+        sleeping: { enabled: true, speedThreshold: 0.04, quietTime: 0.04 },
+      });
+      const cachedInitMs = performance.now() - tW2;
+
+      // 2. Per-body contactRadius: two cubes side-by-side with r=0.0005 vs r=0.008 on y=0 plane
+      const boxA = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [-0.2, 0.06, 0] });
+      const boxB = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [0.2, 0.06, 0] });
+      const bodySmallR = w2.addSoftBody({
+        positions: boxA.positions,
+        tetrahedra: boxA.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.firmGel, contactRadius: 0.0005, dampingRate: 6.0, strainDamping: 0.003 },
+      });
+      const bodyLargeR = w2.addSoftBody({
+        positions: boxB.positions,
+        tetrahedra: boxB.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.firmGel, contactRadius: 0.008, dampingRate: 6.0, strainDamping: 0.003 },
+      });
+      w2.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+      // 3. Multi-mesh binding (2 visual meshes bound to same SoftBody: one cofactor, one recompute!) + getGpuBuffers()
+      const gCof = new THREE.IcosahedronGeometry(0.04, 1);
+      gCof.translate(-0.2, 0.06, 0);
+      const embCof = Nedo.computeBarycentricEmbedding(new Float32Array(gCof.getAttribute('position').array), boxA.positions, boxA.tetrahedra);
+      const meshCof = new THREE.Mesh(gCof, new THREE.MeshStandardMaterial());
+      const bindCof = NedoThree.createThreeBinding({
+        renderer, world: w2, body: bodySmallR, mesh: meshCof, embedding: embCof, normalMode: 'cofactor',
+      });
+
+      const gProxy = new THREE.BoxGeometry(0.08, 0.08, 0.08);
+      gProxy.translate(-0.2, 0.06, 0);
+      const embProxy = Nedo.computeBarycentricEmbedding(new Float32Array(gProxy.getAttribute('position').array), boxA.positions, boxA.tetrahedra);
+      const meshProxy = new THREE.Mesh(gProxy, new THREE.MeshStandardMaterial());
+      const bindProxy = NedoThree.createThreeBinding({
+        renderer, world: w2, body: bodySmallR, mesh: meshProxy, embedding: embProxy, normalMode: 'recompute',
+      });
+
+      const scene = new THREE.Scene();
+      scene.add(meshCof);
+      scene.add(meshProxy);
+      const cam = new THREE.PerspectiveCamera(45, 1, 0.01, 20);
+      cam.position.set(0, 0.2, 0.8);
+      renderer.render(scene, cam);
+
+      // Step to settle
+      for (let f = 0; f < 30; f++) {
+        w2.step(4);
+        bindCof.update();
+        bindProxy.update();
+      }
+      renderer.render(scene, cam);
+
+      // Concurrent readPositions (tests persistent staging + concurrency fallback!) & GPU telemetry
+      const [posA, posB, tel] = await Promise.all([
+        bodySmallR.readPositions(),
+        bodyLargeR.readPositions(),
+        w2.readTelemetry(),
+      ]);
+      const telA = tel.find((t) => t.bodyId === bodySmallR.id)!;
+      const telB = tel.find((t) => t.bodyId === bodyLargeR.id)!;
+
+      // Readback stream (positions + velocities + normals)
+      const stream = bodySmallR.createReadbackStream({ includeVelocities: true, includeNormals: true });
+      const sPos = new Float32Array(bodySmallR.vertexCount * 3);
+      const sVel = new Float32Array(bodySmallR.vertexCount * 3);
+      const sNorm = new Float32Array(bodySmallR.vertexCount * 3);
+      let gotStream = false;
+      for (let k = 0; k < 6 && !gotStream; k++) {
+        stream.scheduleReadback();
+        await new Promise((r) => setTimeout(r, 12));
+        gotStream = stream.consumeLatest(sPos, sVel, sNorm);
+      }
+      let streamPosDiff = 0;
+      for (let i = 0; i < posA.length; i++) streamPosDiff = Math.max(streamPosDiff, Math.abs(sPos[i] - posA[i]));
+
+      // Check cofactor GPU normals are unit length and finite
+      const gpuBufs = bindCof.getGpuBuffers();
+      let cofNormalValid = false;
+      if (gpuBufs && gpuBufs.normal) {
+        const nBytes = gCof.getAttribute('position').count * 12;
+        const st = dev.createBuffer({ size: nBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const enc = dev.createCommandEncoder();
+        enc.copyBufferToBuffer(gpuBufs.normal, 0, st, 0, nBytes);
+        dev.queue.submit([enc.finish()]);
+        await st.mapAsync(GPUMapMode.READ);
+        const nf = new Float32Array(st.getMappedRange());
+        let ok = true;
+        for (let i = 0; i < nf.length; i += 3) {
+          const l = Math.hypot(nf[i], nf[i + 1], nf[i + 2]);
+          if (!Number.isFinite(l) || Math.abs(l - 1) > 1e-3) { ok = false; break; }
+        }
+        cofNormalValid = ok;
+        st.unmap();
+        st.destroy();
+      }
+
+      // Sleeping lifecycle on WebGPU: settle -> sleeps -> step skips -> applyImpulse wakes!
+      for (let k = 0; k < 25 && !(bodySmallR.isSleeping && bodyLargeR.isSleeping); k++) {
+        w2.step(10);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const sleptBoth = bodySmallR.isSleeping && bodyLargeR.isSleeping;
+      w2.step(5);
+      const substepsWhileSleeping = w2.getStats().lastSubstepCount;
+      bodySmallR.applyImpulse([0, 0.5, 0]);
+      const wokeOnImpulse = !bodySmallR.isSleeping;
+      w2.step(4);
+      const substepsAfterWake = w2.getStats().lastSubstepCount;
+
+      stream.dispose();
+      bindCof.dispose();
+      bindProxy.dispose();
+      w2.dispose();
+      renderer.dispose();
+
+      // 4. Rayleigh strainDamping free-fall invariance check (falls at ~0.5*g*t^2 vs global dampingRate)
+      const wFree = await Nedo.createWorld({
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: { dat: false, selfContact: false },
+      });
+      const boxFree = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [0, 2.0, 0] });
+      wFree.addSoftBody({
+        positions: boxFree.positions,
+        tetrahedra: boxFree.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.jelly, dampingRate: 0, strainDamping: 0.01 },
+      });
+      wFree.step(48); // 0.2 s free fall -> expected drop = 0.5 * 9.81 * 0.04 = 0.1962 m
+      const telFree = await wFree.readTelemetry();
+      const dropRayleigh = 2.0 - telFree[0].centerOfMass[1];
+      wFree.dispose();
+
+      return {
+        gpuErrors,
+        firstInitMs,
+        cachedInitMs,
+        minYA: telA.aabbMin[1],
+        minYB: telB.aabbMin[1],
+        contactVertsA: telA.contactVertexCount,
+        gotStream,
+        streamPosDiff,
+        cofNormalValid,
+        hasGpuBufs: Boolean(gpuBufs?.position && gpuBufs?.normal),
+        sleptBoth,
+        substepsWhileSleeping,
+        wokeOnImpulse,
+        substepsAfterWake,
+        dropRayleigh,
+        posBCount: posB.length,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.cachedInitMs).toBeLessThan(80);
+    // Larger contactRadius (8mm) settles visibly higher than smaller contactRadius (0.5mm)
+    expect(res.minYB - res.minYA).toBeGreaterThan(0.004);
+    expect(res.contactVertsA).toBeGreaterThan(0);
+    expect(res.gotStream).toBe(true);
+    expect(res.streamPosDiff).toBeLessThan(1e-5);
+    expect(res.hasGpuBufs).toBe(true);
+    expect(res.cofNormalValid).toBe(true);
+    expect(res.sleptBoth).toBe(true);
+    expect(res.substepsWhileSleeping).toBe(0);
+    expect(res.wokeOnImpulse).toBe(true);
+    expect(res.substepsAfterWake).toBe(4);
+    // Rayleigh strainDamping must NOT slow down gravity free-fall (expected ~0.196 m)
+    expect(res.dropRayleigh).toBeGreaterThan(0.18);
+    expect(res.dropRayleigh).toBeLessThan(0.21);
+  });
 });

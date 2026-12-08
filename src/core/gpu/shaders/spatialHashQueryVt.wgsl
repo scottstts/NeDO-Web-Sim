@@ -1,20 +1,25 @@
-// 27-cell spatial hash + oversized-bucket Vertex-Triangle (VT) broadphase & narrowphase candidate query.
-// Emits active VT pairs directly with explicit overflow counting (never silently drops contacts!).
+// 27-cell adaptive spatial hash + oversized-bucket Vertex-Triangle (VT) broadphase & narrowphase query.
+// Supports per-body `selfContact` opt-out (bit 30 of candPin.w) while keeping inter-body contact active.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
-
-const OVERSIZED_BUCKET: u32 = 32767u;
 
 struct QueryVtParams {
   numVerts: u32,
   numFaces: u32,
   queryRadius: f32,
   vtCap: u32,
+  hashCells: u32,
+  maskXY: u32,
+  shiftY: u32,
+  shiftZ: u32,
+  modZ: i32,
+  offsetsBase: u32,
+  _pad0: u32,
+  _pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: QueryVtParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> surfFaces: array<vec4<u32>>;
-// offsets[0..32768] + offsets[32769] = bitcast<u32>(cellSize)
+@group(0) @binding(2) var<storage, read> surfFaces: array<vec4<u32>>; // w = bodyIdx
 @group(0) @binding(3) var<storage, read> hashOffsets: array<u32>;
 @group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(f)), [2*s+1]=vec4(hi, 0)
 @group(0) @binding(5) var<storage, read> filterRowPtr: array<u32>;
@@ -22,9 +27,9 @@ struct QueryVtParams {
 @group(0) @binding(7) var<storage, read_write> vtPairs: array<vec2<u32>>;
 @group(0) @binding(8) var<storage, read_write> counters: array<atomic<u32>>; // [0]=vtCount, [2]=vtOverflow
 
-fn mod31(v: i32) -> u32 {
-  let r = v % 31;
-  return u32(select(r, r + 31, r < 0));
+fn mod_pos(v: i32, m: i32) -> u32 {
+  let r = v % m;
+  return u32(select(r, r + m, r < 0));
 }
 
 fn point_segment_sq(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
@@ -70,8 +75,9 @@ fn is_filtered(v: u32, f: u32) -> bool {
   return false;
 }
 
-fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32) {
+fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32, allowSelf: bool, vBody: u32) {
   let tri = surfFaces[f];
+  if (!allowSelf && tri.w == vBody) { return; }
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
 
   let a = candPin[tri.x].xyz;
@@ -96,9 +102,12 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flags = bitcast<u32>(candPin[v].w);
   // Bit 31 marks surface vertices (all cloth verts + tet boundary verts)
   if ((flags & 0x80000000u) == 0u) { return; }
+  let allowSelf = (flags & 0x40000000u) != 0u;
+  let vBody = (flags >> 16u) & 0x3fffu;
 
   let p = candPin[v].xyz;
-  let cell = bitcast<f32>(hashOffsets[32769u]);
+  let oBase = params.offsetsBase;
+  let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
   if (cell <= 0.0) { return; }
 
   let cx = i32(floor(p.x / cell));
@@ -111,37 +120,38 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lo0Exp = p - vec3<f32>(rAabb);
   let hi0Exp = p + vec3<f32>(rAabb);
 
-  var kz = mod31(cz - 1);
+  let modZu = u32(params.modZ);
+  var kz = mod_pos(cz - 1, params.modZ);
   for (var dz = 0u; dz < 3u; dz = dz + 1u) {
-    let kzOff = kz * 1024u;
+    let kzOff = kz << params.shiftZ;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
-      let rowBase = kzOff + u32((cy + dy) & 31) * 32u;
+      let rowBase = kzOff | ((u32(cy + dy) & params.maskXY) << params.shiftY);
       for (var dx = -1; dx <= 1; dx = dx + 1) {
-        let key = rowBase + u32((cx + dx) & 31);
-        let start = hashOffsets[key];
-        let end = hashOffsets[key + 1u];
+        let key = rowBase | (u32(cx + dx) & params.maskXY);
+        let start = hashOffsets[oBase + key];
+        let end = hashOffsets[oBase + key + 1u];
         for (var row = start; row < end; row = row + 1u) {
           let w0 = hashOrder[row * 2u];
           let w1 = hashOrder[row * 2u + 1u];
           if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
               w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
               w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-          test_vt_face(v, p, bitcast<u32>(w0.w), rSq);
+          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody);
         }
       }
     }
-    kz = select(kz + 1u, 0u, kz == 30u);
+    kz = select(kz + 1u, 0u, kz + 1u == modZu);
   }
 
-  // Always check the oversized-triangle bucket (empty in typical fine meshes -> 0 extra iterations)
-  let ovStart = hashOffsets[OVERSIZED_BUCKET];
-  let ovEnd = hashOffsets[OVERSIZED_BUCKET + 1u];
+  let ovBucket = params.hashCells - 1u;
+  let ovStart = hashOffsets[oBase + ovBucket];
+  let ovEnd = hashOffsets[oBase + ovBucket + 1u];
   for (var row = ovStart; row < ovEnd; row = row + 1u) {
     let w0 = hashOrder[row * 2u];
     let w1 = hashOrder[row * 2u + 1u];
     if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
         w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
         w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-    test_vt_face(v, p, bitcast<u32>(w0.w), rSq);
+    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody);
   }
 }

@@ -19,10 +19,10 @@ struct VertexGradParams {
 
 // 96-byte aligned analytic collider record (6 vec4s)
 struct AnalyticCollider {
-  // type: 0=plane, 1=sphere, 2=capsule, 3=box; enabled: 0/1
+  // type: 0=plane, 1=sphere, 2=capsule, 3=box, 4=cylinder; enabled: 0/1
   info: vec4<f32>,      // x=type(f32), y=enabled(0/1), z=friction, w=radius
-  p0: vec4<f32>,        // plane normal / sphere center / capsule a / box center
-  p1: vec4<f32>,        // [offset,0,0] / unused / capsule b / box halfExtents
+  p0: vec4<f32>,        // plane normal / sphere center / capsule a / box center / cylinder center
+  p1: vec4<f32>,        // [offset,0,0] / unused / capsule b / box halfExtents / [halfHeight,0,0]
   prevP0: vec4<f32>,
   prevP1: vec4<f32>,
   quat: vec4<f32>,      // current rotation quaternion (x,y,z,w)
@@ -87,6 +87,41 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
     let lenD = length(d);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / lenD, lenD > 1e-7);
     return SdfSample(lenD - c.info.w, n, curC - prevC);
+  }
+  if (ctype == 4u) {
+    // Finite oriented cylinder: center = p0.xyz, radius = info.w, halfHeight = p1.x, local axis Y
+    let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
+    let r = c.info.w;
+    let hh = c.p1.x;
+    let rLen = length(localP.xz);
+    let radDist = rLen - r;
+    let yDist = abs(localP.y) - hh;
+    let rDir = select(vec2<f32>(1.0, 0.0), localP.xz / rLen, rLen > 1e-7);
+    let sy = select(1.0, -1.0, localP.y < 0.0);
+    var gap = 0.0;
+    var localN = vec3<f32>(0.0, 1.0, 0.0);
+    var closestLocal = vec3<f32>(0.0);
+    if (radDist > 0.0 || yDist > 0.0) {
+      let outR = max(radDist, 0.0);
+      let outY = max(yDist, 0.0);
+      gap = length(vec2<f32>(outR, outY));
+      let rawN = vec3<f32>(rDir.x * outR, sy * outY, rDir.y * outR);
+      localN = select(vec3<f32>(0.0, sy, 0.0), rawN / gap, gap > 1e-7);
+      let clR = min(rLen, r);
+      closestLocal = vec3<f32>(rDir.x * clR, clamp(localP.y, -hh, hh), rDir.y * clR);
+    } else if (radDist >= yDist) {
+      gap = radDist;
+      localN = vec3<f32>(rDir.x, 0.0, rDir.y);
+      closestLocal = vec3<f32>(rDir.x * r, localP.y, rDir.y * r);
+    } else {
+      gap = yDist;
+      localN = vec3<f32>(0.0, sy, 0.0);
+      closestLocal = vec3<f32>(localP.x, sy * hh, localP.z);
+    }
+    let worldN = quat_rotate(c.quat, localN);
+    let curW = c.p0.xyz + quat_rotate(c.quat, closestLocal);
+    let prevW = c.prevP0.xyz + quat_rotate(c.prevQuat, closestLocal);
+    return SdfSample(gap, worldN, curW - prevW);
   }
   // Oriented Box: center = p0.xyz, halfExtents = p1.xyz
   let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
@@ -155,9 +190,10 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   var total = (m * vParams.invDt2) * (x - inert) - m * gVec - extForce[i].xyz;
 
   if (vParams.bodyContactStiffness > 0.0 && vParams.numColliders > 0u) {
-    let r = vParams.bodyContactRadius;
+    let vp = vertProps[i];
+    let r = select(vParams.bodyContactRadius, vp.w, vp.w > 0.0);
     let k = vParams.bodyContactStiffness;
-    let vFric = vertProps[i].y;
+    let vFric = vp.y;
     let prevX = pm.xyz;
 
     for (var cIdx = 0u; cIdx < vParams.numColliders; cIdx = cIdx + 1u) {

@@ -1,16 +1,20 @@
-// Spatial hash counting-sort builder for 32x32x31 = 31,744 grid cells + bucket 32,767 for oversized primitives.
-// Guarantees 100% conservative detection at ANY mesh scale without collapsing the hash grid on mixed-scale scenes.
-// Uses workgroup max-reduction for extent (64x fewer global atomics) and writes cellSize directly to offsets[32769].
+// Adaptive spatial hash counting-sort builder supporting BOTH:
+//   - Small tier: 16x16x7 = 1,792 cells + bucket 2,047 oversized (HASH_CELLS = 2,048)
+//   - Large tier: 32x32x31 = 31,744 cells + bucket 32,767 oversized (HASH_CELLS = 32,768)
+// Uses unified [face | edge] histogram/offset buffers so clear & scan run fused in half the dispatches.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 const OVERSIZED_EXTENT_CAP: f32 = 1.0;
-const OVERSIZED_BUCKET: u32 = 32767u;
 
 struct HashBuildParams {
   numPrims: u32,
   primKind: u32,    // 0 = triangles (vec4<u32> faces), 1 = edges (vec2<u32> edges)
   queryRadius: f32,
-  _pad: u32,
+  hashCells: u32,   // 2048 or 32768
+  maskXY: u32,      // 15 or 31
+  shiftY: u32,      // 4 or 5
+  shiftZ: u32,      // 8 or 10
+  modZ: i32,        // 7 or 31
 }
 
 @group(0) @binding(0) var<uniform> params: HashBuildParams;
@@ -18,16 +22,16 @@ struct HashBuildParams {
 @group(0) @binding(2) var<storage, read> primsU32: array<u32>; // 4 u32/face OR 2 u32/edge
 @group(0) @binding(3) var<storage, read_write> centers: array<vec4<f32>>; // [2*p]=vec4(lo, ext), [2*p+1]=vec4(hi, 0)
 @group(0) @binding(4) var<storage, read_write> keys: array<u32>;
-@group(0) @binding(5) var<storage, read_write> countsOrCursors: array<atomic<u32>>; // length 32768
+@group(0) @binding(5) var<storage, read_write> countsOrCursors: array<atomic<u32>>; // length 2 * hashCells
 @group(0) @binding(6) var<storage, read_write> metaU32: array<atomic<u32>>;         // [0]=maxExtentU32, [1]=cellSizeU32
 @group(0) @binding(7) var<storage, read_write> orderOut: array<vec4<f32>>;          // [2*s]=vec4(lo, bitcast(p)), [2*s+1]=vec4(hi, 0)
-@group(0) @binding(8) var<storage, read_write> offsetsOut: array<u32>;              // [32769] = bitcast<u32>(cellSize)
+@group(0) @binding(8) var<storage, read_write> offsetsOut: array<u32>;              // length 2 * (hashCells + 2)
 
 var<workgroup> smemExt: array<f32, 64>;
 
-fn mod31(v: i32) -> u32 {
-  let r = v % 31;
-  return u32(select(r, r + 31, r < 0));
+fn mod_pos(v: i32, m: i32) -> u32 {
+  let r = v % m;
+  return u32(select(r, r + m, r < 0));
 }
 
 @compute @workgroup_size(64)
@@ -89,25 +93,27 @@ fn hash_keys_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
   let maxExt = bitcast<f32>(atomicLoad(&metaU32[0]));
   let bound = select(maxExt * 0.5, maxExt, params.primKind != 0u);
   let cell = (params.queryRadius + bound) * 1.001 + 1e-6;
+  let offsetsBase = params.primKind * (params.hashCells + 2u);
   if (p == 0u) {
     let cellBits = bitcast<u32>(cell);
     atomicStore(&metaU32[1], cellBits);
-    offsetsOut[32769u] = cellBits;
+    offsetsOut[offsetsBase + params.hashCells + 1u] = cellBits;
   }
   if (p >= params.numPrims) { return; }
 
   let loExt = centers[p * 2u];
-  var key = OVERSIZED_BUCKET;
+  var key = params.hashCells - 1u; // oversized bucket
   if (loExt.w <= OVERSIZED_EXTENT_CAP) {
     let hi = centers[p * 2u + 1u].xyz;
     let c = 0.5 * (loExt.xyz + hi);
-    let kx = u32(i32(floor(c.x / cell)) & 31);
-    let ky = u32(i32(floor(c.y / cell)) & 31);
-    let kz = mod31(i32(floor(c.z / cell)));
-    key = kx + 32u * ky + 1024u * kz; // strictly in [0, 31743], disjoint from OVERSIZED_BUCKET
+    let kx = u32(i32(floor(c.x / cell))) & params.maskXY;
+    let ky = u32(i32(floor(c.y / cell))) & params.maskXY;
+    let kz = mod_pos(i32(floor(c.z / cell)), params.modZ);
+    key = kx | (ky << params.shiftY) | (kz << params.shiftZ);
   }
   keys[p] = key;
-  atomicAdd(&countsOrCursors[key], 1u);
+  let countsBase = params.primKind * params.hashCells;
+  atomicAdd(&countsOrCursors[countsBase + key], 1u);
 }
 
 @compute @workgroup_size(64)
@@ -116,7 +122,8 @@ fn hash_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (p >= params.numPrims) { return; }
 
   let key = keys[p];
-  let slot = atomicAdd(&countsOrCursors[key], 1u);
+  let countsBase = params.primKind * params.hashCells;
+  let slot = atomicAdd(&countsOrCursors[countsBase + key], 1u);
   let lo = centers[p * 2u].xyz;
   let hi = centers[p * 2u + 1u].xyz;
   orderOut[slot * 2u] = vec4<f32>(lo, bitcast<f32>(p));

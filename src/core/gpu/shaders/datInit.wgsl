@@ -56,6 +56,33 @@ fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
     let n = select(vec3<f32>(0.0, 1.0, 0.0), d / l, l > 1e-7);
     return vec4<f32>(n, l - c.info.w);
   }
+  if (ctype == 4u) {
+    // Finite oriented cylinder (local axis Y, radius = info.w, halfHeight = p1.x)
+    let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
+    let r = c.info.w;
+    let hh = c.p1.x;
+    let rLen = length(localP.xz);
+    let radDist = rLen - r;
+    let yDist = abs(localP.y) - hh;
+    let rDir = select(vec2<f32>(1.0, 0.0), localP.xz / rLen, rLen > 1e-7);
+    let sy = select(1.0, -1.0, localP.y < 0.0);
+    var gap = 0.0;
+    var localN = vec3<f32>(0.0, 1.0, 0.0);
+    if (radDist > 0.0 || yDist > 0.0) {
+      let outR = max(radDist, 0.0);
+      let outY = max(yDist, 0.0);
+      gap = length(vec2<f32>(outR, outY));
+      let rawN = vec3<f32>(rDir.x * outR, sy * outY, rDir.y * outR);
+      localN = select(vec3<f32>(0.0, sy, 0.0), rawN / gap, gap > 1e-7);
+    } else if (radDist >= yDist) {
+      gap = radDist;
+      localN = vec3<f32>(rDir.x, 0.0, rDir.y);
+    } else {
+      gap = yDist;
+      localN = vec3<f32>(0.0, sy, 0.0);
+    }
+    return vec4<f32>(quat_rotate(c.quat, localN), gap);
+  }
   // Box
   let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
   let h = c.p1.xyz;

@@ -1,5 +1,5 @@
 // GPU-resident indirect dispatch control for zero-stall conditional spatial-hash refresh
-// and pair-count-driven contact & DAT passes (including gated inactive DAT retry sweeps).
+// and pair-count-driven contact & DAT passes (supports adaptive 2048 / 32768 hash tiers).
 // Storage buffers: 5 (<= 8 WebGPU baseline limit).
 
 struct IndirectParams {
@@ -9,8 +9,8 @@ struct IndirectParams {
   vtCap: u32,
   eeCap: u32,
   forceRefresh: u32,
-  _pad0: u32,
-  _pad1: u32,
+  hashCells: u32,     // 2048 (small tier) or 32768 (large tier)
+  smallScan: u32,     // 1 = 1-pass 2048 scan, 0 = fused 3-level 32768 scan
 }
 
 // indirectArgs layout (each entry = 3 u32s = (x, y, z) for dispatchWorkgroupsIndirect):
@@ -19,9 +19,9 @@ struct IndirectParams {
 //   [6..8]   = refreshFaceWg   (ceil(numFaces / 64) if refresh else 0)
 //   [9..11]  = refreshEdgeWg   (ceil(numEdges / 64) if refresh else 0)
 //   [12..14] = refreshVertWg   (ceil(numVerts / 64) if refresh else 0)
-//   [15..17] = refreshScanWg   (128 if refresh else 0)
-//   [18..20] = refreshScan1Wg  (1 if refresh else 0)
-//   [21..23] = refreshClearWg  (256 if refresh else 0 -> clears 32768 cells @ wg_size(128))
+//   [15..17] = refreshScanWg   (small: (2,1,1), large: (128,2,1) if refresh else (0,1,1))
+//   [18..20] = refreshScan1Wg  ((1,2,1) if refresh else (0,1,1))
+//   [21..23] = refreshClearWg  ((2*hashCells/128, 1, 1) if refresh else (0,1,1))
 //   [24..26] = refreshVtPairWg (vtPairWg if refresh just ran else 0 -> gates inactive DAT retries!)
 //   [27..29] = refreshEePairWg (eePairWg if refresh just ran else 0 -> gates inactive DAT retries!)
 
@@ -39,13 +39,19 @@ fn prepare_refresh_indirect() {
     let faceWg = select(0u, (params.numFaces + 63u) / 64u, params.numFaces > 0u);
     let edgeWg = select(0u, (params.numEdges + 63u) / 64u, params.numEdges > 0u);
     let vertWg = (params.numVerts + 63u) / 64u;
+    let clearWg = (params.hashCells * 2u + 127u) / 128u;
 
     indirectArgs[6u] = faceWg; indirectArgs[7u] = 1u; indirectArgs[8u] = 1u;
     indirectArgs[9u] = edgeWg; indirectArgs[10u] = 1u; indirectArgs[11u] = 1u;
     indirectArgs[12u] = vertWg; indirectArgs[13u] = 1u; indirectArgs[14u] = 1u;
-    indirectArgs[15u] = 128u; indirectArgs[16u] = 1u; indirectArgs[17u] = 1u;
-    indirectArgs[18u] = 1u; indirectArgs[19u] = 1u; indirectArgs[20u] = 1u;
-    indirectArgs[21u] = 256u; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
+    if (params.smallScan != 0u) {
+      indirectArgs[15u] = 2u; indirectArgs[16u] = 1u; indirectArgs[17u] = 1u;
+      indirectArgs[18u] = 0u; indirectArgs[19u] = 1u; indirectArgs[20u] = 1u;
+    } else {
+      indirectArgs[15u] = 128u; indirectArgs[16u] = 2u; indirectArgs[17u] = 1u;
+      indirectArgs[18u] = 1u; indirectArgs[19u] = 2u; indirectArgs[20u] = 1u;
+    }
+    indirectArgs[21u] = clearWg; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
 
     counters[0u] = 0u;
     counters[1u] = 0u;

@@ -269,12 +269,12 @@ fn nn_update(
   );
 
   // 6. Coalesced striped group pool (unrolled — zero local array spills, 1 atomic per 32 verts!)
-  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x3fffffffu;
+  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x7fffu;
   let bucket = (baseVid >> 5u) % params.poolBuckets;
   var sumA = vec4<f32>(0.0);
   var sumB = vec4<f32>(0.0);
   if (vid0 + 0u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 0u].w) >> 1u) & 0x3fffffffu;
+    let g = (bitcast<u32>(candPin[vid0 + 0u].w) >> 1u) & 0x7fffu;
     if (g == g0) { sumA = sumA + z.a0; sumB = sumB + z.b0; }
     else {
       let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
@@ -283,7 +283,7 @@ fn nn_update(
     }
   }
   if (vid0 + 1u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 1u].w) >> 1u) & 0x3fffffffu;
+    let g = (bitcast<u32>(candPin[vid0 + 1u].w) >> 1u) & 0x7fffu;
     if (g == g0) { sumA = sumA + z.a1; sumB = sumB + z.b1; }
     else {
       let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
@@ -292,7 +292,7 @@ fn nn_update(
     }
   }
   if (vid0 + 2u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 2u].w) >> 1u) & 0x3fffffffu;
+    let g = (bitcast<u32>(candPin[vid0 + 2u].w) >> 1u) & 0x7fffu;
     if (g == g0) { sumA = sumA + z.a2; sumB = sumB + z.b2; }
     else {
       let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
@@ -301,7 +301,7 @@ fn nn_update(
     }
   }
   if (vid0 + 3u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 3u].w) >> 1u) & 0x3fffffffu;
+    let g = (bitcast<u32>(candPin[vid0 + 3u].w) >> 1u) & 0x7fffu;
     if (g == g0) { sumA = sumA + z.a3; sumB = sumB + z.b3; }
     else {
       let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;

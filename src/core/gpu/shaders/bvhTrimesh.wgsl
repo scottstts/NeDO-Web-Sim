@@ -191,7 +191,8 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   let signVal = select(-1.0, 1.0, dot(relLocal, bestPseudoN) >= 0.0);
   let gap = signVal * dist;
 
-  let r = params.contactRadius;
+  let vp = vertProps[i];
+  let r = select(params.contactRadius, vp.w, vp.w > 0.0);
   let pen = max(r - gap, 0.0);
   if (pen <= 0.0) { return; }
 
@@ -200,7 +201,7 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   let load = params.contactStiffness * (pen / r) * pen;
 
   var totalG = -load * worldN;
-  let muF = min(vertProps[i].y, params.pos.w);
+  let muF = min(vp.y, params.pos.w);
   if (muF > 0.0) {
     let curSurfW = params.pos.xyz + quat_rotate(params.quat, bestLocalPt);
     let prevSurfW = params.prevPos.xyz + quat_rotate(params.prevQuat, bestLocalPt);

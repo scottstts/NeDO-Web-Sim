@@ -99,15 +99,19 @@ At each fixed physics substep `dt` (default `1 / 300 s`), given current position
      - $\Psi = \frac{1}{2}\mu(\|f_0\|^2 + \|f_1\|^2 - 2J) + \frac{1}{2}B(J-1)^2$ (+ linear $C^1$ extension below $\det < 10^{-20}$).
    - **Dihedral Bending ($E_{\text{bend}}$)**: Per interior hinge $(i, j, k, l)$ with shared edge $(k, l)$ and weight $w = k_{\text{edge}} L_0$:
      - $E = \frac{1}{2} w (\theta - \theta_0)^2$, $\theta = \mathrm{atan2}(\hat{e} \cdot (n_1 \times n_2), n_1 \cdot n_2)$, exact analytical gradients $(g_i, g_j, g_k, g_l)$ skipped when any triangle/edge norm $< 10^{-6}$.
-   - **Stable Neo-Hookean Tetrahedra ($E_{\text{tet}}$)**: Per tetrahedron $(i,j,k,l)$ with rest $3\times 3$ inverse $D_m^{-1}$ and volume $V_0$:
+   - **Stable Neo-Hookean Tetrahedra ($E_{\text{tet}}$)** + **Rayleigh Strain-Rate Damping** + **C¹ Jacobian Barrier**: Per tetrahedron $(i,j,k,l)$ with rest $3\times 3$ inverse $D_m^{-1}$ and volume $V_0$:
      - $F = [x_j-x_i, x_k-x_i, x_l-x_i]\,D_m^{-1}$, cofactors $C = [f_1\times f_2, f_2\times f_0, f_0\times f_1]$, $J = f_0 \cdot c_0$, $\alpha = 1 + \mu/\lambda$.
      - $P = \mu F + \lambda(J - \alpha)C$, $H = V_0 P D_m^{-T} = [g_j, g_k, g_l]$, $g_i = -g_j - g_k - g_l$.
+     - Optional rotation-invariant Rayleigh damping (`strainDamping` $\beta > 0$): computes Green-Lagrange strain increment $\Delta E = \frac{1}{2}(F^T F - F_{\text{prev}}^T F_{\text{prev}})$ and adds $P_{\text{damp}} = (\beta / \Delta t)\, F (2\mu\,\Delta E + \lambda\,\mathrm{tr}(\Delta E) I)$ (zero effect on rigid translation or rotation; same 2D form for cloth triangles).
+     - Optional `tetInversionGuard` (default `true`): adds a smooth C¹ soft cubic barrier below $J_{\text{soft}} = \max(2.5\,J_{\min}, 0.15)$ plus exact cubic-Bézier **Tet-DAT** truncation (`datTruncateTet.wgsl`) clamping any candidate step where $J(t) < J_{\min}$ (default `0.05`).
    - **Contact Barrier & Smoothed Coulomb Friction ($E_{\text{collider}}, E_{\text{contact}}$)**:
+     - Per-body configurable `contactRadius` (stored in `vertProps.w`, falling back to world `clothContactRadius` / `bodyContactRadius`).
      - For gap $d < r$: $p = r - d$, $\text{load} = k (p / r) p$, $E = \frac{1}{3}\text{load}\cdot p$, $\nabla E_{\text{normal}} = -\text{load}\,\mathbf{n}$.
      - Tangential relative displacement $u_t = u - (u\cdot\mathbf{n})\mathbf{n}$, $s = \|u_t\|$, smoothing $\epsilon = \epsilon_{\text{fric}}\Delta t$:
        - $f'(s) = \mu_f\,\text{load} \cdot \min(s/\epsilon, 1)(2 - \min(s/\epsilon, 1))$ for $s < \epsilon$, else $\mu_f\,\text{load}$.
    - **Soft Springs / Grab / Stitching ($E_{\text{spring}}$)**:
-     - Point attachment: $E = \frac{1}{2} k \|x_i - p_{\text{target}}\|^2$, $\nabla_i E = k(x_i - p_{\text{target}})$.
+     - Weighted point/patch/barycentric spring (1–4 vertices with weights $\sum w_k = 1$, anchor $x_a = \sum w_k x_k$, velocity damping $c$, and optional `maxForce` cap $F_{\max}$):
+       $r = x_a - p_{\text{target}}$, $f_{\text{spring}} = k r$ clamped to $\|f_{\text{spring}}\| \le F_{\max}$, $f_{\text{damp}} = (c / \Delta t)(x_a - x_a^{\text{prev}})$, $\nabla_{v_k} E = w_k (f_{\text{spring}} + f_{\text{damp}})$.
      - Edge stitch: $g = (x_i - x_j) - r(x_k - x_j)$, $E = \frac{1}{2} k \|g\|^2$.
 
 ### 3.2 Exact NeDO Neural Optimizer Forward Pass (Multi-Group Generalized)
@@ -194,7 +198,7 @@ To run reliably across Apple Silicon (Metal/Dawn), NVIDIA/AMD/Intel (D3D12/Vulka
   - **F16** (`shader-f16`): `4×12` register-tiled GEMM (`@workgroup_size(8, 16)`, `BM = 64` vertices/workgroup, `BK = 12`, padded `sW[12×25]` `vec4<f16>` staging) for linear projections while keeping all LayerNorm statistics, residuals, GELU/SiLU/tanh activations, pooling, and outputs strictly in FP32.
 - **16-byte aligned `vec4<f32>` simulation buffers** (zero WGSL `vec3` stride bugs, 128-bit coalesced loads):
   - `posMass[N]`: `xyz = x_curr`, `w = mass`
-  - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..15 = groupId`, `bits 16..31 = bodyId`)
+  - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..15 = groupId`, `bits 16..29 = bodyId`, `bit 30 = selfContactEnabled`, `bit 31 = isSurf`)
   - `velPrev[N]` / `velCurr[N]`: `xyz = velocity`, `w = damping_or_pad`
   - `inertial[N]`: `xyz = x_inertial`, `w = 0`
   - `gradBuf[N]`: `xyz = gradient` (written deterministically for elasticity; `atomic<u32>` overlay for dynamic contacts)
@@ -247,17 +251,27 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 [Host] device.queue.submit([encoder.finish()])
 ```
 
-### 4.4 Spatial Hash & DAT Contact Pipeline Details
+### 4.4 Spatial Hash, Pipeline Caching & DAT Contact Pipeline Details
 
-- **1 Compute Pass per Substep (Zero Blit Clears)**: Each substep encodes into a single `GPUComputePassEncoder` (`nn_scale_head` clears `poolBuckets` and `groupStats` in-place after reading; cloth stretching + bending corner gathers are fused into `gather_corner_grad_pair`; `nn_reduce_peak`/`nn_reduce_sq` and `hash_centers_extent` use workgroup tree reductions).
-- **Spatial Hash Counting Sort with Packed AABBs (`32×32×31` + oversized bucket `32767`)**: `cond_zero_two_u32` (fused face+edge histogram clear) → `hash_centers_extent` (stores packed `(lo, ext)` / `(hi, 0)` + workgroup max-reduction) → `hash_keys_histogram` (writes `cellSize` directly to `offsets[32769]`) → 3-level Blelloch prefix sum (`scan_add_offsets` writes scatter cursors back into `counts` in-place) → `hash_scatter` (scatters packed `(lo, primIdx)` / `(hi, 0)` AABB pairs into `faceOrder`/`edgeOrder`).
+- **Async Per-Device Pipeline Cache (`pipelineCache.ts`)**: `GPUShaderModule`s and `GPUComputePipeline`s are cached per `GPUDevice` via a `WeakMap` and compiled in parallel via `createComputePipelineAsync()` for the `core` group at `createWorld()` time, with optional pre-warming via `world.warmPipelines(['tet', 'cloth', 'selfContact', 'trimesh', 'skinning', 'telemetry'])` and lazy on-demand compilation for unused feature groups.
+- **1 Compute Pass per Frame (Multi-Substep + Render Export)**: All substeps (`1..maxSubsteps`) plus render export execute inside a **single** `GPUComputePassEncoder` (`nn_scale_head` clears `poolBuckets` and `groupStats` in-place after reading; cloth stretching + bending corner gathers are fused into `gather_corner_grad_pair`; `nnProposeCommitNoDat.wgsl` and `nnProposeDatInit.wgsl` fuse GNN proposal with either direct commit or DAT initialization, eliminating the `proposed` round-trip).
+- **Adaptive Spatial Hash (`2,048` vs `32,768` cells) & Fused Face+Edge Scan**:
+  - Small/medium scenes (`<= 2,048` total surface primitives) automatically select the `16×16×7` (`2,048`-cell) hash tier and scan BOTH face and edge histograms simultaneously in **1 dispatch** (`scan_single_2048`).
+  - Larger scenes (`> 2,048` primitives) select the `32×32×31` (`32,768`-cell) tier and scan both histograms in **3 fused dispatches** (`wgId.y = 0, 1`).
+  - Per-body `selfContact: false` skips intra-body VT/EE pairs in `query_vt`/`query_ee` while preserving inter-body collisions; scenes with no self-contacting or multi-body surface pairs bypass the spatial hash completely.
+  - `contact.refreshMode: 'substep'` runs 1 broadphase build per substep + 1 predict DAT sweep and skips per-iteration conditional broadphase dispatches (vs. `'dat-exact'` default).
 - **Spatially Sorted Query + Direct Pair Emission + Explicit Overflow Reporting**:
   - `query_ee` traverses edges in spatially sorted `hashOrder` order (`tid -> e0`) so SIMDgroups share buckets and deduplicates undirected pairs via `row > tid` (skipping ~13 of 27 neighbor buckets with `end <= tid + 1`). Both `query_vt` and `query_ee` perform sequential packed-AABB rejection before fetching `surfFaces`/`surfEdges`/`candPin`, then run exact distance tests ahead of binary-search `k`-ring topological filtering.
   - Active pairs are emitted directly via `slot = atomicAdd(&pairCounts[kind], 1u)`. If `slot >= capacity`, `atomicAdd(&overflowCounts[kind], 1u)` increments—never silently hidden.
   - Async diagnostic poll after submit inspects `overflowCounts`: if non-zero, fires `world.on('contactOverflow', info)` AND automatically grows pair buffer capacity `2×` before the next frame!
-- **Gated DAT Retry Sweeps & Analytic Collider DAT**:
+- **Tet-DAT Inversion Guard, Gated DAT Retry Sweeps & Analytic Collider DAT**:
+  - `datTruncateTet.wgsl` checks every tetrahedron's cubic volume polynomial $J(t) = \det(F(t))$ along the linear step $x^{(k)} \to x^{\text{proposed}}$ using Bernstein convex-hull fast rejection and monotone critical-point bisection, writing `atomicMin` into `fractionsU32` whenever $J(t) < J_{\min}$.
   - Optional predict DAT retry sweeps (`sw = 1, 2`) gate vertex init, VT/EE pair truncation (`indirectArgs[24..29]`), and commit on `didRefresh` from the prior sweep so inactive retries are 0-workgroup GPU no-ops.
-  - For every analytic collider (`plane`, `sphere`, `capsule`, `box`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
+  - For every analytic collider (`plane`, `sphere`, `capsule`, `box`, `cylinder`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
+- **GPU Telemetry & Zero-Atomic Cofactor Skinning**:
+  - `bodyTelemetry.wgsl` runs 1 workgroup per body to reduce center of mass, total mass, mean velocity, kinetic energy, max speed, world AABB, contact vertex count, grounded mass fraction, and total contact load into an 80-byte-per-body persistent staging buffer (`world.readTelemetry()`).
+  - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72K-vertex barycentric skinning from `0.182 ms` to `0.063 ms/frame`.
+  - Opt-in `WorldOptions.sleeping` monitors per-body max speeds asynchronously without stalling the GPU queue and skips compute dispatches once all bodies sleep, waking immediately on forces, impulses, pins, grabs, collider motion, gravity changes, or resets.
 
 ### 4.5 Precision Policy (`fp32` vs `f16`)
 

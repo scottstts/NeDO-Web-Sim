@@ -144,4 +144,165 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
     expect(res.minY).toBeGreaterThan(-0.02);
     expect(res.minY).toBeLessThan(0.25);
   });
+
+  test('violent 2-grab torture on ultra-soft high-Poisson jelly (nu=0.491) stays inversion-free with Tet-DAT + Rayleigh damping + force-capped barycentric grabs', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        precision: 'fp32',
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          tetInversionGuard: true,
+          tetMinJacobian: 0.05,
+          selfContact: false,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // Exact Jelly-Baby-class ultra-soft near-incompressible material: mu=1200 Pa, K=65000 Pa (nu=0.49094, K/mu=54.2)
+      const mu = 1200;
+      const lam = 65000;
+      const nu = lam / (2 * (lam + mu));
+      const E = 2 * mu * (1 + nu);
+      const sphere = Nedo.createTetSphere({ radius: 0.05, resolution: 4, center: [0, 0.08, 0] });
+      const jelly = world.addSoftBody({
+        positions: sphere.positions,
+        tetrahedra: sphere.tetrahedra,
+        material: {
+          density: 1050,
+          youngModulus: E,
+          poissonRatio: nu,
+          lameShift: false,
+          friction: 0.6,
+          dampingRate: 0.5,
+          strainDamping: 0.004,
+          contactRadius: 0.0005,
+        },
+      });
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+      // Find top-most and right-most vertices for violent 2-grab shake
+      let topV = 0;
+      let sideV = 0;
+      for (let i = 1; i < sphere.vertexCount; i++) {
+        if (sphere.positions[i * 3 + 1] > sphere.positions[topV * 3 + 1]) topV = i;
+        if (sphere.positions[i * 3] > sphere.positions[sideV * 3]) sideV = i;
+      }
+
+      const gTop = jelly.grab(topV, [0, 0.22, 0], { stiffness: 90, maxForce: 3.0, damping: 0.2, radius: 0.025 });
+      const gSide = jelly.grab(sideV, [0.14, 0.14, 0], { stiffness: 90, maxForce: 3.0, damping: 0.2, radius: 0.025 });
+
+      let worstInvDuringShake = 0;
+      for (let f = 0; f < 30; f++) {
+        const t = f / 30;
+        gTop.setTarget([0.08 * Math.sin(t * 24), 0.20 + 0.05 * Math.cos(t * 19), 0.06 * Math.cos(t * 17)]);
+        gSide.setTarget([0.12 * Math.cos(t * 21), 0.10 + 0.06 * Math.sin(t * 25), -0.06 * Math.sin(t * 18)]);
+        world.step(4);
+        if (f % 10 === 9) {
+          const d = await world.readDiagnostics();
+          worstInvDuringShake = Math.max(worstInvDuringShake, d.invertedTetCount);
+        }
+      }
+      gTop.release();
+      gSide.release();
+
+      // Recovery phase
+      for (let f = 0; f < 30; f++) world.step(4);
+      const diagAfter = await world.readDiagnostics();
+      const tel = await world.readTelemetry();
+
+      await world.device!.queue.onSubmittedWorkDone();
+      world.dispose();
+      return {
+        gpuErrors,
+        worstInvDuringShake,
+        invAfter: diagAfter.invertedTetCount,
+        nanDetected: diagAfter.nanDetected,
+        comY: tel[0].centerOfMass[1],
+        minY: tel[0].aabbMin[1],
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.worstInvDuringShake).toBe(0);
+    expect(res.invAfter).toBe(0);
+    expect(res.minY).toBeGreaterThan(-0.005);
+    expect(res.comY).toBeLessThan(0.15);
+  });
+
+  test('substep refreshMode, per-body selfContact inter-body contact, and analytic cylinder collider work cleanly on GPU', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        precision: 'fp32',
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          selfContact: true,
+          refreshMode: 'substep',
+          queryRadius: 0.015,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // Soft body opts out of intra-body selfContact, cloth keeps selfContact: true -> inter-body contact still resolves!
+      const cube = Nedo.createTetBox({ size: [0.16, 0.16, 0.16], cells: [2, 2, 2], center: [0, 0.18, 0] });
+      const soft = world.addSoftBody({
+        positions: cube.positions,
+        tetrahedra: cube.tetrahedra,
+        material: Nedo.SoftBodyPresets.firmGel,
+        selfContact: false,
+      });
+
+      const clothData = Nedo.createClothGrid({ width: 0.35, height: 0.35, segmentsX: 10, segmentsY: 10, center: [0, 0.30, 0] });
+      const cloth = world.addCloth({
+        positions: clothData.positions,
+        triangles: clothData.triangles,
+        material: Nedo.ClothPresets.cotton,
+        selfContact: true,
+      });
+
+      // Analytic cylinder collider pedestal (top at y = 0.10)
+      world.addCollider({ type: 'cylinder', center: [0, 0.05, 0], radius: 0.25, halfHeight: 0.05 });
+
+      for (let f = 0; f < 25; f++) world.step(4);
+      const [diag, tel] = await Promise.all([world.readDiagnostics(), world.readTelemetry()]);
+      const softTel = tel.find((t) => t.bodyId === soft.id)!;
+      const clothTel = tel.find((t) => t.bodyId === cloth.id)!;
+
+      await world.device!.queue.onSubmittedWorkDone();
+      world.dispose();
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        invertedTets: diag.invertedTetCount,
+        activeVt: diag.activeVtPairs,
+        softMinY: softTel.aabbMin[1],
+        softContactVerts: softTel.contactVertexCount,
+        clothComY: clothTel.centerOfMass[1],
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.invertedTets).toBe(0);
+    // Soft body sits on top of cylinder (y=0.10), not falling through
+    expect(res.softMinY).toBeGreaterThan(0.085);
+    expect(res.softContactVerts).toBeGreaterThan(0);
+    // Cloth drapes over soft body (inter-body contact active even with soft.selfContact=false!)
+    expect(res.activeVt).toBeGreaterThan(0);
+    expect(res.clothComY).toBeGreaterThan(0.15);
+  });
 });

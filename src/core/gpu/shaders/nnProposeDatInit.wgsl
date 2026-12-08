@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 The Newton Developers
+// SPDX-License-Identifier: Apache-2.0
+// Fused nn_propose + dat_init pass for solver iterations.
+// Eliminates the `proposed` buffer round-trip and 1 compute dispatch per iteration.
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
+
+struct DatInitParams {
+  numVerts: u32,
+  numColliders: u32,
+  gamma: f32,
+  bodyContactRadius: f32,
+}
+
+struct AnalyticCollider {
+  // type: 0=plane, 1=sphere, 2=capsule, 3=box, 4=cylinder; enabled: 0/1
+  info: vec4<f32>,
+  p0: vec4<f32>,
+  p1: vec4<f32>,
+  prevP0: vec4<f32>,
+  prevP1: vec4<f32>,
+  quat: vec4<f32>,
+  prevQuat: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: DatInitParams;
+@group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> direction: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> groupState: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> pinTargets: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> colliders: array<AnalyticCollider>;
+@group(0) @binding(6) var<storage, read_write> dispBuf: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> fractionsU32: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> refreshFlag: array<atomic<u32>>;
+
+fn quat_conj(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
+  let ctype = u32(c.info.x + 0.5);
+  if (ctype == 0u) {
+    let n = c.p0.xyz;
+    return vec4<f32>(n, dot(p, n) - c.p1.x);
+  }
+  if (ctype == 1u) {
+    let d = p - c.p0.xyz;
+    let l = length(d);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), d / l, l > 1e-7);
+    return vec4<f32>(n, l - c.info.w);
+  }
+  if (ctype == 2u) {
+    let ab = c.p1.xyz - c.p0.xyz;
+    let abSq = dot(ab, ab);
+    let t = select(0.0, clamp(dot(p - c.p0.xyz, ab) / abSq, 0.0, 1.0), abSq > 1e-12);
+    let d = p - (c.p0.xyz + t * ab);
+    let l = length(d);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), d / l, l > 1e-7);
+    return vec4<f32>(n, l - c.info.w);
+  }
+  if (ctype == 4u) {
+    // Finite oriented cylinder (local axis Y, radius = info.w, halfHeight = p1.x)
+    let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
+    let r = c.info.w;
+    let hh = c.p1.x;
+    let rLen = length(localP.xz);
+    let radDist = rLen - r;
+    let yDist = abs(localP.y) - hh;
+    let rDir = select(vec2<f32>(1.0, 0.0), localP.xz / rLen, rLen > 1e-7);
+    let sy = select(1.0, -1.0, localP.y < 0.0);
+    var gap = 0.0;
+    var localN = vec3<f32>(0.0, 1.0, 0.0);
+    if (radDist > 0.0 || yDist > 0.0) {
+      let outR = max(radDist, 0.0);
+      let outY = max(yDist, 0.0);
+      gap = length(vec2<f32>(outR, outY));
+      let rawN = vec3<f32>(rDir.x * outR, sy * outY, rDir.y * outR);
+      localN = select(vec3<f32>(0.0, sy, 0.0), rawN / gap, gap > 1e-7);
+    } else if (radDist >= yDist) {
+      gap = radDist;
+      localN = vec3<f32>(rDir.x, 0.0, rDir.y);
+    } else {
+      gap = yDist;
+      localN = vec3<f32>(0.0, sy, 0.0);
+    }
+    return vec4<f32>(quat_rotate(c.quat, localN), gap);
+  }
+  // Box (ctype == 3u)
+  let localP = quat_rotate(quat_conj(c.quat), p - c.p0.xyz);
+  let h = c.p1.xyz;
+  let q = abs(localP) - h;
+  var gap = 0.0;
+  var localN = vec3<f32>(0.0, 1.0, 0.0);
+  if (q.x > 0.0 || q.y > 0.0 || q.z > 0.0) {
+    let outside = max(q, vec3<f32>(0.0));
+    gap = length(outside);
+    let s = select(vec3<f32>(1.0), vec3<f32>(-1.0), localP < vec3<f32>(0.0));
+    localN = select(vec3<f32>(0.0, 1.0, 0.0), (outside * s) / gap, gap > 1e-7);
+  } else if (q.x >= q.y && q.x >= q.z) {
+    gap = q.x;
+    localN = vec3<f32>(select(1.0, -1.0, localP.x < 0.0), 0.0, 0.0);
+  } else if (q.y >= q.z) {
+    gap = q.y;
+    localN = vec3<f32>(0.0, select(1.0, -1.0, localP.y < 0.0), 0.0);
+  } else {
+    gap = q.z;
+    localN = vec3<f32>(0.0, 0.0, select(1.0, -1.0, localP.z < 0.0));
+  }
+  return vec4<f32>(quat_rotate(c.quat, localN), gap);
+}
+
+@compute @workgroup_size(64)
+fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i == 0u) {
+    atomicStore(&refreshFlag[0], 0u);
+  }
+  if (i >= params.numVerts) { return; }
+
+  let curVec = candPin[i];
+  let cur = curVec.xyz;
+  let flags = bitcast<u32>(curVec.w);
+  let isPinned = (flags & 1u) != 0u;
+
+  var d: vec3<f32>;
+  if (isPinned) {
+    d = pinTargets[i].xyz - cur;
+  } else {
+    let g = (flags >> 1u) & 0x7fffu;
+    let stepScale = exp(groupState[g].xyz);
+    d = stepScale * direction[i].xyz;
+  }
+  dispBuf[i] = vec4<f32>(d, 0.0);
+
+  var tMin = 1.0;
+  let dLenSq = dot(d, d);
+  if (!isPinned && dLenSq > 0.0 && params.numColliders > 0u) {
+    let minGap = 1e-5;
+    for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
+      let col = colliders[cIdx];
+      if (col.info.y < 0.5) { continue; }
+      let gn = eval_sdf_gap_normal(col, cur);
+      let s0 = gn.w - minGap;
+      let dn = dot(gn.xyz, d);
+      if (s0 > 0.0 && s0 + dn < 0.0) {
+        let t = clamp((s0 / (-dn)) * params.gamma, 0.0, 1.0);
+        tMin = min(tMin, t);
+      }
+    }
+  }
+
+  atomicStore(&fractionsU32[i], bitcast<u32>(tMin));
+}

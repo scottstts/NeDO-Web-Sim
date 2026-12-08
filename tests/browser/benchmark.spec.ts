@@ -33,6 +33,11 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
         precision: 'fp32' | 'f16',
         iters: number,
         setup: (w: ReturnType<typeof Nedo.createWorld> extends Promise<infer W> ? W : never) => string,
+        contactOpts: { dat?: boolean; selfContact?: boolean; queryRadius?: number; refreshMode?: 'dat-exact' | 'substep' } = {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.015,
+        },
         warmupSteps = 10,
         benchSteps = 60,
       ) {
@@ -40,7 +45,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
           precision,
           fixedDt: 1 / 300,
           solverIterations: iters,
-          contact: { dat: true, selfContact: true, queryRadius: 0.015 },
+          contact: contactOpts,
         });
         const elements = setup(w);
         w.step(warmupSteps);
@@ -84,13 +89,46 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const precs: ('fp32' | 'f16')[] = caps.shaderF16 ? ['fp32', 'f16'] : ['fp32'];
 
       for (const prec of precs) {
-        // 1. Squishy ball (~1,331 verts, 6,000 tets — matches ~2K/6K squishy ball class)
-        await benchWorkload('Squishy Ball (tets)', prec, 5, (w) => {
+        // 1a. Squishy ball (~1,331 verts, 6,000 tets — dat-exact + selfContact, adaptive 2048-cell scan)
+        await benchWorkload('Squishy Ball (tets, dat-exact)', prec, 5, (w) => {
           const s = Nedo.createTetSphere({ radius: 0.15, resolution: 10, center: [0, 0.35, 0] });
           w.addSoftBody({ positions: s.positions, tetrahedra: s.tetrahedra, material: Nedo.SoftBodyPresets.rubber });
           w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
           return `${s.tetCount} tets`;
         });
+
+        // 1b. Squishy ball (substep refresh mode + selfContact)
+        await benchWorkload(
+          'Squishy Ball (tets, substep)',
+          prec,
+          5,
+          (w) => {
+            const s = Nedo.createTetSphere({ radius: 0.15, resolution: 10, center: [0, 0.35, 0] });
+            w.addSoftBody({ positions: s.positions, tetrahedra: s.tetrahedra, material: Nedo.SoftBodyPresets.rubber });
+            w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+            return `${s.tetCount} tets`;
+          },
+          { dat: true, selfContact: true, queryRadius: 0.015, refreshMode: 'substep' },
+        );
+
+        // 1c. Squishy ball (no self-contact, analytic collider + Tet-DAT)
+        await benchWorkload(
+          'Squishy Ball (tets, no-self)',
+          prec,
+          5,
+          (w) => {
+            const s = Nedo.createTetSphere({ radius: 0.15, resolution: 10, center: [0, 0.35, 0] });
+            w.addSoftBody({
+              positions: s.positions,
+              tetrahedra: s.tetrahedra,
+              material: Nedo.SoftBodyPresets.rubber,
+              selfContact: false,
+            });
+            w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+            return `${s.tetCount} tets`;
+          },
+          { dat: true, selfContact: true, queryRadius: 0.015 },
+        );
 
         // 2. 3-Layer Cloth Sphere (3 x 31x31 = 2,883 verts, 5,400 tris — exact official demo resolution!)
         await benchWorkload('3-Layer Cloth Sphere', prec, 5, (w) => {
@@ -173,6 +211,79 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const editEncodeP50 = editEncodeTimes[Math.floor(editEncodeTimes.length * 0.5)];
       const editEncodeP95 = editEncodeTimes[Math.floor(editEncodeTimes.length * 0.95)];
       wEdit.dispose();
+
+      // 5b. Cold vs Cached createWorld() init benchmark + 72K-vertex cofactor vs recompute GPU skinning benchmark
+      const { THREE, THREE_GPU, NedoThree } = window.__nedoHarness;
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      await renderer.init();
+      const sharedDev = NedoThree.getWebGPUDevice(renderer)!;
+
+      const tInitCold0 = performance.now();
+      const wCold = await Nedo.createWorld({ device: sharedDev, precision: precs[precs.length - 1] });
+      const coldInitMs = performance.now() - tInitCold0;
+      const tWarm0 = performance.now();
+      await wCold.warmPipelines(['tet', 'skinning', 'telemetry']);
+      const warmExtraMs = performance.now() - tWarm0;
+      wCold.dispose();
+
+      const tInitCached0 = performance.now();
+      const wCached = await Nedo.createWorld({
+        device: sharedDev,
+        precision: precs[precs.length - 1],
+        contact: { dat: true, selfContact: false },
+      });
+      const cachedInitMs = performance.now() - tInitCached0;
+
+      // 72K visual vertex barycentric skinning benchmark (recompute vs cofactor)
+      const cage = Nedo.createTetSphere({ radius: 0.15, resolution: 8, center: [0, 0.25, 0] });
+      const skinBody = wCached.addSoftBody({
+        positions: cage.positions,
+        tetrahedra: cage.tetrahedra,
+        material: Nedo.SoftBodyPresets.jelly,
+      });
+      wCached.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+      // IcosahedronGeometry(0.14, 34) => ~23,122 indexed verts or SphereGeometry(0.14, 268, 268) => ~72,361 verts
+      const hiGeomRecomp = new THREE.SphereGeometry(0.14, 268, 268);
+      hiGeomRecomp.translate(0, 0.25, 0);
+      const hiPos = new Float32Array(hiGeomRecomp.getAttribute('position').array);
+      const hiEmb = Nedo.computeBarycentricEmbedding(hiPos, cage.positions, cage.tetrahedra);
+      const hiMeshRecomp = new THREE.Mesh(hiGeomRecomp, new THREE.MeshStandardMaterial());
+      const hiGeomCof = hiGeomRecomp.clone();
+      const hiMeshCof = new THREE.Mesh(hiGeomCof, new THREE.MeshStandardMaterial());
+      const sceneSkin = new THREE.Scene();
+      sceneSkin.add(hiMeshRecomp, hiMeshCof);
+      const camSkin = new THREE.PerspectiveCamera(45, 1, 0.01, 20);
+      camSkin.position.set(0, 0.25, 1);
+      renderer.render(sceneSkin, camSkin);
+
+      const bRecomp = NedoThree.createThreeBinding({
+        renderer, world: wCached, body: skinBody, mesh: hiMeshRecomp, embedding: hiEmb, normalMode: 'recompute',
+      });
+      const bCof = NedoThree.createThreeBinding({
+        renderer, world: wCached, body: skinBody, mesh: hiMeshCof, embedding: hiEmb, normalMode: 'cofactor',
+      });
+      // Prime & step once
+      wCached.step(2);
+      bRecomp.update();
+      bCof.update();
+      await sharedDev.queue.onSubmittedWorkDone();
+
+      const SKIN_FRAMES = 60;
+      const tSkinR0 = performance.now();
+      for (let f = 0; f < SKIN_FRAMES; f++) bRecomp.update();
+      await sharedDev.queue.onSubmittedWorkDone();
+      const skinRecompMs = (performance.now() - tSkinR0) / SKIN_FRAMES;
+
+      const tSkinC0 = performance.now();
+      for (let f = 0; f < SKIN_FRAMES; f++) bCof.update();
+      await sharedDev.queue.onSubmittedWorkDone();
+      const skinCofactorMs = (performance.now() - tSkinC0) / SKIN_FRAMES;
+
+      bRecomp.dispose();
+      bCof.dispose();
+      wCached.dispose();
+      renderer.dispose();
 
       // 6. Optional GPU Stage Breakdown (uses timestamp-query in an isolated pass; never perturbs uninstrumented rows)
       const stageBreakdown: Array<{
@@ -400,6 +511,14 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
           cpuEncodeP50Ms: Number(editEncodeP50.toFixed(3)),
           cpuEncodeP95Ms: Number(editEncodeP95.toFixed(3)),
           avgFrameGpuMs: Number((editTotalMs / 30).toFixed(2)),
+        },
+        initAndSkinning: {
+          coldInitCoreMs: Number(coldInitMs.toFixed(2)),
+          warmExtraGroupsMs: Number(warmExtraMs.toFixed(2)),
+          cachedInitMs: Number(cachedInitMs.toFixed(2)),
+          visualVerts: hiGeomRecomp.getAttribute('position').count,
+          skinRecomputeMsPerFrame: Number(skinRecompMs.toFixed(3)),
+          skinCofactorMsPerFrame: Number(skinCofactorMs.toFixed(3)),
         },
       };
     });

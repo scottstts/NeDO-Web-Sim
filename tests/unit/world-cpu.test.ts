@@ -207,4 +207,67 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     binding.dispose();
     wSkin.dispose();
   });
+
+  it('supports analytic cylinder collider, per-body contactRadius, bulk forces, telemetry, and sleeping/wake', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 200,
+      solverIterations: 4,
+      sleeping: { enabled: true, speedThreshold: 0.05, quietTime: 0.02 },
+    });
+
+    const boxA = createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [0, 0.155, 0] });
+    const soft = world.addSoftBody({
+      positions: boxA.positions,
+      tetrahedra: boxA.tetrahedra,
+      material: { ...SoftBodyPresets.firmGel, contactRadius: 0.004, dampingRate: 8.0, strainDamping: 0.003 },
+    });
+
+    // Analytic cylinder centered at y=0.05, halfHeight=0.05 -> top cap at y=0.10
+    world.addCollider({ type: 'cylinder', center: [0, 0.05, 0], radius: 0.25, halfHeight: 0.05 });
+
+    // Drop & settle onto cylinder top cap
+    world.step(40);
+    const tel = await world.readTelemetry();
+    expect(tel.length).toBe(1);
+    expect(tel[0].bodyId).toBe(soft.id);
+    expect(tel[0].totalMass).toBeGreaterThan(0.5);
+    // Box bottom must be supported near cylinder top (y=0.10), not falling to y < 0.05
+    expect(tel[0].aabbMin[1]).toBeGreaterThan(0.09);
+    expect(tel[0].contactVertexCount).toBeGreaterThan(0);
+    expect(tel[0].groundedMassFraction).toBeGreaterThan(0);
+    expect(tel[0].totalContactLoad).toBeGreaterThan(0);
+
+    // Wait until it enters sleep
+    for (let i = 0; i < 60 && !soft.isSleeping; i++) {
+      world.step(4);
+    }
+    expect(soft.isSleeping).toBe(true);
+    const posSleepBefore = await soft.readPositions();
+    world.step(10); // skipped while sleeping!
+    expect(world.getStats().lastSubstepCount).toBe(0);
+    const posSleepAfter = await soft.readPositions();
+    expect(posSleepAfter[1]).toBeCloseTo(posSleepBefore[1], 7);
+
+    // Bulk external forces wake the body immediately
+    const bulkF = new Float32Array(soft.vertexCount * 3);
+    for (let i = 0; i < soft.vertexCount; i++) bulkF[i * 3 + 1] = 20.0;
+    soft.setExternalForces(bulkF);
+    expect(soft.isSleeping).toBe(false);
+    world.step(4);
+    expect(world.getStats().lastSubstepCount).toBe(4);
+    const posWoken = await soft.readPositions();
+    expect(posWoken[1]).toBeGreaterThan(posSleepBefore[1]);
+
+    // Non-blocking readback stream works in CPU-ref mode too
+    const stream = soft.createReadbackStream({ includeVelocities: true });
+    expect(stream.scheduleReadback()).toBe(true);
+    const sp = new Float32Array(soft.vertexCount * 3);
+    const sv = new Float32Array(soft.vertexCount * 3);
+    expect(stream.consumeLatest(sp, sv)).toBe(true);
+    expect(sp[1]).toBeCloseTo(posWoken[1], 6);
+    stream.dispose();
+
+    world.dispose();
+  });
 });

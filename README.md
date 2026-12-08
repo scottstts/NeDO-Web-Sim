@@ -9,14 +9,14 @@ A reusable, production-quality, web-native deformable physics simulation library
 - **Renderer-independent core (`src/core`)**: zero `three`, DOM, or ML runtime (`onnxruntime-web` / `tfjs`) dependencies.
 - **Universal WebGPU baseline compatibility**: every compute pipeline binds **at most 8 storage buffers** (`maxStorageBuffersPerShaderStage = 8`), working across WebGPU adapters without elevated limits.
 - **Full NeDO physics & collision fidelity**:
-  - Cloth 2D membrane stretching + dihedral bending (with optional rest angles)
-  - Volumetric Stable Neo-Hookean tetrahedral soft bodies (Smith et al. 2018) with per-tet stiffness/density fields
-  - GPU 32³ Spatial Hash + 3-level Blelloch prefix sum + Vertex-Triangle (VT) & Edge-Edge (EE) self/inter-body contact & IPC-style smoothed Coulomb friction
-  - Newton-derived separating-plane **Displacement-Aware Truncation (DAT)** with GPU-resident conditional `dispatchWorkgroupsIndirect` spatial-hash refresh (zero CPU-GPU stalls in the inner loop)
-  - Static & kinematic analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`) and **GPU Flat-BVH Triangle Mesh (`trimesh`)** colliders
-  - Point springs (`grab()` / `addSpring()`), garment edge stitches (`addStitch()`), per-body heterogeneous `solverGroup` normalization, and pinned/kinematic vertices
-  - 4-vertex vectorized (`vec4<f32>`) GNN compute kernels with universal **FP32** baseline and optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
-  - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding`)
+  - Cloth 2D membrane stretching + dihedral bending (with optional rest angles) + rotation-invariant Rayleigh strain-rate damping (`strainDamping`)
+  - Volumetric Stable Neo-Hookean tetrahedral soft bodies (Smith et al. 2018) with per-tet stiffness/density fields, rotation-invariant Rayleigh `strainDamping`, C¹ soft Jacobian barrier, and cubic-Bézier **Tet-DAT** anti-inversion truncation (`tetInversionGuard`)
+  - Adaptive GPU Spatial Hash (`2,048` small-scene 1-pass scan or `32,768` fused 3-level Blelloch scan) + Vertex-Triangle (VT) & Edge-Edge (EE) self/inter-body contact & IPC-style smoothed Coulomb friction, with per-body `selfContact`, per-body `contactRadius`, and `'dat-exact'` vs `'substep'` broadphase refresh modes
+  - Newton-derived separating-plane **Displacement-Aware Truncation (DAT)** with GPU-resident conditional `dispatchWorkgroupsIndirect` spatial-hash refresh and single-compute-pass multi-substep execution (zero CPU-GPU stalls in the inner loop)
+  - Static & kinematic analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`) and **GPU Flat-BVH Triangle Mesh (`trimesh`)** colliders
+  - Enhanced interactive constraints: single-vertex, spatial-radius patch, or barycentric-weighted `grab()` with `maxForce` cap and velocity `damping`, bulk `setExternalForces()` / `setVertexForces()`, garment edge stitches (`addStitch()`), per-body heterogeneous `solverGroup` normalization, pinned/kinematic vertices, and optional automatic `sleeping` / `wake()`
+  - Asynchronous parallel shader pipeline compilation with per-`GPUDevice` caching (`warmPipelines()`), fused propose/DAT-init/commit kernels, 4-vertex vectorized (`vec4<f32>`) GNN compute kernels with universal **FP32** baseline and optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
+  - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding` with `'recompute'` or zero-atomic O(V) `'cofactor'` normals), surface attachment sockets (`createTetSurfaceSocket` / `createClothSurfaceSocket` / `sampleSurfaceSocket`), compact GPU body telemetry (`world.readTelemetry()`), and per-body async readback streams (`body.createReadbackStream()`)
 - **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 parameters, Apache-2.0) in compact binary `.nedw` format with CRC32 verification.
 
 ---
@@ -191,28 +191,36 @@ Imported GLTF/OBJ meshes often contain split UV seam vertices or high-resolution
 
 - **`validateClothMesh(positions, triangles)` / `validateTetMesh(positions, tetrahedra)`**: checks finiteness, bounds, degenerate triangles, inverted/zero-volume tetrahedra, and throws typed `MeshValidationError` with exact offending indices.
 - **`weldSurfaceMesh(positions, triangles, epsilon?)`**: welds duplicate UV/normal-seam vertices for watertight simulation topology and returns `{ simPositions, simTriangles, renderToSim, removedDuplicates }`. Pass `renderToSim` to `createThreeBinding({ ..., renderToSim })` to keep original UV seams intact on GPU!
-- **`computeBarycentricEmbedding(visualPositions, tetPositions, tetrahedra)`**: embeds any high-resolution Three.js visual mesh inside a tetrahedral simulation cage. Pass `embedding` to `createThreeBinding({ ..., embedding })` for GPU-accelerated barycentric skinning (`renderSkin.wgsl` + `skinNormals.wgsl`) with matching positions and smooth deformed normals across WebGPU, WebGL, and CPU modes.
+- **`computeBarycentricEmbedding(visualPositions, tetPositions, tetrahedra)`**: embeds any high-resolution Three.js visual mesh inside a tetrahedral simulation cage. Pass `embedding` to `createThreeBinding({ ..., embedding, normalMode })` for GPU-accelerated barycentric skinning (`renderSkin.wgsl`) with either exact area-weighted `'recompute'` normals (default, `< 1e-3` cross-backend parity) or zero-atomic O(V) `'cofactor'` normals (`cof(F) · n_rest`, ~3× faster on dense meshes).
+- **`createTetSurfaceSocket(...)` / `createClothSurfaceSocket(...)` / `sampleSurfaceSocket(socket, positions)`**: attaches rigid accessories (eyes, hats, props, particle emitters) to a deforming cloth or tetrahedral mesh with an orthonormal tangent/normal frame computed via the local deformation gradient.
+- **`world.readTelemetry()` & `body.createReadbackStream()`**: GPU-reduced 80-byte-per-body gameplay telemetry (center of mass, total mass, mean velocity, kinetic energy, max speed, world AABB, grounded mass fraction, contact vertex count, total contact load) and non-blocking triple-buffered `MAP_READ` streams for positions, velocities, and normals.
 
 ---
 
 ## Measured Hardware Benchmarks
 
-Measured via `npm run bench` (Playwright driving real Google Chrome with hardware WebGPU; 60 substeps submitted in 60 Hz batches of 5 substeps at `dt = 1/300 s`, `solverIterations = 5`, `dat = true`, `selfContact = true`, `queryRadius = 0.015 m`):
+Measured via `npm run bench` (Playwright driving real Google Chrome with hardware WebGPU; 60 substeps submitted in 60 Hz batches of 5 substeps at `dt = 1/300 s`, `solverIterations = 5`, `dat = true`, `queryRadius = 0.015 m`):
 
 - **Tested Environment**: Apple M5 (macOS, `vendor: apple`, `architecture: metal-3`), Google Chrome 158, `shader-f16: true`.
 - **Untested Environments**: Windows (D3D12/NVIDIA/AMD), Linux (Vulkan), Safari, Firefox, and iOS/Android mobile GPUs are **untested**; do not assume identical throughput without measuring on target hardware.
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **2.015 ms** | **99.3 FPS** | **1.65×** | 0 |
-| **Squishy Ball** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.940 ms** | **103.1 FPS** | **1.72×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,252 / 80,268 | **3.925 ms** | **51.0 FPS** | **0.85×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,617 / 81,448 | **3.762 ms** | **53.2 FPS** | **0.89×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **9.860 ms** | **20.3 FPS** | **0.34×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **9.787 ms** | **20.4 FPS** | **0.34×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.710 ms** | **117.0 FPS** | **1.95×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.450 ms** | **137.9 FPS** | **2.30×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.475 ms** | **135.6 FPS** | **2.26×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.198 ms** | **166.9 FPS** | **2.78×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.228 ms** | **162.8 FPS** | **2.71×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.940 ms** | **212.8 FPS** | **3.55×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,640 / 81,513 | **3.117 ms** | **64.2 FPS** | **1.07×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 27,052 / 82,989 | **2.480 ms** | **80.6 FPS** | **1.34×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **7.448 ms** | **26.9 FPS** | **0.45×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **5.380 ms** | **37.2 FPS** | **0.62×** | 0 |
 
-- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.97 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
-- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.200 ms` p95** CPU encode time via batched GPU vertex patches and dirty-range force uploads.
+- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`11.3 ms`** cold core compilation (`+3.5 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
+- **72,361-Vertex Barycentric GPU Skinning**: **`0.182 ms/frame`** with `normalMode: 'recompute'` vs. **`0.063 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**2.9× faster**).
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.83 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`31.1 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 
@@ -220,7 +228,7 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 1. **WebGPU required for real-time simulation**: the `'webgpu'` backend requires `navigator.gpu` (Chrome/Edge desktop, Safari 26+, Firefox Nightly/WebGPU). The `'cpu-ref'` backend is intended for deterministic Node.js unit/parity tests and tiny meshes (< ~200 verts), not real-time interactive rendering.
 2. **WebGL 1-frame async latency**: `ThreeBinding` in `'webgl-async-ring'` mode (`WebGLRenderer`) and `AsyncReadbackBridge` apply the latest completed GPU snapshot without blocking the main thread, introducing 1 frame of async readback latency.
-3. **`trimesh` BVH colliders vs. analytic DAT**: `type: 'trimesh'` colliders evaluate signed closest-point contact & friction via GPU Flat-BVH traversal (`bvhTrimesh.wgsl`), while DAT anti-tunneling truncation currently covers analytic colliders (`plane`, `sphere`, `capsule`, `box`) and VT/EE deformable contacts. For thin high-speed rigid obstacles, prefer analytic primitives or conservative `fixedDt`.
+3. **`trimesh` BVH colliders vs. analytic DAT**: `type: 'trimesh'` colliders evaluate signed closest-point contact & friction via GPU Flat-BVH traversal (`bvhTrimesh.wgsl`), while DAT anti-tunneling truncation currently covers analytic colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`), VT/EE deformable contacts, and tetrahedral volume preservation (`datTruncateTet.wgsl`). For thin high-speed rigid obstacles, prefer analytic primitives or conservative `fixedDt`.
 4. **Contact pair buffer capacity & overflow recovery**: default VT/EE capacities (`65,536` / `131,072`) cover dense multi-layer cloth scenes (~100K pairs). Overflow is never silently ignored: pairs exceeding capacity on the overflowing substep are dropped, a non-blocking GPU monitor (and idempotent `readDiagnostics()`) consumes each incident once, clears the GPU overflow counter, fires `world.on('contactOverflow', ...)` once, grows capacities bounded against `device.limits.maxStorageBufferBindingSize`, and forces a fresh spatial-hash rebuild on the next step. Call `world.growContactCapacities(vtCapacity, eeCapacity)` to pre-allocate manually.
 5. **Caller-owned `encodeStep(encoder, count)` semantics**: per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in GPU command order, so multiple `encodeStep()` calls on the same `GPUCommandEncoder` preserve distinct settings. `world.simTime` and `world.stepCount` advance when `encodeStep()` is called; do not discard an encoded command buffer if you rely on those counters staying synchronized with GPU state.
 

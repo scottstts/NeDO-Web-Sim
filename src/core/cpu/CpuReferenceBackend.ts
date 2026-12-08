@@ -11,10 +11,10 @@ import {
   evalContactPotential,
   evalFrictionWork,
   evalHingeBending,
-  evalPointSpring,
   evalStitchConstraint,
   evalTetStableNeoHookean,
   evalTriangleStretching,
+  evalWeightedSpring,
 } from './energyRef.ts';
 import {
   createInitialHistory,
@@ -23,7 +23,7 @@ import {
 } from './nnRef.ts';
 
 export interface CpuAnalyticCollider {
-  type: 'plane' | 'sphere' | 'capsule' | 'box';
+  type: 'plane' | 'sphere' | 'capsule' | 'box' | 'cylinder';
   enabled: boolean;
   friction: number;
   // Current & previous pose parameters
@@ -49,6 +49,9 @@ export interface CpuSceneState {
   groupIds: Uint32Array;
   dampingRates: Float32Array; // per vertex
   frictionCoefs: Float32Array; // per vertex
+  contactRadii: Float32Array; // per vertex (0 = fallback to cfg.bodyContactRadius)
+  faceStrainDamping: Float32Array; // per cloth face (Rayleigh beta in s)
+  tetStrainDamping: Float32Array; // per tet (Rayleigh beta in s)
   graph: CSRGraph;
   // Cloth elements
   faces: Uint32Array;
@@ -67,7 +70,16 @@ export interface CpuSceneState {
   tetMu: Float32Array;
   tetLam: Float32Array;
   // Springs & stitches
-  springs: Array<{ v: number; tx: number; ty: number; tz: number; k: number }>;
+  springs: Array<{
+    verts: [number, number, number, number];
+    weights: [number, number, number, number];
+    tx: number;
+    ty: number;
+    tz: number;
+    k: number;
+    maxForce: number;
+    damping: number;
+  }>;
   stitches: Array<{ i: number; j: number; k: number; r: number; stiffness: number }>;
   colliders: CpuAnalyticCollider[];
   history: OptimizerHistory;
@@ -81,6 +93,8 @@ export interface CpuStepConfig {
   bodyContactRadius: number;
   bodyContactStiffness: number;
   frictionEps: number;
+  tetInversionGuard?: boolean;
+  tetMinJacobian?: number;
 }
 
 function quatConj(q: readonly [number, number, number, number]): [number, number, number, number] {
@@ -104,7 +118,7 @@ function quatRotate(
   ];
 }
 
-function evalAnalyticColliderSDF(
+export function evalAnalyticColliderSDF(
   c: CpuAnalyticCollider,
   px: number,
   py: number,
@@ -148,6 +162,50 @@ function evalAnalyticColliderSDF(
     const ny = len > 1e-7 ? dy / len : 1;
     const nz = len > 1e-7 ? dz / len : 0;
     return { gap: len - c.radius, nx, ny, nz, dispX: cx - prevCx, dispY: cy - prevCy, dispZ: cz - prevCz };
+  }
+  if (c.type === 'cylinder') {
+    const [lx, ly, lz] = quatRotate(quatConj(c.quat), px - c.p0[0], py - c.p0[1], pz - c.p0[2]);
+    const r = c.radius;
+    const hh = c.p1[0];
+    const rLen = Math.hypot(lx, lz);
+    const radDist = rLen - r;
+    const yDist = Math.abs(ly) - hh;
+    const rx = rLen > 1e-7 ? lx / rLen : 1;
+    const rz = rLen > 1e-7 ? lz / rLen : 0;
+    const sy = ly < 0 ? -1 : 1;
+    let gap: number;
+    let lnx = 0, lny = 0, lnz = 0;
+    let clx = 0, cly = 0, clz = 0;
+    if (radDist > 0 || yDist > 0) {
+      const outR = Math.max(radDist, 0);
+      const outY = Math.max(yDist, 0);
+      gap = Math.hypot(outR, outY);
+      const inv = gap > 1e-7 ? 1 / gap : 0;
+      lnx = rx * outR * inv;
+      lny = sy * outY * inv;
+      lnz = rz * outR * inv;
+      const clR = Math.min(rLen, r);
+      clx = rx * clR;
+      cly = Math.max(-hh, Math.min(hh, ly));
+      clz = rz * clR;
+    } else if (radDist >= yDist) {
+      gap = radDist;
+      lnx = rx; lny = 0; lnz = rz;
+      clx = rx * r; cly = ly; clz = rz * r;
+    } else {
+      gap = yDist;
+      lnx = 0; lny = sy; lnz = 0;
+      clx = lx; cly = sy * hh; clz = lz;
+    }
+    const [nx, ny, nz] = quatRotate(c.quat, lnx, lny, lnz);
+    const [curWx, curWy, curWz] = quatRotate(c.quat, clx, cly, clz);
+    const [prevWx, prevWy, prevWz] = quatRotate(c.prevQuat, clx, cly, clz);
+    return {
+      gap, nx, ny, nz,
+      dispX: (c.p0[0] + curWx) - (c.prevP0[0] + prevWx),
+      dispY: (c.p0[1] + curWy) - (c.prevP0[1] + prevWy),
+      dispZ: (c.p0[2] + curWz) - (c.prevP0[2] + prevWz),
+    };
   }
   // Oriented box
   const [lx, ly, lz] = quatRotate(quatConj(c.quat), px - c.p0[0], py - c.p0[1], pz - c.p0[2]);
@@ -276,11 +334,12 @@ export function stepCpuReference(
       let totalZ = mInvDt2 * (candidate[o + 2] - inertial[o + 2]) - m * gz - state.externalForces[o + 2];
 
       if (cfg.bodyContactStiffness > 0) {
+        const contactR = state.contactRadii[i] > 0 ? state.contactRadii[i] : cfg.bodyContactRadius;
         for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
           const col = state.colliders[cIdx];
           if (!col.enabled) continue;
           const sdf = evalAnalyticColliderSDF(col, candidate[o], candidate[o + 1], candidate[o + 2]);
-          const { load } = evalContactPotential(sdf.gap, cfg.bodyContactRadius, cfg.bodyContactStiffness);
+          const { load } = evalContactPotential(sdf.gap, contactR, cfg.bodyContactStiffness);
           if (load > 0) {
             totalX -= load * sdf.nx;
             totalY -= load * sdf.ny;
@@ -305,6 +364,7 @@ export function stepCpuReference(
     }
 
     // Cloth stretching
+    const invDtIter = 1.0 / dt;
     const numFaces = state.faces.length / 3;
     for (let f = 0; f < numFaces; f++) {
       evalTriangleStretching(
@@ -321,6 +381,9 @@ export function stepCpuReference(
         state.faceBulk[f],
         state.faceSlope[f],
         grad,
+        state.positions,
+        state.faceStrainDamping[f],
+        invDtIter,
       );
     }
 
@@ -340,6 +403,7 @@ export function stepCpuReference(
     }
 
     // Tetrahedral Stable Neo-Hookean
+    const barrierJ = cfg.tetInversionGuard ? Math.max((cfg.tetMinJacobian ?? 0.05) * 2.5, 0.15) : 0;
     const numTets = state.tets.length / 4;
     for (let t = 0; t < numTets; t++) {
       evalTetStableNeoHookean(
@@ -354,13 +418,31 @@ export function stepCpuReference(
         state.tetMu[t],
         state.tetLam[t],
         grad,
+        state.positions,
+        state.tetStrainDamping[t],
+        invDtIter,
+        barrierJ,
       );
     }
 
     // Springs & stitches
+    const invDtSpring = 1.0 / dt;
     for (let s = 0; s < state.springs.length; s++) {
       const sp = state.springs[s];
-      evalPointSpring(candidate, sp.v, sp.tx, sp.ty, sp.tz, sp.k, grad);
+      evalWeightedSpring(
+        candidate,
+        state.positions,
+        sp.verts,
+        sp.weights,
+        sp.tx,
+        sp.ty,
+        sp.tz,
+        sp.k,
+        sp.maxForce,
+        sp.damping,
+        invDtSpring,
+        grad,
+      );
     }
     for (let s = 0; s < state.stitches.length; s++) {
       const st = state.stitches[s];

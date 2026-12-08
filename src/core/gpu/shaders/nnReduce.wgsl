@@ -56,7 +56,7 @@ fn nn_reduce_peak(
     isValid = 1u;
     let flags = bitcast<u32>(candPin[i].w);
     let isPinned = (flags & 1u) != 0u;
-    g = (flags >> 1u) & 0x3fffffffu;
+    g = (flags >> 1u) & 0x7fffu;
     if (isPinned) {
       rawGrad[i] = vec4<f32>(0.0);
     } else {
@@ -144,7 +144,7 @@ fn nn_reduce_sq(
   if (i < params.numVerts) {
     let flags = bitcast<u32>(candPin[i].w);
     let isPinned = (flags & 1u) != 0u;
-    g = (flags >> 1u) & 0x3fffffffu;
+    g = (flags >> 1u) & 0x7fffu;
     if (!isPinned) {
       let pk = bitcast<f32>(atomicLoad(&groupStats[g * 4u]));
       let denom = select(1.0, pk, pk > 0.0);

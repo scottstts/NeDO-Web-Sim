@@ -46,6 +46,12 @@ export interface ThreeBindingOptions {
   embedding?: BarycentricEmbedding;
   /** Keep smooth vertex normals synced. Default: true. */
   syncNormals?: boolean;
+  /**
+   * Normal update strategy for barycentric-embedded tet visual meshes on WebGPU:
+   * - `'recompute'` (default): area-weighted smooth triangle normal recomputation on GPU (matches CPU/WebGL `computeVertexNormals`).
+   * - `'cofactor'`: fast O(V) zero-atomic `cof(F) * n_rest` normal transform inside `renderSkin.wgsl` (eliminates all triangle atomic passes on high-res visual meshes).
+   */
+  normalMode?: 'recompute' | 'cofactor';
   /** Disable frustum culling on deforming mesh so it never clips out of bounds. Default: true. */
   disableFrustumCulling?: boolean;
 }
@@ -62,11 +68,17 @@ export interface ThreeBinding {
    * - In `'cpu'` mode: copies CPU positions synchronously.
    */
   update(encoder?: GPUCommandEncoder): void;
+  /**
+   * Returns the live GPU vertex/normal `GPUBuffer` handles backing this mesh in `'webgpu-direct'` mode
+   * (useful for custom TSL `NodeMaterial` / `StorageBufferAttribute` pipelines). Returns `null` on WebGL/CPU.
+   */
+  getGpuBuffers(): { position: GPUBuffer; normal: GPUBuffer | null } | null;
   dispose(): void;
 }
 
 interface GpuSkinResources {
   uniformBuf: GPUBuffer;
+  restNormBuf: GPUBuffer | null;
   mapIdsBuf: GPUBuffer;
   weightsBuf: GPUBuffer;
   outPosBuf: GPUBuffer;
@@ -77,7 +89,7 @@ interface GpuSkinResources {
   normBindGroup: GPUBindGroup | null;
   numVisTris: number;
   renderVertCount: number;
-  mode: 0 | 1;
+  mode: 0 | 1 | 2;
 }
 
 /**
@@ -116,6 +128,7 @@ export function createGeometryFromTetMesh(
 export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   const { renderer, world, body, mesh, renderToSim, embedding } = options;
   const syncNormals = options.syncNormals ?? true;
+  const normalMode = options.normalMode ?? 'recompute';
   if (options.disableFrustumCulling ?? true) {
     mesh.frustumCulled = false;
   }
@@ -127,10 +140,35 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   }
 
   let normAttr = geometry.getAttribute('normal') as BufferAttribute | undefined;
-  if (syncNormals && (!normAttr || normAttr.itemSize !== 3)) {
-    normAttr = new BufferAttribute(new Float32Array(posAttr.count * 3), 3);
-    geometry.setAttribute('normal', normAttr);
+  let hasInitialRestNormals = false;
+  if (normAttr && normAttr.itemSize === 3) {
+    const arr = normAttr.array as Float32Array;
+    for (let i = 0; i < Math.min(arr.length, 96); i++) {
+      if (Math.abs(arr[i]) > 1e-6) {
+        hasInitialRestNormals = true;
+        break;
+      }
+    }
   }
+  if (syncNormals && (!normAttr || normAttr.itemSize !== 3)) {
+    geometry.computeVertexNormals();
+    normAttr = geometry.getAttribute('normal') as BufferAttribute | undefined;
+    if (!normAttr || normAttr.itemSize !== 3) {
+      normAttr = new BufferAttribute(new Float32Array(posAttr.count * 3), 3);
+      geometry.setAttribute('normal', normAttr);
+    } else {
+      hasInitialRestNormals = true;
+    }
+  } else if (syncNormals && !hasInitialRestNormals && embedding && normalMode === 'cofactor') {
+    geometry.computeVertexNormals();
+    normAttr = geometry.getAttribute('normal') as BufferAttribute;
+    hasInitialRestNormals = true;
+  }
+  // Snapshot rest normals before any GPU/CPU overwrite so cofactor normal skinning stays exact across topology rebuilds
+  const restNormalsSnapshot =
+    embedding && syncNormals && hasInitialRestNormals && normAttr
+      ? new Float32Array(normAttr.array as Float32Array)
+      : null;
 
   const renderVertCount = posAttr.count;
   const rendererDevice = getWebGPUDevice(renderer);
@@ -166,14 +204,15 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     const gpu = nedoWorld._gpuBackend;
     if (!gpu || !world.device) return null;
 
-    // Ensure topology is built so posMass/packedNorm/tets buffers and offsets are valid
+    // Ensure topology is built so posMass/packedNorm/tets/tetData buffers and offsets are valid
     const { vertOffset, tetOffset } = nedoWorld._getBodyOffsets(body);
-    if (!gpu.posMassBuffer || !gpu.packedNormBuffer || !gpu.tetsBuffer) {
+    if (!gpu.posMassBuffer || !gpu.packedNormBuffer || !gpu.tetsBuffer || !gpu.tetDataBuffer) {
       return null;
     }
 
     const dev = world.device;
-    const skinMode: 0 | 1 = embedding ? 1 : 0;
+    const useCofactor = Boolean(embedding && syncNormals && normalMode === 'cofactor' && restNormalsSnapshot);
+    const skinMode: 0 | 1 | 2 = embedding ? (useCofactor ? 2 : 1) : 0;
 
     const uniformData = new Uint32Array([renderVertCount, skinMode, vertOffset, tetOffset]);
     const uniformBuf = dev.createBuffer({
@@ -185,6 +224,9 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     new Uint32Array(uniformBuf.getMappedRange()).set(uniformData);
     uniformBuf.unmap();
 
+    const restNormBuf = useCofactor && restNormalsSnapshot
+      ? createStorageBufferWithData(dev, `nedo-skin-restnorm-${body.id}`, restNormalsSnapshot)
+      : null;
     const idsArr = embedding ? embedding.tetIds : renderToSim!;
     const mapIdsBuf = createStorageBufferWithData(dev, `nedo-skin-ids-${body.id}`, idsArr);
     const weightsArr = embedding ? embedding.weights : new Float32Array(4);
@@ -197,12 +239,13 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
       entries: [
         { binding: 0, resource: { buffer: uniformBuf } },
         { binding: 1, resource: { buffer: gpu.posMassBuffer } },
-        { binding: 2, resource: { buffer: gpu.packedNormBuffer } },
+        { binding: 2, resource: { buffer: restNormBuf ?? gpu.packedNormBuffer } },
         { binding: 3, resource: { buffer: gpu.tetsBuffer } },
-        { binding: 4, resource: { buffer: mapIdsBuf } },
-        { binding: 5, resource: { buffer: weightsBuf } },
-        { binding: 6, resource: { buffer: outPosBuf } },
-        { binding: 7, resource: { buffer: outNormBuf } },
+        { binding: 4, resource: { buffer: gpu.tetDataBuffer } },
+        { binding: 5, resource: { buffer: mapIdsBuf } },
+        { binding: 6, resource: { buffer: weightsBuf } },
+        { binding: 7, resource: { buffer: outPosBuf } },
+        { binding: 8, resource: { buffer: outNormBuf } },
       ],
     });
 
@@ -249,6 +292,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
 
     skinRes = {
       uniformBuf,
+      restNormBuf,
       mapIdsBuf,
       weightsBuf,
       outPosBuf,
@@ -267,6 +311,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   function destroyGpuSkin(): void {
     if (!skinRes) return;
     skinRes.uniformBuf.destroy();
+    skinRes.restNormBuf?.destroy();
     skinRes.mapIdsBuf.destroy();
     skinRes.weightsBuf.destroy();
     skinRes.outPosBuf.destroy();
@@ -388,7 +433,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
             }
             pass.end();
             enc.copyBufferToBuffer(skin.outPosBuf, 0, threePosBuf, 0, posByteLen);
-            if (threeNormBuf && (skin.mode === 0 || (skin.mode === 1 && skin.normBindGroup))) {
+            if (threeNormBuf && (skin.mode === 0 || skin.mode === 2 || (skin.mode === 1 && skin.normBindGroup))) {
               enc.copyBufferToBuffer(skin.outNormBuf, 0, threeNormBuf, 0, posByteLen);
             }
           } else {
@@ -431,6 +476,16 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
         const p = nedoWorld._readBodyPositionsSync(body, dst);
         applyCpuSnapshot(p, null);
       }
+    },
+
+    getGpuBuffers() {
+      if (disposed || mode !== 'webgpu-direct' || !world.device) return null;
+      const posByteLen = renderVertCount * 12;
+      const position = getOrCreateThreeAttributeBuffer(renderer, posAttr, posByteLen);
+      if (!position) return null;
+      const normal =
+        syncNormals && normAttr ? getOrCreateThreeAttributeBuffer(renderer, normAttr, posByteLen) : null;
+      return { position, normal };
     },
 
     dispose() {
