@@ -17,7 +17,7 @@ struct QueryEeParams {
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> surfEdges: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> hashOffsets: array<u32>; // [32769] = bitcast<u32>(cellSize)
-@group(0) @binding(4) var<storage, read> hashOrder: array<u32>;
+@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(e)), [2*s+1]=vec4(hi, 0)
 @group(0) @binding(5) var<storage, read> filterRowPtr: array<u32>;
 @group(0) @binding(6) var<storage, read> filterColIdx: array<u32>;
 @group(0) @binding(7) var<storage, read_write> eePairs: array<vec2<u32>>;
@@ -86,22 +86,14 @@ fn test_ee_pair(
   ea: vec2<u32>,
   p: vec3<f32>,
   q: vec3<f32>,
-  lo0: vec3<f32>,
-  hi0: vec3<f32>,
   e1: u32,
   rSq: f32,
-  rAabbSq: f32,
 ) {
   let eb = surfEdges[e1];
   if (ea.x == eb.x || ea.x == eb.y || ea.y == eb.x || ea.y == eb.y) { return; }
 
   let u = candPin[eb.x].xyz;
   let v = candPin[eb.y].xyz;
-  let lo1 = min(u, v);
-  let hi1 = max(u, v);
-  let gapV = max(max(lo0 - hi1, lo1 - hi0), vec3<f32>(0.0));
-  if (dot(gapV, gapV) >= rAabbSq) { return; }
-
   if (segment_dist_sq(p, q, u, v, params.edgeEps) >= rSq) { return; }
   if (is_filtered(e0, e1)) { return; }
 
@@ -115,61 +107,84 @@ fn test_ee_pair(
 
 @compute @workgroup_size(64)
 fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let e0 = gid.x;
-  if (e0 >= params.numEdges) { return; }
+  let tid = gid.x;
+  if (tid >= params.numEdges) { return; }
 
   let cell = bitcast<f32>(hashOffsets[32769u]);
   if (cell <= 0.0) { return; }
 
+  // Traverse edges in spatially sorted hash order with packed AABBs:
+  // - All threads in a SIMDgroup share the same bucket -> uniform loop bounds & L1 broadcast.
+  // - Sequential packed AABB reject eliminates random surfEdges/candPin loads for ~99% of candidates.
+  // - Undirected deduplication via `row > tid` skips ~13 of 27 neighbor buckets (`end <= tid + 1`).
+  let self0 = hashOrder[tid * 2u];
+  let self1 = hashOrder[tid * 2u + 1u];
+  let e0 = bitcast<u32>(self0.w);
+  let lo0 = self0.xyz;
+  let hi0 = self1.xyz;
   let ea = surfEdges[e0];
   let p = candPin[ea.x].xyz;
   let q = candPin[ea.y].xyz;
-  let lo0 = min(p, q);
-  let hi0 = max(p, q);
   let ext0 = max(hi0.x - lo0.x, max(hi0.y - lo0.y, hi0.z - lo0.z));
 
   let r = params.queryRadius;
   let rSq = r * r;
-  let rAabbSq = (r + 1e-6) * (r + 1e-6);
+  let rAabb = r + 1e-6;
+  let lo0Exp = lo0 - vec3<f32>(rAabb);
+  let hi0Exp = hi0 + vec3<f32>(rAabb);
 
   let ovStart = hashOffsets[OVERSIZED_BUCKET];
   let ovEnd = hashOffsets[OVERSIZED_BUCKET + 1u];
 
   if (ext0 <= OVERSIZED_EXTENT_CAP) {
-    let mid = 0.5 * (p + q);
+    let mid = 0.5 * (lo0 + hi0);
     let cx = i32(floor(mid.x / cell));
     let cy = i32(floor(mid.y / cell));
     let cz = i32(floor(mid.z / cell));
 
-    // Normal vs normal (emit once via e1 > e0)
-    for (var dz = -1; dz <= 1; dz = dz + 1) {
-      let kz = mod31(cz + dz) * 1024u;
+    // Normal vs normal (emit once via `row > tid`; 27-neighborhood is symmetric even under hash wrap)
+    var kz = mod31(cz - 1);
+    for (var dz = 0u; dz < 3u; dz = dz + 1u) {
+      let kzOff = kz * 1024u;
       for (var dy = -1; dy <= 1; dy = dy + 1) {
-        let ky = u32((cy + dy) & 31) * 32u;
+        let rowBase = kzOff + u32((cy + dy) & 31) * 32u;
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-          let key = kz + ky + u32((cx + dx) & 31);
-          let start = hashOffsets[key];
+          let key = rowBase + u32((cx + dx) & 31);
           let end = hashOffsets[key + 1u];
+          if (end <= tid + 1u) { continue; }
+          let start = max(hashOffsets[key], tid + 1u);
           for (var row = start; row < end; row = row + 1u) {
-            let e1 = hashOrder[row];
-            if (e1 <= e0) { continue; }
-            test_ee_pair(e0, ea, p, q, lo0, hi0, e1, rSq, rAabbSq);
+            let w0 = hashOrder[row * 2u];
+            let w1 = hashOrder[row * 2u + 1u];
+            if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
+                w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
+                w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
+            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq);
           }
         }
       }
+      kz = select(kz + 1u, 0u, kz == 30u);
     }
 
     // Normal vs oversized (emitted once from the normal edge's thread)
     for (var row = ovStart; row < ovEnd; row = row + 1u) {
-      let e1 = hashOrder[row];
-      test_ee_pair(e0, ea, p, q, lo0, hi0, e1, rSq, rAabbSq);
+      let w0 = hashOrder[row * 2u];
+      let w1 = hashOrder[row * 2u + 1u];
+      if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
+          w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
+          w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq);
     }
   } else {
-    // Oversized vs oversized (emit once via e1 > e0)
-    for (var row = ovStart; row < ovEnd; row = row + 1u) {
-      let e1 = hashOrder[row];
-      if (e1 <= e0) { continue; }
-      test_ee_pair(e0, ea, p, q, lo0, hi0, e1, rSq, rAabbSq);
+    // Oversized vs oversized (emit once via `row > tid`)
+    let start = max(ovStart, tid + 1u);
+    for (var row = start; row < ovEnd; row = row + 1u) {
+      let w0 = hashOrder[row * 2u];
+      let w1 = hashOrder[row * 2u + 1u];
+      if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
+          w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
+          w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq);
     }
   }
 }

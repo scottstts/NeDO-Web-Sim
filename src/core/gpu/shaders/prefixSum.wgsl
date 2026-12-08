@@ -1,10 +1,9 @@
 // 3-level Blelloch exclusive prefix sum for 32^3 = 32,768 spatial hash cells.
-// Level 1: 128 workgroups of 128 threads (256 elements/wg) -> offsets[32768], blockSums[128]
-// Level 2: 1 workgroup of 64 threads (128 elements) -> scanned blockSums[128], total in offsets[32768]
-// Level 3: 128 workgroups of 128 threads -> adds blockSums[wgId] to offsets[0..32767]
+// Level 3 (scan_add_offsets) also writes the finalized offsets into `counts` in-place
+// so `counts` acts immediately as the scatter cursor buffer with zero extra copy pass!
 // Storage buffers: 3 (<= 8 WebGPU baseline limit).
 
-@group(0) @binding(0) var<storage, read> counts: array<u32>;
+@group(0) @binding(0) var<storage, read_write> counts: array<u32>;
 @group(0) @binding(1) var<storage, read_write> offsets: array<u32>;   // length 32770 (32769 + cellSize slot)
 @group(0) @binding(2) var<storage, read_write> blockSums: array<u32>; // length 128
 
@@ -102,6 +101,11 @@ fn scan_add_offsets(
   let tid = lid.x;
   let base = wgId.x * 256u;
   let add = blockSums[wgId.x];
-  offsets[base + 2u * tid] = offsets[base + 2u * tid] + add;
-  offsets[base + 2u * tid + 1u] = offsets[base + 2u * tid + 1u] + add;
+  let v0 = offsets[base + 2u * tid] + add;
+  let v1 = offsets[base + 2u * tid + 1u] + add;
+  offsets[base + 2u * tid] = v0;
+  offsets[base + 2u * tid + 1u] = v1;
+  // Also populate scatter cursors in-place (counts is no longer needed after scan_blocks!)
+  counts[base + 2u * tid] = v0;
+  counts[base + 2u * tid + 1u] = v1;
 }

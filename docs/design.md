@@ -188,7 +188,10 @@ For each solver iteration $k = 0 \dots K-1$, every vertex $i$ belongs to a solve
 To run reliably across Apple Silicon (Metal/Dawn), NVIDIA/AMD/Intel (D3D12/Vulkan), and mobile GPUs **without requesting elevated device limits**:
 
 - **Strict `<= 8` storage buffers per compute shader** (WebGPU default `maxStorageBuffersPerShaderStage = 8`).
-- **All 113,574 GNN weights packed into 1 single flat `weights` storage buffer** (`454,296 B` FP32; optional `227,148 B` FP16 when `shader-f16` is supported and enabled). LayerNorm scales/biases can be folded into subsequent linear weights offline (as in upstream `FusedOptimizer`) OR evaluated directly in FP32 from the single buffer; we keep exact unfolded weights in `.nedw` and optionally fold at GPU upload time in FP64 on CPU for maximum precision!
+- **All GNN weights packed into 1 single flat `weights` storage buffer** (`113,672` floats = `454,688 B` FP32 / `227,344 B` FP16 when `shader-f16` is supported and enabled, with `mlp0` `[96, 384]` repacked into 4 contiguous `[96, 96]` slices and `dir2` padded to `vec4` for 128-bit `vec4` tiled GEMM loads).
+- **2D Register-Tiled GNN Kernels** (`nnEncode` / `nnUpdate`, 100% standard baseline WGSL, `<= 10 KiB` threadgroup storage):
+  - **FP32**: `4×8` register-tiled GEMM (`@workgroup_size(12, 8)`, `BM = 32` vertices/workgroup, `BK = 16`, padded `sW[16×25]` `vec4<f32>` staging to avoid bank conflicts).
+  - **F16** (`shader-f16`): `4×12` register-tiled GEMM (`@workgroup_size(8, 16)`, `BM = 64` vertices/workgroup, `BK = 12`, padded `sW[12×25]` `vec4<f16>` staging) for linear projections while keeping all LayerNorm statistics, residuals, GELU/SiLU/tanh activations, pooling, and outputs strictly in FP32.
 - **16-byte aligned `vec4<f32>` simulation buffers** (zero WGSL `vec3` stride bugs, 128-bit coalesced loads):
   - `posMass[N]`: `xyz = x_curr`, `w = mass`
   - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..15 = groupId`, `bits 16..31 = bodyId`)
@@ -246,13 +249,14 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 
 ### 4.4 Spatial Hash & DAT Contact Pipeline Details
 
-- **Adaptive Spatial Hash Grid**: `32³ = 32,768` cells for scenes `< 8,000` primitives (only `128 KB` histogram, 64 scan workgroups = `~5 µs`), switching automatically to `64³ = 262,144` cells (`1 MB`) for larger scenes.
-- **GPU Counting Sort**: `clearBuffer(counts)` → `centers_extent` (bitcast `u32` `atomicMax`) → `keys_histogram` → 3-level workgroup Blelloch prefix sum → `scatter_order` → `pack_primitives` (coalesced SoA vertex coordinates).
-- **Direct Pair Emission + Explicit Overflow Reporting**:
-  - `query_vt` and `query_ee` iterate the 27 neighbor cells, test AABB gap + shared-vertex exclusion + exact point-triangle / segment-segment distance `< queryRadius` + binary-search static `k`-ring topological exclusion filter (`filter_rings = 2` default, plus optional `restExclusionRadius` for volumetric meshes).
+- **1 Compute Pass per Substep (Zero Blit Clears)**: Each substep encodes into a single `GPUComputePassEncoder` (`nn_scale_head` clears `poolBuckets` and `groupStats` in-place after reading; cloth stretching + bending corner gathers are fused into `gather_corner_grad_pair`; `nn_reduce_peak`/`nn_reduce_sq` and `hash_centers_extent` use workgroup tree reductions).
+- **Spatial Hash Counting Sort with Packed AABBs (`32×32×31` + oversized bucket `32767`)**: `cond_zero_two_u32` (fused face+edge histogram clear) → `hash_centers_extent` (stores packed `(lo, ext)` / `(hi, 0)` + workgroup max-reduction) → `hash_keys_histogram` (writes `cellSize` directly to `offsets[32769]`) → 3-level Blelloch prefix sum (`scan_add_offsets` writes scatter cursors back into `counts` in-place) → `hash_scatter` (scatters packed `(lo, primIdx)` / `(hi, 0)` AABB pairs into `faceOrder`/`edgeOrder`).
+- **Spatially Sorted Query + Direct Pair Emission + Explicit Overflow Reporting**:
+  - `query_ee` traverses edges in spatially sorted `hashOrder` order (`tid -> e0`) so SIMDgroups share buckets and deduplicates undirected pairs via `row > tid` (skipping ~13 of 27 neighbor buckets with `end <= tid + 1`). Both `query_vt` and `query_ee` perform sequential packed-AABB rejection before fetching `surfFaces`/`surfEdges`/`candPin`, then run exact distance tests ahead of binary-search `k`-ring topological filtering.
   - Active pairs are emitted directly via `slot = atomicAdd(&pairCounts[kind], 1u)`. If `slot >= capacity`, `atomicAdd(&overflowCounts[kind], 1u)` increments—never silently hidden.
   - Async diagnostic poll after submit inspects `overflowCounts`: if non-zero, fires `world.on('contactOverflow', info)` AND automatically grows pair buffer capacity `2×` before the next frame!
-- **Analytic Collider DAT**:
+- **Gated DAT Retry Sweeps & Analytic Collider DAT**:
+  - Optional predict DAT retry sweeps (`sw = 1, 2`) gate vertex init, VT/EE pair truncation (`indirectArgs[24..29]`), and commit on `didRefresh` from the prior sweep so inactive retries are 0-workgroup GPU no-ops.
   - For every analytic collider (`plane`, `sphere`, `capsule`, `box`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
 
 ### 4.5 Precision Policy (`fp32` vs `f16`)

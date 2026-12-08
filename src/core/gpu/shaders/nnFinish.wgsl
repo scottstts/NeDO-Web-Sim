@@ -1,4 +1,5 @@
-// Stage 4 of NeDO GNN: Finalize per-group mean pool -> scale_head(96->96->3) -> update log_scale.
+// Stage 4 of NeDO GNN: Finalize per-group mean pool -> scale_head(96->96->3) -> update log_scale,
+// and clear poolBuckets & groupStats in-place so the solver runs in a single compute pass with zero blit clears!
 // 1 workgroup of 96 threads = 1 solver group g.
 // Storage buffers: 4 (<= 8 WebGPU baseline limit).
 
@@ -10,14 +11,14 @@ struct NnStageParams {
 }
 
 const MIN_LOG_SCALE: f32 = -20.0;
-const W_SCALE0_W: u32 = 103971u;
-const W_SCALE0_B: u32 = 113187u;
-const W_SCALE2_W: u32 = 113283u;
-const W_SCALE2_B: u32 = 113571u;
+const W_SCALE0_W: u32 = 104068u;
+const W_SCALE0_B: u32 = 113284u;
+const W_SCALE2_W: u32 = 113380u;
+const W_SCALE2_B: u32 = 113668u;
 
 @group(0) @binding(0) var<uniform> params: NnStageParams;
-@group(0) @binding(1) var<storage, read> poolBuckets: array<u32>;
-@group(0) @binding(2) var<storage, read> groupStats: array<u32>;
+@group(0) @binding(1) var<storage, read_write> poolBuckets: array<u32>;
+@group(0) @binding(2) var<storage, read_write> groupStats: array<u32>;
 @group(0) @binding(3) var<storage, read> weights: array<f32>;
 @group(0) @binding(4) var<storage, read_write> groupState: array<vec4<f32>>;
 
@@ -37,15 +38,22 @@ fn nn_scale_head(
   if (g >= params.numGroups) { return; }
   let c = lid.x;
 
-  // Sum across all striped pool buckets for group g and divide by vertCount
+  // Sum across all striped pool buckets for group g, clearing each slot in-place for the next iteration
   var sum = 0.0;
   let baseBucket = g * params.poolBuckets;
   for (var b = 0u; b < params.poolBuckets; b = b + 1u) {
-    sum = sum + bitcast<f32>(poolBuckets[(baseBucket + b) * 96u + c]);
+    let idx = (baseBucket + b) * 96u + c;
+    sum = sum + bitcast<f32>(poolBuckets[idx]);
+    poolBuckets[idx] = 0u;
   }
   let vertCount = max(f32(groupStats[g * 4u + 3u]), 1.0);
   smem[c] = sum / vertCount;
   workgroupBarrier();
+
+  // Clear groupStats[g * 4 .. g * 4 + 3] in-place after every thread has read vertCount
+  if (c < 4u) {
+    groupStats[g * 4u + c] = 0u;
+  }
 
   // scale_head.0: Linear(96 -> 96, SiLU)
   var s0 = weights[W_SCALE0_B + c];

@@ -174,11 +174,217 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const editEncodeP95 = editEncodeTimes[Math.floor(editEncodeTimes.length * 0.95)];
       wEdit.dispose();
 
+      // 6. Optional GPU Stage Breakdown (uses timestamp-query in an isolated pass; never perturbs uninstrumented rows)
+      const stageBreakdown: Array<{
+        scene: string;
+        precision: string;
+        sumGpuMsPerSubstep: number;
+        stagesMs: {
+          nnUpdate: number;
+          nnEncode: number;
+          nnOther: number;
+          elasticity: number;
+          collisionAndDat: number;
+          other: number;
+        };
+      }> = [];
+
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (adapter?.features.has('timestamp-query')) {
+        const reqFeatures: GPUFeatureName[] = ['timestamp-query'];
+        if (adapter.features.has('shader-f16')) reqFeatures.push('shader-f16');
+        const tsDevice = await adapter.requestDevice({ requiredFeatures: reqFeatures });
+        const MAX_Q = 2048;
+        const querySet = tsDevice.createQuerySet({ type: 'timestamp', count: MAX_Q });
+        const resolveBuf = tsDevice.createBuffer({
+          size: MAX_Q * 8,
+          usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        });
+        const readBuf = tsDevice.createBuffer({
+          size: MAX_Q * 8,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+
+        const classifyStage = (label: string): keyof (typeof stageBreakdown)[number]['stagesMs'] => {
+          if (label.startsWith('nnUpdate')) return 'nnUpdate';
+          if (label.startsWith('nnEncode')) return 'nnEncode';
+          if (label.startsWith('nn')) return 'nnOther';
+          if (label.startsWith('energyCloth') || label.startsWith('energyTet') || label.startsWith('energyVertex') || label.startsWith('gather_')) {
+            return 'elasticity';
+          }
+          if (
+            label.startsWith('spatialHash') ||
+            label.startsWith('hash_') ||
+            label.startsWith('scan_') ||
+            label.startsWith('dat') ||
+            label.startsWith('energyContact') ||
+            label.startsWith('cond_') ||
+            label.startsWith('indirect')
+          ) {
+            return 'collisionAndDat';
+          }
+          return 'other';
+        };
+
+        async function profileStages(
+          scene: string,
+          precision: 'fp32' | 'f16',
+          setup: (w: ReturnType<typeof Nedo.createWorld> extends Promise<infer W> ? W : never) => void,
+        ) {
+          const wTs = await Nedo.createWorld({
+            device: tsDevice,
+            precision,
+            fixedDt: 1 / 300,
+            solverIterations: 5,
+            contact: { dat: true, selfContact: true, queryRadius: 0.015 },
+          });
+          setup(wTs);
+          // Warm into active contact/motion regime (steps 50..60)
+          wTs.step(50);
+          await tsDevice.queue.onSubmittedWorkDone();
+
+          const origBegin = GPUCommandEncoder.prototype.beginComputePass;
+          let qCursor = 0;
+          const recorded: Array<{ bucket: keyof (typeof stageBreakdown)[number]['stagesMs']; q0: number; q1: number }> = [];
+          const totalsNs = { nnUpdate: 0, nnEncode: 0, nnOther: 0, elasticity: 0, collisionAndDat: 0, other: 0 };
+
+          GPUCommandEncoder.prototype.beginComputePass = function (this: GPUCommandEncoder) {
+            const encoder = this;
+            let curPipe: GPUComputePipeline | null = null;
+            const curBgs: Array<GPUBindGroup | undefined> = [];
+            return {
+              setPipeline(p: GPUComputePipeline) {
+                curPipe = p;
+              },
+              setBindGroup(idx: number, bg: GPUBindGroup | null) {
+                curBgs[idx] = bg ?? undefined;
+              },
+              dispatchWorkgroups(x: number, y?: number, z?: number) {
+                const label = curPipe?.label ?? 'unknown';
+                let tw: GPUComputePassTimestampWrites | undefined;
+                if (qCursor + 1 < MAX_Q) {
+                  const q0 = qCursor;
+                  const q1 = qCursor + 1;
+                  qCursor += 2;
+                  tw = { querySet, beginningOfPassWriteIndex: q0, endOfPassWriteIndex: q1 };
+                  recorded.push({ bucket: classifyStage(label), q0, q1 });
+                }
+                const p = origBegin.call(encoder, { label, timestampWrites: tw });
+                if (curPipe) p.setPipeline(curPipe);
+                for (let i = 0; i < curBgs.length; i++) if (curBgs[i]) p.setBindGroup(i, curBgs[i]!);
+                p.dispatchWorkgroups(x, y, z);
+                p.end();
+              },
+              dispatchWorkgroupsIndirect(buf: GPUBuffer, off: number) {
+                const label = curPipe?.label ?? 'unknown';
+                let tw: GPUComputePassTimestampWrites | undefined;
+                if (qCursor + 1 < MAX_Q) {
+                  const q0 = qCursor;
+                  const q1 = qCursor + 1;
+                  qCursor += 2;
+                  tw = { querySet, beginningOfPassWriteIndex: q0, endOfPassWriteIndex: q1 };
+                  recorded.push({ bucket: classifyStage(label), q0, q1 });
+                }
+                const p = origBegin.call(encoder, { label, timestampWrites: tw });
+                if (curPipe) p.setPipeline(curPipe);
+                for (let i = 0; i < curBgs.length; i++) if (curBgs[i]) p.setBindGroup(i, curBgs[i]!);
+                p.dispatchWorkgroupsIndirect(buf, off);
+                p.end();
+              },
+              end() {},
+            } as unknown as GPUComputePassEncoder;
+          };
+
+          const PROFILE_SUBSTEPS = 10;
+          try {
+            for (let s = 0; s < PROFILE_SUBSTEPS; s++) {
+              qCursor = 0;
+              recorded.length = 0;
+              const enc = tsDevice.createCommandEncoder();
+              wTs.encodeStep(enc, 1);
+              if (qCursor > 0) {
+                enc.resolveQuerySet(querySet, 0, qCursor, resolveBuf, 0);
+                enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, qCursor * 8);
+              }
+              tsDevice.queue.submit([enc.finish()]);
+              await tsDevice.queue.onSubmittedWorkDone();
+              if (qCursor > 0) {
+                await readBuf.mapAsync(GPUMapMode.READ, 0, qCursor * 8);
+                const ts = new BigInt64Array(readBuf.getMappedRange(0, qCursor * 8));
+                for (const rec of recorded) {
+                  const dt = Number(ts[rec.q1] - ts[rec.q0]);
+                  if (dt >= 0) totalsNs[rec.bucket] += dt;
+                }
+                readBuf.unmap();
+              }
+            }
+          } finally {
+            GPUCommandEncoder.prototype.beginComputePass = origBegin;
+            wTs.dispose();
+          }
+
+          const toMs = (ns: number) => Number((ns / 1e6 / PROFILE_SUBSTEPS).toFixed(3));
+          const stagesMs = {
+            nnUpdate: toMs(totalsNs.nnUpdate),
+            nnEncode: toMs(totalsNs.nnEncode),
+            nnOther: toMs(totalsNs.nnOther),
+            elasticity: toMs(totalsNs.elasticity),
+            collisionAndDat: toMs(totalsNs.collisionAndDat),
+            other: toMs(totalsNs.other),
+          };
+          const sumGpuMsPerSubstep = Number(
+            (
+              stagesMs.nnUpdate +
+              stagesMs.nnEncode +
+              stagesMs.nnOther +
+              stagesMs.elasticity +
+              stagesMs.collisionAndDat +
+              stagesMs.other
+            ).toFixed(3),
+          );
+          stageBreakdown.push({ scene, precision, sumGpuMsPerSubstep, stagesMs });
+        }
+
+        for (const prec of precs) {
+          await profileStages('3-Layer Cloth Sphere (step 50..60)', prec, (w) => {
+            for (let l = 0; l < 3; l++) {
+              const g = Nedo.createClothGrid({
+                width: 1.1,
+                height: 1.1,
+                segmentsX: 30,
+                segmentsY: 30,
+                center: [0, 0.5 + l * 0.008, 0],
+              });
+              w.addCloth({ positions: g.positions, triangles: g.triangles, material: Nedo.ClothPresets.cotton, solverGroup: 0 });
+            }
+            w.addCollider({ type: 'sphere', center: [0, 0.2, 0], radius: 0.2 });
+            w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+          });
+
+          await profileStages('High-Res Cloth 10K (step 50..60)', prec, (w) => {
+            const g = Nedo.createClothGrid({ width: 1.2, height: 1.2, segmentsX: 100, segmentsY: 100, center: [0, 0.7, 0] });
+            w.addCloth({
+              positions: g.positions,
+              triangles: g.triangles,
+              material: Nedo.ClothPresets.cotton,
+              pinnedVertices: [0, 100],
+            });
+            w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+          });
+        }
+
+        querySet.destroy();
+        resolveBuf.destroy();
+        readBuf.destroy();
+        tsDevice.destroy();
+      }
+
       return {
         userAgent: navigator.userAgent,
         adapter: caps.adapterInfo ?? {},
         shaderF16: caps.shaderF16,
         rows,
+        stageBreakdown,
         webglRing: {
           verts: gGl.vertexCount,
           frames: 30,

@@ -1,6 +1,6 @@
 // GPU-resident indirect dispatch control for zero-stall conditional spatial-hash refresh
-// and pair-count-driven contact & DAT passes.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// and pair-count-driven contact & DAT passes (including gated inactive DAT retry sweeps).
+// Storage buffers: 5 (<= 8 WebGPU baseline limit).
 
 struct IndirectParams {
   numVerts: u32,
@@ -14,23 +14,23 @@ struct IndirectParams {
 }
 
 // indirectArgs layout (each entry = 3 u32s = (x, y, z) for dispatchWorkgroupsIndirect):
-//   [0..2]   = vtPairWg       (ceil(min(vtCount, vtCap) / 64), 1, 1)
-//   [3..5]   = eePairWg       (ceil(min(eeCount, eeCap) / 64), 1, 1)
-//   [6..8]   = refreshFaceWg  (ceil(numFaces / 64) if refresh else 0)
-//   [9..11]  = refreshEdgeWg  (ceil(numEdges / 64) if refresh else 0)
-//   [12..14] = refreshVertWg  (ceil(numVerts / 64) if refresh else 0)
-//   [15..17] = refreshScanWg  (128 if refresh else 0)
-//   [18..20] = refreshScan1Wg (1 if refresh else 0)
-//   [21..23] = refreshClearWg (512 if refresh else 0 -> clears 32768 hash cells)
+//   [0..2]   = vtPairWg        (ceil(min(vtCount, vtCap) / 64), 1, 1)
+//   [3..5]   = eePairWg        (ceil(min(eeCount, eeCap) / 64), 1, 1)
+//   [6..8]   = refreshFaceWg   (ceil(numFaces / 64) if refresh else 0)
+//   [9..11]  = refreshEdgeWg   (ceil(numEdges / 64) if refresh else 0)
+//   [12..14] = refreshVertWg   (ceil(numVerts / 64) if refresh else 0)
+//   [15..17] = refreshScanWg   (128 if refresh else 0)
+//   [18..20] = refreshScan1Wg  (1 if refresh else 0)
+//   [21..23] = refreshClearWg  (256 if refresh else 0 -> clears 32768 cells @ wg_size(128))
+//   [24..26] = refreshVtPairWg (vtPairWg if refresh just ran else 0 -> gates inactive DAT retries!)
+//   [27..29] = refreshEePairWg (eePairWg if refresh just ran else 0 -> gates inactive DAT retries!)
 
 @group(0) @binding(0) var<uniform> params: IndirectParams;
 @group(0) @binding(1) var<storage, read_write> refreshFlag: array<u32>;
 @group(0) @binding(2) var<storage, read_write> counters: array<u32>;      // [0]=vtCount, [1]=eeCount, [2]=vtOv, [3]=eeOv
-@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;  // length 24
+@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;  // length 30
 @group(0) @binding(4) var<storage, read_write> faceHashMeta: array<u32>;  // [0]=maxExt, [1]=cellSize
 @group(0) @binding(5) var<storage, read_write> edgeHashMeta: array<u32>;
-@group(0) @binding(6) var<storage, read_write> faceOffsets: array<u32>;   // [32769] = cellSize
-@group(0) @binding(7) var<storage, read_write> edgeOffsets: array<u32>;   // [32769] = cellSize
 
 @compute @workgroup_size(1)
 fn prepare_refresh_indirect() {
@@ -45,7 +45,7 @@ fn prepare_refresh_indirect() {
     indirectArgs[12u] = vertWg; indirectArgs[13u] = 1u; indirectArgs[14u] = 1u;
     indirectArgs[15u] = 128u; indirectArgs[16u] = 1u; indirectArgs[17u] = 1u;
     indirectArgs[18u] = 1u; indirectArgs[19u] = 1u; indirectArgs[20u] = 1u;
-    indirectArgs[21u] = 512u; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
+    indirectArgs[21u] = 256u; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
 
     counters[0u] = 0u;
     counters[1u] = 0u;
@@ -54,7 +54,7 @@ fn prepare_refresh_indirect() {
     edgeHashMeta[0u] = 0u;
     edgeHashMeta[1u] = 0u;
   } else {
-    for (var s = 6u; s < 24u; s = s + 3u) {
+    for (var s = 6u; s < 30u; s = s + 3u) {
       indirectArgs[s] = 0u;
       indirectArgs[s + 1u] = 1u;
       indirectArgs[s + 2u] = 1u;
@@ -63,15 +63,23 @@ fn prepare_refresh_indirect() {
 }
 
 @compute @workgroup_size(1)
-fn copy_cell_size_and_finalize_pairs() {
-  faceOffsets[32769u] = faceHashMeta[1u];
-  edgeOffsets[32769u] = edgeHashMeta[1u];
+fn finalize_pair_indirect() {
   let vtN = min(counters[0u], params.vtCap);
   let eeN = min(counters[1u], params.eeCap);
-  indirectArgs[0u] = select(0u, (vtN + 63u) / 64u, vtN > 0u);
+  let vtWg = select(0u, (vtN + 63u) / 64u, vtN > 0u);
+  let eeWg = select(0u, (eeN + 63u) / 64u, eeN > 0u);
+  indirectArgs[0u] = vtWg;
   indirectArgs[1u] = 1u;
   indirectArgs[2u] = 1u;
-  indirectArgs[3u] = select(0u, (eeN + 63u) / 64u, eeN > 0u);
+  indirectArgs[3u] = eeWg;
   indirectArgs[4u] = 1u;
   indirectArgs[5u] = 1u;
+
+  let didRefresh = indirectArgs[12u] != 0u;
+  indirectArgs[24u] = select(0u, vtWg, didRefresh);
+  indirectArgs[25u] = 1u;
+  indirectArgs[26u] = 1u;
+  indirectArgs[27u] = select(0u, eeWg, didRefresh);
+  indirectArgs[28u] = 1u;
+  indirectArgs[29u] = 1u;
 }

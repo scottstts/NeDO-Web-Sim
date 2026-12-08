@@ -16,7 +16,7 @@ struct QueryVtParams {
 @group(0) @binding(2) var<storage, read> surfFaces: array<vec4<u32>>;
 // offsets[0..32768] + offsets[32769] = bitcast<u32>(cellSize)
 @group(0) @binding(3) var<storage, read> hashOffsets: array<u32>;
-@group(0) @binding(4) var<storage, read> hashOrder: array<u32>;
+@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(f)), [2*s+1]=vec4(hi, 0)
 @group(0) @binding(5) var<storage, read> filterRowPtr: array<u32>;
 @group(0) @binding(6) var<storage, read> filterColIdx: array<u32>;
 @group(0) @binding(7) var<storage, read_write> vtPairs: array<vec2<u32>>;
@@ -70,18 +70,13 @@ fn is_filtered(v: u32, f: u32) -> bool {
   return false;
 }
 
-fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32, rAabbSq: f32) {
+fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32) {
   let tri = surfFaces[f];
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
 
   let a = candPin[tri.x].xyz;
   let b = candPin[tri.y].xyz;
   let c = candPin[tri.z].xyz;
-  let lo = min(a, min(b, c));
-  let hi = max(a, max(b, c));
-  let gapV = max(max(lo - p, p - hi), vec3<f32>(0.0));
-  if (dot(gapV, gapV) >= rAabbSq) { return; }
-
   if (point_triangle_dist_sq(p, a, b, c) >= rSq) { return; }
   if (is_filtered(v, f)) { return; }
 
@@ -112,27 +107,41 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let r = params.queryRadius;
   let rSq = r * r;
-  let rAabbSq = (r + 1e-6) * (r + 1e-6);
+  let rAabb = r + 1e-6;
+  let lo0Exp = p - vec3<f32>(rAabb);
+  let hi0Exp = p + vec3<f32>(rAabb);
 
-  for (var dz = -1; dz <= 1; dz = dz + 1) {
-    let kz = mod31(cz + dz) * 1024u;
+  var kz = mod31(cz - 1);
+  for (var dz = 0u; dz < 3u; dz = dz + 1u) {
+    let kzOff = kz * 1024u;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
-      let ky = u32((cy + dy) & 31) * 32u;
+      let rowBase = kzOff + u32((cy + dy) & 31) * 32u;
       for (var dx = -1; dx <= 1; dx = dx + 1) {
-        let key = kz + ky + u32((cx + dx) & 31);
+        let key = rowBase + u32((cx + dx) & 31);
         let start = hashOffsets[key];
         let end = hashOffsets[key + 1u];
         for (var row = start; row < end; row = row + 1u) {
-          test_vt_face(v, p, hashOrder[row], rSq, rAabbSq);
+          let w0 = hashOrder[row * 2u];
+          let w1 = hashOrder[row * 2u + 1u];
+          if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
+              w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
+              w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
+          test_vt_face(v, p, bitcast<u32>(w0.w), rSq);
         }
       }
     }
+    kz = select(kz + 1u, 0u, kz == 30u);
   }
 
   // Always check the oversized-triangle bucket (empty in typical fine meshes -> 0 extra iterations)
   let ovStart = hashOffsets[OVERSIZED_BUCKET];
   let ovEnd = hashOffsets[OVERSIZED_BUCKET + 1u];
   for (var row = ovStart; row < ovEnd; row = row + 1u) {
-    test_vt_face(v, p, hashOrder[row], rSq, rAabbSq);
+    let w0 = hashOrder[row * 2u];
+    let w1 = hashOrder[row * 2u + 1u];
+    if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
+        w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
+        w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
+    test_vt_face(v, p, bitcast<u32>(w0.w), rSq);
   }
 }

@@ -3,7 +3,6 @@ import {
   type CapabilityReport,
 } from '../types.ts';
 import {
-  NEDO_PARAM_COUNT,
   WEIGHT_OFFSETS,
   encodeFloat32ToFloat16Array,
 } from '../weights.ts';
@@ -87,45 +86,96 @@ export async function requestInternalWebGPUDevice(
 }
 
 /**
- * Transpose all Linear weight matrices from PyTorch [outDim, inDim] row-major
- * into GPU-coalesced [inDim, outDim] layout so @workgroup_size(96) threads read
- * 96 contiguous floats per input feature k.
- * Biases and LayerNorm vectors remain unchanged at the exact same WEIGHT_OFFSETS.
+ * Total float count of the GPU-packed weight buffer (divisible by 4 for `array<vec4<f32/f16>>`).
+ *
+ * Layout (all offsets through `dir2B` are exact multiples of 4 floats = `vec4` aligned):
+ *   0 .. 19967       : inputEnc0..norm2B (same offsets as WEIGHT_OFFSETS, linears transposed [in, out])
+ *   19968 .. 56831   : mlp0W repacked as 4 contiguous [96, 96] slices (slice * 9216 + k * 96 + c)
+ *   56832 .. 103679  : mlp0B..dir0B (same offsets as WEIGHT_OFFSETS, linears transposed [in, out])
+ *   103680 .. 104063 : dir2W padded [96, 4] (xyz = 3 outputs, w = 0)
+ *   104064 .. 104067 : dir2B padded [4] (xyz = 3 biases, w = 0)
+ *   104068 .. 113283 : scale0W [96, 96] transposed
+ *   113284 .. 113379 : scale0B [96]
+ *   113380 .. 113667 : scale2W [96, 3] transposed
+ *   113668 .. 113671 : scale2B [3] + 1 pad float
  */
+export const GPU_PACKED_WEIGHT_FLOATS = 113_672;
+
 export function packWeightsForGpu(fp32: Float32Array): Float32Array {
-  const out = new Float32Array(fp32);
+  const out = new Float32Array(GPU_PACKED_WEIGHT_FLOATS);
+  // Copy biases & LayerNorm vectors for inputEnc0..dir0B
+  out.set(fp32.subarray(0, WEIGHT_OFFSETS.dir2W), 0);
+
   const linearSpecs: readonly [number, number, number][] = [
     [WEIGHT_OFFSETS.inputEnc0W, 96, 9],
     [WEIGHT_OFFSETS.inputEnc2W, 96, 96],
     [WEIGHT_OFFSETS.projW, 96, 96],
-    [WEIGHT_OFFSETS.mlp0W, 384, 96],
     [WEIGHT_OFFSETS.mlp2W, 96, 384],
     [WEIGHT_OFFSETS.dir0W, 96, 96],
-    [WEIGHT_OFFSETS.dir2W, 3, 96],
-    [WEIGHT_OFFSETS.scale0W, 96, 96],
-    [WEIGHT_OFFSETS.scale2W, 3, 96],
   ];
 
   for (const [offset, outDim, inDim] of linearSpecs) {
     for (let o = 0; o < outDim; o++) {
       for (let i = 0; i < inDim; i++) {
-        // W_T[i, o] = W[o, i]
         out[offset + i * outDim + o] = fp32[offset + o * inDim + i];
       }
     }
   }
+
+  // Repack mlp0W [384, 96] -> 4 contiguous [96, 96] slices [slice, k, c]
+  const mlp0Off = WEIGHT_OFFSETS.mlp0W;
+  for (let slice = 0; slice < 4; slice++) {
+    for (let k = 0; k < 96; k++) {
+      for (let c = 0; c < 96; c++) {
+        const o = slice * 96 + c;
+        out[mlp0Off + slice * 9216 + k * 96 + c] = fp32[mlp0Off + o * 96 + k];
+      }
+    }
+  }
+
+  // Repack dir2W [3, 96] -> padded [96, 4] and dir2B [3] -> padded [4]
+  const dir2WOff = WEIGHT_OFFSETS.dir2W; // 103680
+  for (let k = 0; k < 96; k++) {
+    out[dir2WOff + k * 4 + 0] = fp32[dir2WOff + 0 * 96 + k];
+    out[dir2WOff + k * 4 + 1] = fp32[dir2WOff + 1 * 96 + k];
+    out[dir2WOff + k * 4 + 2] = fp32[dir2WOff + 2 * 96 + k];
+    out[dir2WOff + k * 4 + 3] = 0;
+  }
+  const dir2BOff = 104_064;
+  out[dir2BOff + 0] = fp32[WEIGHT_OFFSETS.dir2B + 0];
+  out[dir2BOff + 1] = fp32[WEIGHT_OFFSETS.dir2B + 1];
+  out[dir2BOff + 2] = fp32[WEIGHT_OFFSETS.dir2B + 2];
+  out[dir2BOff + 3] = 0;
+
+  // Pack scale_head weights right after dir2B (used by nnFinish.wgsl in FP32)
+  const scale0WOut = 104_068;
+  for (let o = 0; o < 96; o++) {
+    for (let i = 0; i < 96; i++) {
+      out[scale0WOut + i * 96 + o] = fp32[WEIGHT_OFFSETS.scale0W + o * 96 + i];
+    }
+  }
+  const scale0BOut = 113_284;
+  out.set(fp32.subarray(WEIGHT_OFFSETS.scale0B, WEIGHT_OFFSETS.scale0B + 96), scale0BOut);
+
+  const scale2WOut = 113_380;
+  for (let o = 0; o < 3; o++) {
+    for (let i = 0; i < 96; i++) {
+      out[scale2WOut + i * 3 + o] = fp32[WEIGHT_OFFSETS.scale2W + o * 96 + i];
+    }
+  }
+  const scale2BOut = 113_668;
+  out[scale2BOut + 0] = fp32[WEIGHT_OFFSETS.scale2B + 0];
+  out[scale2BOut + 1] = fp32[WEIGHT_OFFSETS.scale2B + 1];
+  out[scale2BOut + 2] = fp32[WEIGHT_OFFSETS.scale2B + 2];
+  out[scale2BOut + 3] = 0;
+
   return out;
 }
 
 export function packWeightsForGpuF16(fp32: Float32Array): Uint16Array {
   const transposed = packWeightsForGpu(fp32);
-  // Pad length to even u16 count (4-byte aligned GPU buffer)
-  const paddedLen = (NEDO_PARAM_COUNT + 1) & ~1;
-  const f16 = encodeFloat32ToFloat16Array(transposed);
-  if (f16.length === paddedLen) return f16;
-  const padded = new Uint16Array(paddedLen);
-  padded.set(f16);
-  return padded;
+  // GPU_PACKED_WEIGHT_FLOATS is divisible by 4 -> exact vec4<f16> alignment
+  return encodeFloat32ToFloat16Array(transposed);
 }
 
 /** Round byte size up to 4-byte WebGPU buffer alignment (minimum 16 bytes for valid binding). */
