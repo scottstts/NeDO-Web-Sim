@@ -42,8 +42,28 @@ import renderSkinWgsl from './shaders/renderSkin.wgsl?raw';
 import skinNormalsWgsl from './shaders/skinNormals.wgsl?raw';
 import vertexPatchWgsl from './shaders/vertexPatch.wgsl?raw';
 import bodyTelemetryWgsl from './shaders/bodyTelemetry.wgsl?raw';
+import rigidPredictWgsl from './shaders/rigidPredict.wgsl?raw';
+import rigidJointAnglesWgsl from './shaders/rigidJointAngles.wgsl?raw';
+import rigidForcesWgsl from './shaders/rigidForces.wgsl?raw';
+import rigidJointsWgsl from './shaders/rigidJoints.wgsl?raw';
+import rigidSyncShapesWgsl from './shaders/rigidSyncShapes.wgsl?raw';
+import rigidPlaneContactsWgsl from './shaders/rigidPlaneContacts.wgsl?raw';
+import rigidCouplingWgsl from './shaders/rigidCoupling.wgsl?raw';
+import rigidAttachmentsWgsl from './shaders/rigidAttachments.wgsl?raw';
+import rigidDatTruncateWgsl from './shaders/rigidDatTruncate.wgsl?raw';
+import rigidNnStepStartWgsl from './shaders/rigidNnStepStart.wgsl?raw';
+import rigidClearIterWgsl from './shaders/rigidClearIter.wgsl?raw';
+import rigidNnTransportGradWgsl from './shaders/rigidNnTransportGrad.wgsl?raw';
+import rigidNnAccumSqWgsl from './shaders/rigidNnAccumSq.wgsl?raw';
+import rigidNnFeaturesWgsl from './shaders/rigidNnFeatures.wgsl?raw';
+import rigidNnEncodeWgsl from './shaders/rigidNnEncode.wgsl?raw';
+import rigidNnUpdateWgsl from './shaders/rigidNnUpdate.wgsl?raw';
+import rigidNnScaleWgsl from './shaders/rigidNnScale.wgsl?raw';
+import rigidApplyWgsl from './shaders/rigidApply.wgsl?raw';
+import rigidCommitWgsl from './shaders/rigidCommit.wgsl?raw';
+import rigidFinalizeWgsl from './shaders/rigidFinalize.wgsl?raw';
 
-export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry';
+export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
 
 export interface CorePipelines {
   bglPredict: GPUBindGroupLayout;
@@ -124,6 +144,29 @@ export interface TelemetryPipelines {
   pBodyTelemetry: GPUComputePipeline;
 }
 
+export interface RigidPipelines {
+  pPredict: GPUComputePipeline;
+  pJointAngles: GPUComputePipeline;
+  pInertiaForce: GPUComputePipeline;
+  pJointForces: GPUComputePipeline;
+  pSyncShapes: GPUComputePipeline;
+  pPlaneContacts: GPUComputePipeline;
+  pDeformableCoupling: GPUComputePipeline;
+  pAttachments: GPUComputePipeline;
+  pDatTruncate: GPUComputePipeline;
+  pStepStart: GPUComputePipeline;
+  pClearIter: GPUComputePipeline;
+  pTransportGrad: GPUComputePipeline;
+  pAccumSq: GPUComputePipeline;
+  pBuildFeatures: GPUComputePipeline;
+  pNnEncode: GPUComputePipeline;
+  pNnUpdate: GPUComputePipeline;
+  pNnScale: GPUComputePipeline;
+  pApplyCheck: GPUComputePipeline;
+  pCommitHistory: GPUComputePipeline;
+  pFinalize: GPUComputePipeline;
+}
+
 interface DeviceCacheEntry {
   coreFp32?: CorePipelines;
   coreFp32Promise?: Promise<CorePipelines>;
@@ -141,6 +184,8 @@ interface DeviceCacheEntry {
   skinningPromise?: Promise<SkinningPipelines>;
   telemetry?: TelemetryPipelines;
   telemetryPromise?: Promise<TelemetryPipelines>;
+  rigid?: RigidPipelines;
+  rigidPromise?: Promise<RigidPipelines>;
   modules: Map<string, GPUShaderModule>;
 }
 
@@ -591,6 +636,110 @@ export async function getTelemetryPipelinesAsync(device: GPUDevice): Promise<Tel
   return entry.telemetryPromise;
 }
 
+export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
+  const entry = getEntry(device);
+  if (entry.rigid) return entry.rigid;
+  const built: RigidPipelines = {
+    pPredict: mkSync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
+    pJointAngles: mkSync(device, entry, 'rigidJointAngles', rigidJointAnglesWgsl, 'rigid_update_joint_angles'),
+    pInertiaForce: mkSync(device, entry, 'rigidForces', rigidForcesWgsl, 'rigid_inertia_force'),
+    pJointForces: mkSync(device, entry, 'rigidJoints', rigidJointsWgsl, 'rigid_joint_forces'),
+    pSyncShapes: mkSync(device, entry, 'rigidSyncShapes', rigidSyncShapesWgsl, 'rigid_sync_shapes'),
+    pPlaneContacts: mkSync(device, entry, 'rigidPlaneContacts', rigidPlaneContactsWgsl, 'rigid_plane_contacts'),
+    pDeformableCoupling: mkSync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
+    pAttachments: mkSync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
+    pDatTruncate: mkSync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
+    pStepStart: mkSync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
+    pClearIter: mkSync(device, entry, 'rigidClearIter', rigidClearIterWgsl, 'rigid_clear_iter'),
+    pTransportGrad: mkSync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
+    pAccumSq: mkSync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
+    pBuildFeatures: mkSync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
+    pNnEncode: mkSync(device, entry, 'rigidNnEncode', rigidNnEncodeWgsl, 'rigid_nn_encode'),
+    pNnUpdate: mkSync(device, entry, 'rigidNnUpdate', rigidNnUpdateWgsl, 'rigid_nn_update'),
+    pNnScale: mkSync(device, entry, 'rigidNnScale', rigidNnScaleWgsl, 'rigid_nn_scale'),
+    pApplyCheck: mkSync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
+    pCommitHistory: mkSync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
+    pFinalize: mkSync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
+  };
+  entry.rigid = built;
+  return built;
+}
+
+export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPipelines> {
+  const entry = getEntry(device);
+  if (entry.rigid) return entry.rigid;
+  if (entry.rigidPromise) return entry.rigidPromise;
+  entry.rigidPromise = (async () => {
+    const [
+      pPredict,
+      pJointAngles,
+      pInertiaForce,
+      pJointForces,
+      pSyncShapes,
+      pPlaneContacts,
+      pDeformableCoupling,
+      pAttachments,
+      pDatTruncate,
+      pStepStart,
+      pClearIter,
+      pTransportGrad,
+      pAccumSq,
+      pBuildFeatures,
+      pNnEncode,
+      pNnUpdate,
+      pNnScale,
+      pApplyCheck,
+      pCommitHistory,
+      pFinalize,
+    ] = await Promise.all([
+      mkAsync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
+      mkAsync(device, entry, 'rigidJointAngles', rigidJointAnglesWgsl, 'rigid_update_joint_angles'),
+      mkAsync(device, entry, 'rigidForces', rigidForcesWgsl, 'rigid_inertia_force'),
+      mkAsync(device, entry, 'rigidJoints', rigidJointsWgsl, 'rigid_joint_forces'),
+      mkAsync(device, entry, 'rigidSyncShapes', rigidSyncShapesWgsl, 'rigid_sync_shapes'),
+      mkAsync(device, entry, 'rigidPlaneContacts', rigidPlaneContactsWgsl, 'rigid_plane_contacts'),
+      mkAsync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
+      mkAsync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
+      mkAsync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
+      mkAsync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
+      mkAsync(device, entry, 'rigidClearIter', rigidClearIterWgsl, 'rigid_clear_iter'),
+      mkAsync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
+      mkAsync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
+      mkAsync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
+      mkAsync(device, entry, 'rigidNnEncode', rigidNnEncodeWgsl, 'rigid_nn_encode'),
+      mkAsync(device, entry, 'rigidNnUpdate', rigidNnUpdateWgsl, 'rigid_nn_update'),
+      mkAsync(device, entry, 'rigidNnScale', rigidNnScaleWgsl, 'rigid_nn_scale'),
+      mkAsync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
+      mkAsync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
+      mkAsync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
+    ]);
+    entry.rigid = {
+      pPredict,
+      pJointAngles,
+      pInertiaForce,
+      pJointForces,
+      pSyncShapes,
+      pPlaneContacts,
+      pDeformableCoupling,
+      pAttachments,
+      pDatTruncate,
+      pStepStart,
+      pClearIter,
+      pTransportGrad,
+      pAccumSq,
+      pBuildFeatures,
+      pNnEncode,
+      pNnUpdate,
+      pNnScale,
+      pApplyCheck,
+      pCommitHistory,
+      pFinalize,
+    };
+    return entry.rigid;
+  })();
+  return entry.rigidPromise;
+}
+
 export async function preloadPipelineGroups(
   device: GPUDevice,
   groups: readonly PipelineGroupName[],
@@ -603,6 +752,7 @@ export async function preloadPipelineGroups(
     else if (g === 'trimesh') tasks.push(getTriMeshPipelinesAsync(device));
     else if (g === 'skinning') tasks.push(getSkinningPipelinesAsync(device));
     else if (g === 'telemetry') tasks.push(getTelemetryPipelinesAsync(device));
+    else if (g === 'rigid') tasks.push(getRigidPipelinesAsync(device));
   }
   await Promise.all(tasks);
 }

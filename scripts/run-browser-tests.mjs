@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 
 const specs = [
   'tests/browser/webgpu-parity.spec.ts',
+  'tests/browser/webgpu-rigid.spec.ts',
   'tests/browser/webgpu-physics.spec.ts',
   'tests/browser/webgpu-contracts.spec.ts',
   'tests/browser/webgpu-three.spec.ts',

@@ -7,6 +7,8 @@ import {
   ClothPresets,
   ConfigValidationError,
   SoftBodyPresets,
+  type AttachmentDescriptor,
+  type AttachmentHandle,
   type BodyReadbackStream,
   type BodyReadbackStreamOptions,
   type BodyTelemetry,
@@ -21,8 +23,14 @@ import {
   type GrabAnchor,
   type GrabHandle,
   type GrabOptions,
+  type JointDescriptor,
+  type JointHandle,
+  type JointTypeName,
   type PipelineGroupName,
   type QuatTuple,
+  type RigidBody,
+  type RigidBodyDescriptor,
+  type RigidShapeDescriptor,
   type SleepingOptions,
   type SoftBody,
   type SoftBodyDescriptor,
@@ -39,7 +47,26 @@ import {
   type WorldStats,
 } from './types.ts';
 import { resolveWeights, type ParsedNedoWeights } from './weights.ts';
-import { loadDefaultWeights } from '../weights/index.ts';
+import { loadDefaultWeights, loadRigidWeights } from '../weights/index.ts';
+import { computeRigidMassProperties } from './rigidMass.ts';
+import {
+  JOINT_TYPE_BALL,
+  JOINT_TYPE_DISTANCE,
+  JOINT_TYPE_FIXED,
+  JOINT_TYPE_PRISMATIC,
+  JOINT_TYPE_REVOLUTE,
+  SHAPE_TYPE_BOX,
+  SHAPE_TYPE_CAPSULE,
+  SHAPE_TYPE_SPHERE,
+  createRigidHistory,
+  quatRotateInv,
+  type CpuAttachment,
+  type CpuJoint,
+  type CpuRigidScene,
+  type CpuRigidShape,
+  type Mat3,
+} from './cpu/rigidRef.ts';
+import type { PackedRigidWorldData } from './gpu/RigidGpuPipeline.ts';
 import {
   buildClothTopology,
   buildMeshGraphCSR,
@@ -193,6 +220,93 @@ interface InternalStitch {
   enabled: boolean;
 }
 
+interface InternalRigidShape {
+  type: 'sphere' | 'box' | 'capsule';
+  localPos: [number, number, number];
+  localRot: [number, number, number, number];
+  extents: [number, number, number];
+  friction: number;
+  ke: number;
+  kd: number;
+  margin: number;
+}
+
+interface InternalRigidBody {
+  id: number;
+  index: number;
+  label?: string;
+  kinematic: boolean;
+  mass: number;
+  invMass: number;
+  com: [number, number, number];
+  inertia: Mat3;
+  invInertia: Mat3;
+  angularDamping: number;
+  pos: [number, number, number];
+  rot: [number, number, number, number];
+  restPos: [number, number, number];
+  restRot: [number, number, number, number];
+  linVel: [number, number, number];
+  angVel: [number, number, number];
+  extForce: [number, number, number];
+  extTorque: [number, number, number];
+  adaptiveScale: number;
+  userArticulation?: number;
+  shapes: InternalRigidShape[];
+  disposed: boolean;
+}
+
+interface InternalJoint {
+  id: number;
+  index: number;
+  type: JointTypeName;
+  typeCode: number;
+  label?: string;
+  parent: InternalRigidBody | null;
+  child: InternalRigidBody;
+  parentAnchor: [number, number, number];
+  parentRot: [number, number, number, number];
+  childAnchor: [number, number, number];
+  childRot: [number, number, number, number];
+  axis: [number, number, number];
+  linearKe: number;
+  angularKe: number;
+  linearKd: number;
+  angularKd: number;
+  limitLower: number;
+  limitUpper: number;
+  limitKe: number;
+  limitKd: number;
+  targetQ: number;
+  targetQd: number;
+  driveKe: number;
+  driveKd: number;
+  restAngle: number;
+  enabled: boolean;
+  disposed: boolean;
+}
+
+interface InternalAttachment {
+  id: number;
+  body: InternalRigidBody;
+  deformable: InternalBodyRecord;
+  localVertex: number;
+  localPoint: [number, number, number];
+  stiffness: number;
+  damping: number;
+  enabled: boolean;
+  disposed: boolean;
+}
+
+const RESOLVED_RIGID_DEFAULTS = {
+  iterations: 10,
+  scaleBy: 'world' as 'world' | 'articulation',
+  historyAtStepStart: 'carry' as 'carry' | 'clear' | 'keep_scale' | 'reset_scale',
+  contactStiffness: 30_000,
+  contactDamping: 0,
+  contactMargin: 0.0025,
+};
+
 const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
   dat: true,
   datGamma: 0.85,
@@ -221,6 +335,7 @@ export class NedoWorld implements World {
 
   private readonly ownsDevice: boolean;
   private readonly weights: ParsedNedoWeights;
+  private readonly rigidWeights: ParsedNedoWeights | null;
   private readonly gpu: GpuSolverBackend | null;
 
   private _simTime = 0;
@@ -239,6 +354,7 @@ export class NedoWorld implements World {
   private solverIterations: number;
   private initialization: 'adaptive' | 'inertial' | 'gravity';
   private contact: Required<ContactOptions>;
+  private readonly rigidCfg: typeof RESOLVED_RIGID_DEFAULTS;
   private readonly sleepingCfg: Required<SleepingOptions>;
   private groupQuietTime: number[] = [];
   private groupSleeping: boolean[] = [];
@@ -251,8 +367,14 @@ export class NedoWorld implements World {
   private triMeshColliders = new Map<number, GpuTriMeshColliderResource>();
   private springs: InternalSpring[] = [];
   private stitches: InternalStitch[] = [];
+  private rigidBodies: InternalRigidBody[] = [];
+  private rigidHandleMap = new WeakMap<RigidBody, InternalRigidBody>();
+  private joints: InternalJoint[] = [];
+  private attachments: InternalAttachment[] = [];
 
   private topologyDirty = false;
+  private rigidTopologyDirty = false;
+  private rigidExtWrenchDirty = false;
   private extForceDirty = false;
   private materialDirty = false;
   private collidersDirty = false;
@@ -270,6 +392,8 @@ export class NedoWorld implements World {
 
   // CPU mirror state (used when backend === 'cpu-ref')
   private cpuState: CpuSceneState | null = null;
+  private cpuRigidScene: CpuRigidScene | null = null;
+  private rigidExtWrenchScratch = new Float32Array(0);
   private lastCpuGradRms: number[] = [];
   private lastCpuLogScale: [number, number, number][] = [];
 
@@ -304,12 +428,14 @@ export class NedoWorld implements World {
     weights: ParsedNedoWeights,
     options: WorldOptions,
     gpu: GpuSolverBackend | null,
+    rigidWeights: ParsedNedoWeights | null = null,
   ) {
     this.device = device;
     this.ownsDevice = ownsDevice;
     this.backend = backend;
     this.precision = precision;
     this.weights = weights;
+    this.rigidWeights = rigidWeights;
 
     this.fixedDt = options.fixedDt ?? 1 / 300;
     this.maxSubsteps = options.maxSubsteps ?? 6;
@@ -318,6 +444,18 @@ export class NedoWorld implements World {
     this.initialization = options.initialization ?? 'adaptive';
     this.gravity = options.gravity ? [options.gravity[0], options.gravity[1], options.gravity[2]] : [0, -9.81, 0];
     this.contact = { ...RESOLVED_CONTACT_DEFAULTS, ...(options.contact ?? {}) };
+    const rOpt = typeof options.rigid === 'object' && options.rigid !== null ? options.rigid : {};
+    this.rigidCfg = {
+      iterations: rOpt.iterations ?? RESOLVED_RIGID_DEFAULTS.iterations,
+      scaleBy: rOpt.scaleBy ?? RESOLVED_RIGID_DEFAULTS.scaleBy,
+      historyAtStepStart: rOpt.historyAtStepStart ?? RESOLVED_RIGID_DEFAULTS.historyAtStepStart,
+      contactStiffness: rOpt.contactStiffness ?? RESOLVED_RIGID_DEFAULTS.contactStiffness,
+      contactDamping: rOpt.contactDamping ?? RESOLVED_RIGID_DEFAULTS.contactDamping,
+      contactMargin: rOpt.contactMargin ?? RESOLVED_RIGID_DEFAULTS.contactMargin,
+    };
+    if (this.rigidCfg.iterations < 1 || this.rigidCfg.iterations > 100) {
+      throw new ConfigValidationError(`rigid.iterations must be in [1, 100] (got ${this.rigidCfg.iterations}).`);
+    }
     this.sleepingCfg = {
       enabled: options.sleeping?.enabled ?? false,
       speedThreshold: options.sleeping?.speedThreshold ?? 0.01,
@@ -437,7 +575,7 @@ export class NedoWorld implements World {
   }
 
   private allGroupsSleeping(): boolean {
-    if (!this.sleepingCfg.enabled || this.bodies.length === 0) return false;
+    if (!this.sleepingCfg.enabled || this.bodies.length === 0 || this.rigidBodies.length > 0) return false;
     if (
       this.topologyDirty ||
       this.extForceDirty ||
@@ -1451,8 +1589,528 @@ export class NedoWorld implements World {
     this.bodies = this.bodies.filter((b) => b !== rec);
     this.springs = this.springs.filter((s) => s.body !== rec);
     this.stitches = this.stitches.filter((s) => s.bodyA !== rec && s.bodyB !== rec);
+    if (this.attachments.some((a) => a.deformable === rec)) {
+      for (const a of this.attachments) {
+        if (a.deformable === rec) a.disposed = true;
+      }
+      this.attachments = this.attachments.filter((a) => !a.disposed);
+      this.rigidTopologyDirty = true;
+    }
     this.topologyDirty = true;
     this.constraintsDirty = true;
+  }
+
+  // ── Rigid Bodies, Joints & Two-Way Attachments (NeDORigid) ──────────────
+
+  private assertRigidEnabled(): ParsedNedoWeights {
+    if (!this.rigidWeights) {
+      throw new ConfigValidationError(
+        'Rigid body support is not enabled on this World. Pass `rigid: true` (or a `RigidOptions` object) to `createWorld()` to load NeDORigid weights.',
+      );
+    }
+    return this.rigidWeights;
+  }
+
+  addRigidBody(desc: RigidBodyDescriptor = {}): RigidBody {
+    this.assertNotDisposed();
+    this.assertRigidEnabled();
+
+    const shapesIn: readonly RigidShapeDescriptor[] = desc.shapes ?? [];
+    const shapes: InternalRigidShape[] = [];
+    for (let i = 0; i < shapesIn.length; i++) {
+      const sh = shapesIn[i];
+      const friction = sh.friction ?? 0.6;
+      const ke = sh.contactStiffness ?? this.rigidCfg.contactStiffness;
+      const kd = sh.contactDamping ?? this.rigidCfg.contactDamping;
+      const margin = sh.margin ?? this.rigidCfg.contactMargin;
+      if (!Number.isFinite(friction) || friction < 0) {
+        throw new ConfigValidationError(`Rigid shape[${i}] friction must be finite and >= 0.`);
+      }
+      if (!Number.isFinite(ke) || ke < 0 || !Number.isFinite(kd) || kd < 0 || !Number.isFinite(margin) || margin < 0) {
+        throw new ConfigValidationError(`Rigid shape[${i}] contact parameters must be finite and >= 0.`);
+      }
+      const localPos: [number, number, number] = sh.localPosition
+        ? [sh.localPosition[0], sh.localPosition[1], sh.localPosition[2]]
+        : [0, 0, 0];
+      const localRot = normalizeQuat(sh.localRotation);
+      let extents: [number, number, number];
+      if (sh.type === 'sphere') {
+        if (!(sh.radius > 0) || !Number.isFinite(sh.radius)) {
+          throw new ConfigValidationError(`Rigid sphere shape[${i}] radius must be > 0.`);
+        }
+        extents = [sh.radius, 0, 0];
+      } else if (sh.type === 'box') {
+        const [hx, hy, hz] = sh.halfExtents;
+        if (!(hx > 0 && hy > 0 && hz > 0) || !Number.isFinite(hx + hy + hz)) {
+          throw new ConfigValidationError(`Rigid box shape[${i}] halfExtents must all be > 0.`);
+        }
+        extents = [hx, hy, hz];
+      } else {
+        if (!(sh.radius > 0) || !(sh.halfHeight >= 0) || !Number.isFinite(sh.radius + sh.halfHeight)) {
+          throw new ConfigValidationError(`Rigid capsule shape[${i}] radius must be > 0 and halfHeight >= 0.`);
+        }
+        extents = [sh.radius, sh.halfHeight, 0];
+      }
+      shapes.push({ type: sh.type, localPos, localRot, extents, friction, ke, kd, margin });
+    }
+
+    const kinematic = Boolean(desc.kinematic) || desc.mass === 0;
+    const density = desc.density ?? 1000.0;
+    if (!kinematic && desc.mass !== undefined && (!(desc.mass > 0) || !Number.isFinite(desc.mass))) {
+      throw new ConfigValidationError(`RigidBody mass must be > 0 (got ${desc.mass}).`);
+    }
+    if (!(density > 0) || !Number.isFinite(density)) {
+      throw new ConfigValidationError(`RigidBody density must be > 0 (got ${density}).`);
+    }
+
+    const mp = computeRigidMassProperties({
+      kinematic,
+      mass: desc.mass,
+      density,
+      com: desc.com,
+      inertia: desc.inertia,
+      shapes: shapesIn,
+    });
+
+    const pos: [number, number, number] = desc.position ? [desc.position[0], desc.position[1], desc.position[2]] : [0, 0, 0];
+    const rot = normalizeQuat(desc.rotation);
+    const linVel: [number, number, number] = desc.linearVelocity
+      ? [desc.linearVelocity[0], desc.linearVelocity[1], desc.linearVelocity[2]]
+      : [0, 0, 0];
+    const angVel: [number, number, number] = desc.angularVelocity
+      ? [desc.angularVelocity[0], desc.angularVelocity[1], desc.angularVelocity[2]]
+      : [0, 0, 0];
+    const angularDamping = desc.angularDamping ?? 0.0;
+
+    const id = this.nextId++;
+    const rec: InternalRigidBody = {
+      id,
+      index: this.rigidBodies.length,
+      label: desc.label,
+      kinematic,
+      mass: mp.mass,
+      invMass: mp.invMass,
+      com: mp.com,
+      inertia: mp.inertia,
+      invInertia: mp.invInertia,
+      angularDamping,
+      pos: [...pos],
+      rot: [...rot],
+      restPos: [...pos],
+      restRot: [...rot],
+      linVel: [...linVel],
+      angVel: [...angVel],
+      extForce: [0, 0, 0],
+      extTorque: [0, 0, 0],
+      adaptiveScale: kinematic ? 0.0 : 1.0,
+      userArticulation: desc.articulation,
+      shapes,
+      disposed: false,
+    };
+    this.rigidBodies.push(rec);
+    this.rigidTopologyDirty = true;
+
+    const world = this;
+    const readCachedField = (fieldOffset: number, count: 3 | 4, fallback: number[], out?: Float32Array | number[]) => {
+      let src: ArrayLike<number> = fallback;
+      let base = 0;
+      if (!world.rigidTopologyDirty) {
+        if (world.gpu) {
+          const states = world.gpu.getRigidPipeline()?.getLatestBodyStates();
+          if (states && states.length >= (rec.index + 1) * 16) {
+            src = states;
+            base = rec.index * 16 + fieldOffset;
+          }
+        } else if (world.cpuRigidScene) {
+          const rs = world.cpuRigidScene;
+          if (fieldOffset === 0) { src = rs.bodyPos; base = rec.index * 3; }
+          else if (fieldOffset === 4) { src = rs.bodyRot; base = rec.index * 4; }
+          else if (fieldOffset === 8) { src = rs.bodyLinVel; base = rec.index * 3; }
+          else { src = rs.bodyAngVel; base = rec.index * 3; }
+        }
+      }
+      if (out) {
+        for (let c = 0; c < count; c++) out[c] = src[base + c];
+        return out;
+      }
+      if (count === 4) return [src[base], src[base + 1], src[base + 2], src[base + 3]];
+      return [src[base], src[base + 1], src[base + 2]];
+    };
+
+    const handle: RigidBody = {
+      id,
+      label: rec.label,
+      mass: rec.mass,
+      kinematic: rec.kinematic,
+      com: rec.com,
+      shapeCount: rec.shapes.length,
+      get isDisposed() {
+        return rec.disposed || world._isDisposed;
+      },
+      getPosition(out) {
+        return readCachedField(0, 3, rec.pos, out) as [number, number, number];
+      },
+      getRotation(out) {
+        return readCachedField(4, 4, rec.rot, out) as [number, number, number, number];
+      },
+      getLinearVelocity(out) {
+        return readCachedField(8, 3, rec.linVel, out) as [number, number, number];
+      },
+      getAngularVelocity(out) {
+        return readCachedField(12, 3, rec.angVel, out) as [number, number, number];
+      },
+      async readState() {
+        world.assertNotDisposed();
+        if (rec.disposed) throw new ConfigValidationError('RigidBody has been removed/disposed.');
+        world.ensureRigidTopologyBuilt();
+        if (world.gpu) {
+          const rig = world.gpu.getRigidPipeline();
+          if (rig) {
+            const states = await rig.readBodyStatesNow();
+            const b = rec.index * 16;
+            return {
+              position: [states[b], states[b + 1], states[b + 2]],
+              rotation: [states[b + 4], states[b + 5], states[b + 6], states[b + 7]],
+              linearVelocity: [states[b + 8], states[b + 9], states[b + 10]],
+              angularVelocity: [states[b + 12], states[b + 13], states[b + 14]],
+            };
+          }
+        }
+        const rs = world.cpuRigidScene;
+        if (rs) {
+          const i3 = rec.index * 3;
+          const i4 = rec.index * 4;
+          return {
+            position: [rs.bodyPos[i3], rs.bodyPos[i3 + 1], rs.bodyPos[i3 + 2]],
+            rotation: [rs.bodyRot[i4], rs.bodyRot[i4 + 1], rs.bodyRot[i4 + 2], rs.bodyRot[i4 + 3]],
+            linearVelocity: [rs.bodyLinVel[i3], rs.bodyLinVel[i3 + 1], rs.bodyLinVel[i3 + 2]],
+            angularVelocity: [rs.bodyAngVel[i3], rs.bodyAngVel[i3 + 1], rs.bodyAngVel[i3 + 2]],
+          };
+        }
+        return {
+          position: [...rec.pos],
+          rotation: [...rec.rot],
+          linearVelocity: [...rec.linVel],
+          angularVelocity: [...rec.angVel],
+        };
+      },
+      setTransform(position: Vec3Tuple, rotation?: QuatTuple) {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        rec.pos[0] = position[0];
+        rec.pos[1] = position[1];
+        rec.pos[2] = position[2];
+        if (rotation) {
+          const q = normalizeQuat(rotation);
+          rec.rot[0] = q[0]; rec.rot[1] = q[1]; rec.rot[2] = q[2]; rec.rot[3] = q[3];
+        }
+        if (!world.rigidTopologyDirty) {
+          if (world.gpu) {
+            world.gpu.getRigidPipeline()?.writeBodyPose(rec.index, rec.pos, rec.rot, !rec.kinematic);
+          } else if (world.cpuRigidScene) {
+            world.cpuRigidScene.bodyPos.set(rec.pos, rec.index * 3);
+            world.cpuRigidScene.bodyRot.set(rec.rot, rec.index * 4);
+            if (!rec.kinematic) {
+              world.cpuRigidScene.bodyPosPrev.set(rec.pos, rec.index * 3);
+              world.cpuRigidScene.bodyRotPrev.set(rec.rot, rec.index * 4);
+            }
+          }
+        }
+      },
+      setVelocity(linearVelocity: Vec3Tuple, angularVelocity?: Vec3Tuple) {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        rec.linVel[0] = linearVelocity[0];
+        rec.linVel[1] = linearVelocity[1];
+        rec.linVel[2] = linearVelocity[2];
+        if (angularVelocity) {
+          rec.angVel[0] = angularVelocity[0];
+          rec.angVel[1] = angularVelocity[1];
+          rec.angVel[2] = angularVelocity[2];
+        }
+        if (!world.rigidTopologyDirty) {
+          if (world.gpu) {
+            world.gpu.getRigidPipeline()?.writeBodyVelocity(rec.index, rec.linVel, rec.angVel, rec.adaptiveScale, rec.angularDamping);
+          } else if (world.cpuRigidScene) {
+            world.cpuRigidScene.bodyLinVel.set(rec.linVel, rec.index * 3);
+            world.cpuRigidScene.bodyAngVel.set(rec.angVel, rec.index * 3);
+          }
+        }
+      },
+      applyForce(force: Vec3Tuple) {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        rec.extForce[0] += force[0];
+        rec.extForce[1] += force[1];
+        rec.extForce[2] += force[2];
+        world.rigidExtWrenchDirty = true;
+      },
+      applyTorque(torque: Vec3Tuple) {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        rec.extTorque[0] += torque[0];
+        rec.extTorque[1] += torque[1];
+        rec.extTorque[2] += torque[2];
+        world.rigidExtWrenchDirty = true;
+      },
+      clearForces() {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        rec.extForce[0] = 0; rec.extForce[1] = 0; rec.extForce[2] = 0;
+        rec.extTorque[0] = 0; rec.extTorque[1] = 0; rec.extTorque[2] = 0;
+        world.rigidExtWrenchDirty = true;
+      },
+    };
+    this.rigidHandleMap.set(handle, rec);
+    return handle;
+  }
+
+  removeRigidBody(body: RigidBody): void {
+    this.assertNotDisposed();
+    const rec = this.rigidHandleMap.get(body);
+    if (!rec || rec.disposed) return;
+    rec.disposed = true;
+    this.rigidBodies = this.rigidBodies.filter((b) => b !== rec);
+    for (const j of this.joints) {
+      if (j.parent === rec || j.child === rec) j.disposed = true;
+    }
+    this.joints = this.joints.filter((j) => !j.disposed);
+    for (const a of this.attachments) {
+      if (a.body === rec) a.disposed = true;
+    }
+    this.attachments = this.attachments.filter((a) => !a.disposed);
+    this.rigidTopologyDirty = true;
+  }
+
+  addJoint(desc: JointDescriptor): JointHandle {
+    this.assertNotDisposed();
+    this.assertRigidEnabled();
+
+    const childRec = this.rigidHandleMap.get(desc.child);
+    if (!childRec || childRec.disposed) {
+      throw new ConfigValidationError('Joint child RigidBody does not belong to this World or was disposed.');
+    }
+    let parentRec: InternalRigidBody | null = null;
+    if (desc.parent !== null) {
+      const p = this.rigidHandleMap.get(desc.parent);
+      if (!p || p.disposed) {
+        throw new ConfigValidationError('Joint parent RigidBody does not belong to this World or was disposed.');
+      }
+      if (p === childRec) {
+        throw new ConfigValidationError('Joint parent and child cannot be the same RigidBody.');
+      }
+      parentRec = p;
+    }
+
+    const typeCode =
+      desc.type === 'fixed'
+        ? JOINT_TYPE_FIXED
+        : desc.type === 'ball'
+          ? JOINT_TYPE_BALL
+          : desc.type === 'revolute'
+            ? JOINT_TYPE_REVOLUTE
+            : desc.type === 'prismatic'
+              ? JOINT_TYPE_PRISMATIC
+              : desc.type === 'distance'
+                ? JOINT_TYPE_DISTANCE
+                : -1;
+    if (typeCode < 0) {
+      throw new ConfigValidationError(`Unsupported joint type: ${String(desc.type)}.`);
+    }
+
+    const defaultAxis: Vec3Tuple = desc.type === 'prismatic' ? [1, 0, 0] : [0, 1, 0];
+    const axis = normalizeVec3(desc.axis ?? defaultAxis);
+    const linearKe = desc.linearStiffness ?? 1e5;
+    const angularKe = desc.angularStiffness ?? 1e5;
+    const linearKd = desc.linearDamping ?? 0.0;
+    const angularKd = desc.angularDamping ?? 0.0;
+    const limitLower =
+      desc.limitLower !== undefined
+        ? desc.limitLower
+        : desc.type === 'distance'
+          ? 0.0
+          : -1e30;
+    const limitUpper =
+      desc.limitUpper !== undefined
+        ? desc.limitUpper
+        : desc.type === 'distance'
+          ? -1.0
+          : 1e30;
+    const limitKe =
+      desc.limitStiffness ?? (desc.type === 'revolute' ? angularKe : linearKe);
+    const limitKd = desc.limitDamping ?? 0.0;
+    const targetQ = desc.targetPosition ?? 0.0;
+    const targetQd = desc.targetVelocity ?? 0.0;
+    const driveKe = desc.driveStiffness ?? 0.0;
+    const driveKd = desc.driveDamping ?? 0.0;
+
+    const id = this.nextId++;
+    const rec: InternalJoint = {
+      id,
+      index: this.joints.length,
+      type: desc.type,
+      typeCode,
+      label: desc.label,
+      parent: parentRec,
+      child: childRec,
+      parentAnchor: desc.parentAnchor ? [desc.parentAnchor[0], desc.parentAnchor[1], desc.parentAnchor[2]] : [0, 0, 0],
+      parentRot: normalizeQuat(desc.parentRotation),
+      childAnchor: desc.childAnchor ? [desc.childAnchor[0], desc.childAnchor[1], desc.childAnchor[2]] : [0, 0, 0],
+      childRot: normalizeQuat(desc.childRotation),
+      axis,
+      linearKe,
+      angularKe,
+      linearKd,
+      angularKd,
+      limitLower,
+      limitUpper,
+      limitKe,
+      limitKd,
+      targetQ,
+      targetQd,
+      driveKe,
+      driveKd,
+      restAngle: 0.0,
+      enabled: desc.enabled ?? true,
+      disposed: false,
+    };
+    this.joints.push(rec);
+    this.rigidTopologyDirty = true;
+
+    const world = this;
+    return {
+      id,
+      type: rec.type,
+      label: rec.label,
+      parent: desc.parent,
+      child: desc.child,
+      get isDisposed() {
+        return rec.disposed || world._isDisposed;
+      },
+      setTargetPosition(target: number) {
+        world.assertNotDisposed();
+        if (rec.disposed || !Number.isFinite(target)) return;
+        rec.targetQ = target;
+        if (!world.rigidTopologyDirty) {
+          if (world.gpu) {
+            world.gpu.getRigidPipeline()?.writeJointTargets(rec.index, rec.targetQ, rec.targetQd);
+          } else if (world.cpuRigidScene && world.cpuRigidScene.joints[rec.index]) {
+            world.cpuRigidScene.joints[rec.index].targetQ = rec.targetQ;
+          }
+        }
+      },
+      setTargetVelocity(targetVelocity: number) {
+        world.assertNotDisposed();
+        if (rec.disposed || !Number.isFinite(targetVelocity)) return;
+        rec.targetQd = targetVelocity;
+        if (!world.rigidTopologyDirty) {
+          if (world.gpu) {
+            world.gpu.getRigidPipeline()?.writeJointTargets(rec.index, rec.targetQ, rec.targetQd);
+          } else if (world.cpuRigidScene && world.cpuRigidScene.joints[rec.index]) {
+            world.cpuRigidScene.joints[rec.index].targetQd = rec.targetQd;
+          }
+        }
+      },
+      setEnabled(enabled: boolean) {
+        world.assertNotDisposed();
+        if (rec.disposed || rec.enabled === enabled) return;
+        rec.enabled = enabled;
+        world.rigidTopologyDirty = true;
+      },
+      dispose() {
+        if (rec.disposed) return;
+        rec.disposed = true;
+        world.joints = world.joints.filter((j) => j !== rec);
+        world.rigidTopologyDirty = true;
+      },
+    };
+  }
+
+  addAttachment(desc: AttachmentDescriptor): AttachmentHandle {
+    this.assertNotDisposed();
+    this.assertRigidEnabled();
+
+    const bodyRec = this.rigidHandleMap.get(desc.body);
+    if (!bodyRec || bodyRec.disposed) {
+      throw new ConfigValidationError('Attachment RigidBody does not belong to this World or was disposed.');
+    }
+    const defRec = this.bodyHandleMap.get(desc.deformable);
+    if (!defRec || defRec.disposed) {
+      throw new ConfigValidationError('Attachment DeformableBody does not belong to this World or was disposed.');
+    }
+    if (!Number.isInteger(desc.vertexIndex) || desc.vertexIndex < 0 || desc.vertexIndex >= defRec.vertexCount) {
+      throw new ConfigValidationError(
+        `Attachment vertexIndex ${desc.vertexIndex} out of bounds [0, ${defRec.vertexCount}).`,
+      );
+    }
+    const stiffness = desc.stiffness ?? 1e4;
+    const damping = desc.damping ?? 0.0;
+    if (!(stiffness >= 0) || !Number.isFinite(stiffness) || !(damping >= 0) || !Number.isFinite(damping)) {
+      throw new ConfigValidationError('Attachment stiffness and damping must be finite and >= 0.');
+    }
+
+    let localPoint: [number, number, number];
+    if (desc.localPoint) {
+      localPoint = [desc.localPoint[0], desc.localPoint[1], desc.localPoint[2]];
+    } else {
+      const v3 = desc.vertexIndex * 3;
+      const vx = defRec.positions[v3];
+      const vy = defRec.positions[v3 + 1];
+      const vz = defRec.positions[v3 + 2];
+      const bPos = desc.body.getPosition();
+      const bRot = desc.body.getRotation();
+      localPoint = quatRotateInv(bRot, [vx - bPos[0], vy - bPos[1], vz - bPos[2]]);
+    }
+
+    const id = this.nextId++;
+    const rec: InternalAttachment = {
+      id,
+      body: bodyRec,
+      deformable: defRec,
+      localVertex: desc.vertexIndex,
+      localPoint,
+      stiffness,
+      damping,
+      enabled: desc.enabled ?? true,
+      disposed: false,
+    };
+    this.attachments.push(rec);
+    this.rigidTopologyDirty = true;
+
+    const world = this;
+    return {
+      id,
+      body: desc.body,
+      deformable: desc.deformable,
+      vertexIndex: desc.vertexIndex,
+      get isDisposed() {
+        return rec.disposed || world._isDisposed;
+      },
+      setStiffness(k: number) {
+        world.assertNotDisposed();
+        if (rec.disposed || !(k >= 0) || !Number.isFinite(k)) return;
+        rec.stiffness = k;
+        world.rigidTopologyDirty = true;
+      },
+      setDamping(d: number) {
+        world.assertNotDisposed();
+        if (rec.disposed || !(d >= 0) || !Number.isFinite(d)) return;
+        rec.damping = d;
+        world.rigidTopologyDirty = true;
+      },
+      setEnabled(enabled: boolean) {
+        world.assertNotDisposed();
+        if (rec.disposed || rec.enabled === enabled) return;
+        rec.enabled = enabled;
+        world.rigidTopologyDirty = true;
+      },
+      dispose() {
+        if (rec.disposed) return;
+        rec.disposed = true;
+        world.attachments = world.attachments.filter((a) => a !== rec);
+        world.rigidTopologyDirty = true;
+      },
+    };
   }
 
   // ── Colliders ───────────────────────────────────────────────────────────
@@ -2346,6 +3004,9 @@ export class NedoWorld implements World {
     this.groupQuietTime = new Array(numGroups).fill(0);
     this.groupSleeping = new Array(numGroups).fill(false);
     this.sleepStepsSincePoll = 0;
+    if (this.attachments.length > 0) {
+      this.rigidTopologyDirty = true;
+    }
     this.emit('topologyRebuilt', {
       vertexCount: numVerts,
       triangleCount: numSurfFaces,
@@ -2354,15 +3015,17 @@ export class NedoWorld implements World {
   }
 
   private syncDynamicStateToBackend(encoder?: GPUCommandEncoder): void {
-    if (this.bodies.length === 0) return;
+    if (this.bodies.length === 0 && this.rigidBodies.length === 0) return;
+
+    const hasDeformable = this.bodies.length > 0;
 
     // 1. Batched live GPU vertex patches (pins, targetless pin captures, impulses, density mass updates)
-    if (this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0)) {
+    if (hasDeformable && this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0)) {
       this.flushPendingPatchesToEncoder(encoder);
     }
 
     // 2. Granular dirty external force uploads (O(dirty range), zero per-frame allocations)
-    if (this.extForceDirty) {
+    if (hasDeformable && this.extForceDirty) {
       if (this.gpu && encoder) {
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
@@ -2402,7 +3065,7 @@ export class NedoWorld implements World {
     }
 
     // 3. Material updates (reusable scratch buffers, both GPU and CPU backends!)
-    if (this.materialDirty) {
+    if (hasDeformable && this.materialDirty) {
       if (this.gpu && encoder) {
         if (this.vertPropsScratch.length < this.packedVertCount * 4) {
           this.vertPropsScratch = new Float32Array(this.packedVertCount * 4);
@@ -2545,7 +3208,7 @@ export class NedoWorld implements World {
       this.collidersDirty = false;
     }
 
-    if (this.constraintsDirty) {
+    if (hasDeformable && this.constraintsDirty) {
       const nSp = this.springs.length;
       const nSt = this.stitches.length;
       if (this.gpu && encoder) {
@@ -2622,7 +3285,7 @@ export class NedoWorld implements World {
       this.constraintsDirty = false;
     }
 
-    if (this.filtersDirty) {
+    if (hasDeformable && this.filtersDirty) {
       const stitchFilters = this.collectActiveStitchFilters();
       const numVerts = this.packedVertCount;
       const numSurfEdges = this.packedSurfEdges.length / 2;
@@ -2701,6 +3364,417 @@ export class NedoWorld implements World {
     if (anyMoved) this.collidersDirty = true;
   }
 
+  private ensureRigidTopologyBuilt(): void {
+    if (!this.rigidTopologyDirty) return;
+    this.rigidTopologyDirty = false;
+
+    const B = this.rigidBodies.length;
+    if (B === 0) {
+      this.cpuRigidScene = null;
+      if (this.gpu?.getRigidPipeline()) {
+        this.gpu.uploadRigidTopology({
+          numBodies: 0,
+          numObjects: 0,
+          numGroups: 0,
+          numJoints: 0,
+          numShapes: 0,
+          numAttachments: 0,
+          bodyPose: new Float32Array(0),
+          bodyPoseRest: new Float32Array(0),
+          bodyVel: new Float32Array(0),
+          bodyExtWrench: new Float32Array(0),
+          bodyMassProps: new Float32Array(0),
+          objFreeCount: new Float32Array(0),
+          groupInvSize: new Float32Array(0),
+          jointEdges: new Uint32Array(0),
+          jointMeta: new Float32Array(0),
+          jointControl: new Float32Array(0),
+          rigidShapes: new Float32Array(0),
+          attachments: new Float32Array(0),
+          historyAtStepStart: this.rigidCfg.historyAtStepStart,
+        });
+      }
+      return;
+    }
+
+    const rWeights = this.assertRigidEnabled();
+    for (let i = 0; i < B; i++) this.rigidBodies[i].index = i;
+    for (let j = 0; j < this.joints.length; j++) this.joints[j].index = j;
+
+    const ufParent = new Int32Array(B);
+    for (let i = 0; i < B; i++) ufParent[i] = i;
+    const find = (x: number): number => {
+      while (ufParent[x] !== x) {
+        ufParent[x] = ufParent[ufParent[x]];
+        x = ufParent[x];
+      }
+      return x;
+    };
+    const union = (a: number, b: number) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) ufParent[rb] = ra;
+    };
+
+    const edgePairs: number[] = [];
+    for (const j of this.joints) {
+      if (!j.enabled) continue;
+      if (j.parent !== null) {
+        union(j.parent.index, j.child.index);
+        edgePairs.push(j.parent.index, j.child.index);
+      }
+    }
+
+    const objKeyMap = new Map<string, number>();
+    const bodyObject = new Int32Array(B);
+    let numObjects = 0;
+    for (let i = 0; i < B; i++) {
+      const rb = this.rigidBodies[i];
+      const key = rb.userArticulation !== undefined ? `u:${rb.userArticulation}` : `c:${find(i)}`;
+      let oid = objKeyMap.get(key);
+      if (oid === undefined) {
+        oid = numObjects++;
+        objKeyMap.set(key, oid);
+      }
+      bodyObject[i] = oid;
+    }
+
+    const bodyGroup = new Int32Array(B);
+    let numGroups = 1;
+    if (this.rigidCfg.scaleBy === 'articulation') {
+      bodyGroup.set(bodyObject);
+      numGroups = numObjects;
+    }
+
+    const objFreeCount = new Float32Array(numObjects);
+    const groupSize = new Float32Array(numGroups);
+    for (let i = 0; i < B; i++) {
+      if (!this.rigidBodies[i].kinematic) objFreeCount[bodyObject[i]] += 1;
+      groupSize[bodyGroup[i]] += 1;
+    }
+    const groupInvSize = new Float32Array(numGroups);
+    for (let g = 0; g < numGroups; g++) groupInvSize[g] = 1.0 / Math.max(groupSize[g], 1.0);
+
+    const jointEdges = Uint32Array.from(edgePairs);
+
+    if (this.gpu) {
+      const bodyPose = new Float32Array(B * 8);
+      const bodyPoseRest = new Float32Array(B * 8);
+      const bodyVel = new Float32Array(B * 8);
+      const bodyExtWrench = new Float32Array(B * 8);
+      const bodyMassProps = new Float32Array(B * 28);
+
+      let totalShapes = 0;
+      for (let i = 0; i < B; i++) {
+        const rb = this.rigidBodies[i];
+        totalShapes += rb.shapes.length;
+        bodyPose.set(rb.pos, i * 8);
+        bodyPose.set(rb.rot, i * 8 + 4);
+        bodyPoseRest.set(rb.restPos, i * 8);
+        bodyPoseRest.set(rb.restRot, i * 8 + 4);
+        bodyVel.set(rb.linVel, i * 8);
+        bodyVel[i * 8 + 3] = rb.adaptiveScale;
+        bodyVel.set(rb.angVel, i * 8 + 4);
+        bodyVel[i * 8 + 7] = rb.angularDamping;
+        bodyExtWrench.set(rb.extForce, i * 8);
+        bodyExtWrench.set(rb.extTorque, i * 8 + 4);
+
+        const m = i * 28;
+        const flags =
+          ((rb.kinematic ? 1 : 0) |
+            ((bodyObject[i] & 0x7fff) << 1) |
+            ((bodyGroup[i] & 0x7fff) << 16)) >>>
+          0;
+        bodyMassProps[m + 0] = rb.com[0];
+        bodyMassProps[m + 1] = rb.com[1];
+        bodyMassProps[m + 2] = rb.com[2];
+        bodyMassProps[m + 3] = rb.mass;
+        bodyMassProps[m + 4] = rb.inertia[0];
+        bodyMassProps[m + 5] = rb.inertia[1];
+        bodyMassProps[m + 6] = rb.inertia[2];
+        bodyMassProps[m + 7] = rb.invMass;
+        bodyMassProps[m + 8] = rb.inertia[3];
+        bodyMassProps[m + 9] = rb.inertia[4];
+        bodyMassProps[m + 10] = rb.inertia[5];
+        bodyMassProps[m + 11] = u32AsF32(flags);
+        bodyMassProps[m + 12] = rb.inertia[6];
+        bodyMassProps[m + 13] = rb.inertia[7];
+        bodyMassProps[m + 14] = rb.inertia[8];
+        bodyMassProps[m + 16] = rb.invInertia[0];
+        bodyMassProps[m + 17] = rb.invInertia[1];
+        bodyMassProps[m + 18] = rb.invInertia[2];
+        bodyMassProps[m + 20] = rb.invInertia[3];
+        bodyMassProps[m + 21] = rb.invInertia[4];
+        bodyMassProps[m + 22] = rb.invInertia[5];
+        bodyMassProps[m + 24] = rb.invInertia[6];
+        bodyMassProps[m + 25] = rb.invInertia[7];
+        bodyMassProps[m + 26] = rb.invInertia[8];
+      }
+
+      const J = this.joints.length;
+      const jointMeta = new Float32Array(J * 32);
+      const jointControl = new Float32Array(J * 4);
+      const jMetaI32 = new Int32Array(jointMeta.buffer);
+      const jMetaU32 = new Uint32Array(jointMeta.buffer);
+      for (let j = 0; j < J; j++) {
+        const jt = this.joints[j];
+        const o = j * 32;
+        jMetaU32[o + 0] = jt.typeCode;
+        jMetaU32[o + 1] = jt.enabled ? 1 : 0;
+        jMetaI32[o + 2] = jt.parent ? jt.parent.index : -1;
+        jMetaI32[o + 3] = jt.child.index;
+        jointMeta[o + 4] = jt.parentAnchor[0];
+        jointMeta[o + 5] = jt.parentAnchor[1];
+        jointMeta[o + 6] = jt.parentAnchor[2];
+        jointMeta[o + 7] = jt.restAngle;
+        jointMeta[o + 8] = jt.parentRot[0];
+        jointMeta[o + 9] = jt.parentRot[1];
+        jointMeta[o + 10] = jt.parentRot[2];
+        jointMeta[o + 11] = jt.parentRot[3];
+        jointMeta[o + 12] = jt.childAnchor[0];
+        jointMeta[o + 13] = jt.childAnchor[1];
+        jointMeta[o + 14] = jt.childAnchor[2];
+        jointMeta[o + 15] = jt.linearKe;
+        jointMeta[o + 16] = jt.childRot[0];
+        jointMeta[o + 17] = jt.childRot[1];
+        jointMeta[o + 18] = jt.childRot[2];
+        jointMeta[o + 19] = jt.childRot[3];
+        jointMeta[o + 20] = jt.axis[0];
+        jointMeta[o + 21] = jt.axis[1];
+        jointMeta[o + 22] = jt.axis[2];
+        jointMeta[o + 23] = jt.angularKe;
+        jointMeta[o + 24] = jt.linearKd;
+        jointMeta[o + 25] = jt.angularKd;
+        jointMeta[o + 26] = jt.limitLower;
+        jointMeta[o + 27] = jt.limitUpper;
+        jointMeta[o + 28] = jt.limitKe;
+        jointMeta[o + 29] = jt.limitKd;
+        jointMeta[o + 30] = jt.driveKe;
+        jointMeta[o + 31] = jt.driveKd;
+        jointControl[j * 4 + 0] = jt.targetQ;
+        jointControl[j * 4 + 1] = jt.targetQd;
+        jointControl[j * 4 + 2] = jt.restAngle;
+      }
+
+      const rigidShapes = new Float32Array(totalShapes * 16);
+      const rsU32 = new Uint32Array(rigidShapes.buffer);
+      let sOff = 0;
+      for (let i = 0; i < B; i++) {
+        const rb = this.rigidBodies[i];
+        for (const sh of rb.shapes) {
+          const o = sOff * 16;
+          rsU32[o + 0] = i;
+          rsU32[o + 1] = sh.type === 'sphere' ? SHAPE_TYPE_SPHERE : sh.type === 'box' ? SHAPE_TYPE_BOX : SHAPE_TYPE_CAPSULE;
+          rigidShapes[o + 2] = sh.friction;
+          rigidShapes[o + 3] = sh.margin;
+          rigidShapes[o + 4] = sh.localPos[0];
+          rigidShapes[o + 5] = sh.localPos[1];
+          rigidShapes[o + 6] = sh.localPos[2];
+          rigidShapes[o + 7] = sh.ke;
+          rigidShapes[o + 8] = sh.localRot[0];
+          rigidShapes[o + 9] = sh.localRot[1];
+          rigidShapes[o + 10] = sh.localRot[2];
+          rigidShapes[o + 11] = sh.localRot[3];
+          rigidShapes[o + 12] = sh.extents[0];
+          rigidShapes[o + 13] = sh.extents[1];
+          rigidShapes[o + 14] = sh.extents[2];
+          rigidShapes[o + 15] = sh.kd;
+          sOff++;
+        }
+      }
+
+      const A = this.attachments.length;
+      const attachments = new Float32Array(A * 8);
+      const attU32 = new Uint32Array(attachments.buffer);
+      for (let a = 0; a < A; a++) {
+        const att = this.attachments[a];
+        const o = a * 8;
+        attU32[o + 0] = att.body.index;
+        attU32[o + 1] = att.deformable.vertOffset + att.localVertex;
+        attU32[o + 2] = att.enabled ? 1 : 0;
+        attachments[o + 3] = att.stiffness;
+        attachments[o + 4] = att.localPoint[0];
+        attachments[o + 5] = att.localPoint[1];
+        attachments[o + 6] = att.localPoint[2];
+        attachments[o + 7] = att.damping;
+      }
+
+      const packed: PackedRigidWorldData = {
+        numBodies: B,
+        numObjects,
+        numGroups,
+        numJoints: J,
+        numShapes: totalShapes,
+        numAttachments: A,
+        bodyPose,
+        bodyPoseRest,
+        bodyVel,
+        bodyExtWrench,
+        bodyMassProps,
+        objFreeCount,
+        groupInvSize,
+        jointEdges,
+        jointMeta,
+        jointControl,
+        rigidShapes,
+        attachments,
+        historyAtStepStart: this.rigidCfg.historyAtStepStart,
+      };
+      this.gpu.uploadRigidTopology(packed);
+      this.rigidExtWrenchDirty = false;
+      this.collidersDirty = true;
+      return;
+    }
+
+    const bodyPos = new Float32Array(B * 3);
+    const bodyRot = new Float32Array(B * 4);
+    const bodyPosRest = new Float32Array(B * 3);
+    const bodyRotRest = new Float32Array(B * 4);
+    const bodyLinVel = new Float32Array(B * 3);
+    const bodyAngVel = new Float32Array(B * 3);
+    const bodyExtForce = new Float32Array(B * 3);
+    const bodyExtTorque = new Float32Array(B * 3);
+    const bodyCom = new Float32Array(B * 3);
+    const bodyMass = new Float32Array(B);
+    const bodyInvMass = new Float32Array(B);
+    const bodyInertia = new Float32Array(B * 9);
+    const bodyInvInertia = new Float32Array(B * 9);
+    const bodyAngDamping = new Float32Array(B);
+    const bodyKinematic = new Uint8Array(B);
+    const adaptiveScale = new Float32Array(B);
+    const shapes: CpuRigidShape[] = [];
+
+    for (let i = 0; i < B; i++) {
+      const rb = this.rigidBodies[i];
+      bodyPos.set(rb.pos, i * 3);
+      bodyRot.set(rb.rot, i * 4);
+      bodyPosRest.set(rb.restPos, i * 3);
+      bodyRotRest.set(rb.restRot, i * 4);
+      bodyLinVel.set(rb.linVel, i * 3);
+      bodyAngVel.set(rb.angVel, i * 3);
+      bodyExtForce.set(rb.extForce, i * 3);
+      bodyExtTorque.set(rb.extTorque, i * 3);
+      bodyCom.set(rb.com, i * 3);
+      bodyMass[i] = rb.mass;
+      bodyInvMass[i] = rb.invMass;
+      bodyInertia.set(rb.inertia, i * 9);
+      bodyInvInertia.set(rb.invInertia, i * 9);
+      bodyAngDamping[i] = rb.angularDamping;
+      bodyKinematic[i] = rb.kinematic ? 1 : 0;
+      adaptiveScale[i] = rb.adaptiveScale;
+      for (const sh of rb.shapes) {
+        shapes.push({
+          bodyIndex: i,
+          type: sh.type === 'sphere' ? SHAPE_TYPE_SPHERE : sh.type === 'box' ? SHAPE_TYPE_BOX : SHAPE_TYPE_CAPSULE,
+          localPos: [...sh.localPos],
+          localRot: [...sh.localRot],
+          extents: [...sh.extents],
+          friction: sh.friction,
+          ke: sh.ke,
+          kd: sh.kd,
+          margin: sh.margin,
+        });
+      }
+    }
+
+    const cpuJoints: CpuJoint[] = this.joints.map((jt) => ({
+      type: jt.typeCode,
+      enabled: jt.enabled,
+      parent: jt.parent ? jt.parent.index : -1,
+      child: jt.child.index,
+      parentAnchor: [...jt.parentAnchor],
+      parentRot: [...jt.parentRot],
+      childAnchor: [...jt.childAnchor],
+      childRot: [...jt.childRot],
+      axis: [...jt.axis],
+      linearKe: jt.linearKe,
+      angularKe: jt.angularKe,
+      linearKd: jt.linearKd,
+      angularKd: jt.angularKd,
+      limitLower: jt.limitLower,
+      limitUpper: jt.limitUpper,
+      limitKe: jt.limitKe,
+      limitKd: jt.limitKd,
+      targetQ: jt.targetQ,
+      targetQd: jt.targetQd,
+      driveKe: jt.driveKe,
+      driveKd: jt.driveKd,
+      restAngle: jt.restAngle,
+      anglePrev: jt.restAngle,
+    }));
+
+    const cpuAtts: CpuAttachment[] = this.attachments.map((att) => ({
+      enabled: att.enabled,
+      bodyIndex: att.body.index,
+      vertexIndex: att.deformable.vertOffset + att.localVertex,
+      localPoint: [...att.localPoint],
+      stiffness: att.stiffness,
+      damping: att.damping,
+    }));
+
+    this.cpuRigidScene = {
+      numBodies: B,
+      numObjects,
+      numGroups,
+      bodyPos,
+      bodyRot,
+      bodyPosPrev: new Float32Array(bodyPos),
+      bodyRotPrev: new Float32Array(bodyRot),
+      bodyPosRest,
+      bodyRotRest,
+      bodyLinVel,
+      bodyAngVel,
+      bodyExtForce,
+      bodyExtTorque,
+      bodyCom,
+      bodyMass,
+      bodyInvMass,
+      bodyInertia,
+      bodyInvInertia,
+      bodyAngDamping,
+      bodyKinematic,
+      bodyObject,
+      bodyGroup,
+      adaptiveScale,
+      graph: buildMeshGraphCSR(jointEdges, B),
+      joints: cpuJoints,
+      shapes,
+      attachments: cpuAtts,
+      history: createRigidHistory(B, numGroups, rWeights),
+      historyAtStepStart: this.rigidCfg.historyAtStepStart,
+      scaleCarryRatio: rWeights.scaleCarryRatio,
+      bodyInertiaPos: new Float32Array(B * 3),
+      bodyInertiaRot: new Float32Array(B * 4),
+      bodyForces: new Float32Array(B * 3),
+      bodyTorques: new Float32Array(B * 3),
+      gradBodyFrame: new Float32Array(B * 6),
+    };
+    this.rigidExtWrenchDirty = false;
+  }
+
+  private syncRigidDynamicState(): void {
+    if (!this.rigidExtWrenchDirty || this.rigidBodies.length === 0) return;
+    this.rigidExtWrenchDirty = false;
+    const B = this.rigidBodies.length;
+    if (this.gpu) {
+      if (this.rigidExtWrenchScratch.length < B * 8) {
+        this.rigidExtWrenchScratch = new Float32Array(B * 8);
+      }
+      for (let i = 0; i < B; i++) {
+        const rb = this.rigidBodies[i];
+        this.rigidExtWrenchScratch.set(rb.extForce, i * 8);
+        this.rigidExtWrenchScratch.set(rb.extTorque, i * 8 + 4);
+      }
+      this.gpu.getRigidPipeline()?.writeExtWrenches(this.rigidExtWrenchScratch.subarray(0, B * 8));
+    } else if (this.cpuRigidScene) {
+      for (let i = 0; i < B; i++) {
+        const rb = this.rigidBodies[i];
+        this.cpuRigidScene.bodyExtForce.set(rb.extForce, i * 3);
+        this.cpuRigidScene.bodyExtTorque.set(rb.extTorque, i * 3);
+      }
+    }
+  }
+
   private buildGpuStepUniforms(): GpuStepUniforms {
     const initMode = this.initialization === 'inertial' ? 0 : this.initialization === 'adaptive' ? 1 : 2;
     const anySelfOrMulti =
@@ -2733,6 +3807,7 @@ export class NedoWorld implements World {
       numAnalyticColliders: this.analyticColliders.length,
       numSprings: this.springs.length,
       numStitches: this.stitches.length,
+      rigidIterations: this.rigidCfg.iterations,
     };
   }
 
@@ -2741,7 +3816,7 @@ export class NedoWorld implements World {
   encodeStep(encoder: GPUCommandEncoder, count = 1): void {
     this.assertNotDisposed();
     if (!this.gpu) throw new ConfigValidationError('encodeStep() requires WebGPU backend.');
-    if (count <= 0 || this.bodies.length === 0) return;
+    if (count <= 0 || (this.bodies.length === 0 && this.rigidBodies.length === 0)) return;
 
     if (this.allGroupsSleeping()) {
       this._stepCount += count;
@@ -2753,7 +3828,9 @@ export class NedoWorld implements World {
 
     const t0 = performance.now();
     this.ensureTopologyBuilt();
+    this.ensureRigidTopologyBuilt();
     this.syncDynamicStateToBackend(encoder);
+    this.syncRigidDynamicState();
     const stepUniforms = this.buildGpuStepUniforms();
     if (count > 1 && this.hasMovedColliders()) {
       // Match CPU reference semantics: apply kinematic collider motion on substep 0, then hold
@@ -2776,7 +3853,7 @@ export class NedoWorld implements World {
 
   step(count = 1): void {
     this.assertNotDisposed();
-    if (count <= 0 || this.bodies.length === 0) return;
+    if (count <= 0 || (this.bodies.length === 0 && this.rigidBodies.length === 0)) return;
 
     if (this.allGroupsSleeping()) {
       this._stepCount += count;
@@ -2796,6 +3873,7 @@ export class NedoWorld implements World {
         const encoder = this.device.createCommandEncoder({ label: 'nedo-world-step' });
         this.encodeStep(encoder, batch);
         this.device.queue.submit([encoder.finish()]);
+        this.gpu.schedulePostSubmitTasks();
         remaining -= batch;
       }
       // Non-blocking background overflow watchdog so games that never poll readDiagnostics()
@@ -2823,60 +3901,103 @@ export class NedoWorld implements World {
     // CPU reference path
     const t0 = performance.now();
     this.ensureTopologyBuilt();
+    this.ensureRigidTopologyBuilt();
     this.syncDynamicStateToBackend();
-    if (this.cpuState) {
+    this.syncRigidDynamicState();
+    if (this.cpuState || this.cpuRigidScene) {
       const anySelfOrMulti =
         this.contact.selfContact &&
         (this.bodies.length > 1 || (this.bodies.length === 1 && this.bodies[0].selfContact));
+      const cpuPlanes: CpuAnalyticCollider[] = this.analyticColliders.map((c) => ({
+        type: c.type,
+        enabled: c.enabled,
+        friction: c.friction,
+        p0: [...c.p0],
+        p1: [...c.p1],
+        prevP0: [...c.prevP0],
+        prevP1: [...c.prevP1],
+        quat: [...c.quat],
+        prevQuat: [...c.prevQuat],
+        radius: c.radius,
+      }));
+      const rigidBinding =
+        this.cpuRigidScene && this.rigidWeights
+          ? {
+              scene: this.cpuRigidScene,
+              weights: this.rigidWeights,
+              iterations: this.rigidCfg.iterations,
+              planes: cpuPlanes,
+            }
+          : null;
       for (let s = 0; s < count; s++) {
-        const res = stepCpuReference(this.cpuState, this.weights, {
-          dt: this.fixedDt,
-          gravity: this.gravity,
-          iterations: this.solverIterations,
-          initialization: this.initialization,
-          bodyContactRadius: this.contact.bodyContactRadius,
-          bodyContactStiffness: this.contact.bodyContactStiffness,
-          frictionEps: this.contact.frictionEps,
-          tetInversionGuard: this.contact.tetInversionGuard,
-          tetMinJacobian: this.contact.tetMinJacobian,
-          dat: this.contact.dat,
-          datGamma: this.contact.datGamma,
-          selfContact: anySelfOrMulti,
-          refreshMode: this.contact.refreshMode,
-          queryRadius: this.contact.queryRadius,
-          clothContactRadius: this.contact.clothContactRadius,
-          clothContactStiffness: this.contact.clothContactStiffness,
-          edgeEps: this.contact.edgeEps,
-        });
-        this.lastCpuGradRms = Array.from(res.gradRms);
-        this.lastCpuLogScale = [];
-        for (let g = 0; g < this.packedNumGroups; g++) {
-          this.lastCpuLogScale.push([res.logScale[g * 3], res.logScale[g * 3 + 1], res.logScale[g * 3 + 2]]);
+        const res = stepCpuReference(
+          this.cpuState,
+          this.weights,
+          {
+            dt: this.fixedDt,
+            gravity: this.gravity,
+            iterations: this.solverIterations,
+            initialization: this.initialization,
+            bodyContactRadius: this.contact.bodyContactRadius,
+            bodyContactStiffness: this.contact.bodyContactStiffness,
+            frictionEps: this.contact.frictionEps,
+            tetInversionGuard: this.contact.tetInversionGuard,
+            tetMinJacobian: this.contact.tetMinJacobian,
+            dat: this.contact.dat,
+            datGamma: this.contact.datGamma,
+            selfContact: anySelfOrMulti,
+            refreshMode: this.contact.refreshMode,
+            queryRadius: this.contact.queryRadius,
+            clothContactRadius: this.contact.clothContactRadius,
+            clothContactStiffness: this.contact.clothContactStiffness,
+            edgeEps: this.contact.edgeEps,
+          },
+          rigidBinding,
+        );
+        if (this.cpuState) {
+          this.lastCpuGradRms = Array.from(res.gradRms);
+          this.lastCpuLogScale = [];
+          for (let g = 0; g < this.packedNumGroups; g++) {
+            this.lastCpuLogScale.push([res.logScale[g * 3], res.logScale[g * 3 + 1], res.logScale[g * 3 + 2]]);
+          }
         }
         this.advanceColliderPrevPoses();
         if (this.collidersDirty) this.syncDynamicStateToBackend();
       }
       // Mirror CPU positions back into body records
-      const speeds = this.sleepingCfg.enabled ? new Float32Array(this.bodies.length) : null;
-      for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
-        const b = this.bodies[bIdx];
-        b.positions.set(
-          this.cpuState.positions.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
-        );
-        b.velocities.set(
-          this.cpuState.velocities.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
-        );
-        if (speeds) {
-          let maxS = 0;
-          for (let i = 0; i < b.vertexCount; i++) {
-            const s = Math.hypot(b.velocities[i * 3], b.velocities[i * 3 + 1], b.velocities[i * 3 + 2]);
-            if (s > maxS) maxS = s;
+      if (this.cpuState) {
+        const speeds = this.sleepingCfg.enabled ? new Float32Array(this.bodies.length) : null;
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          b.positions.set(
+            this.cpuState.positions.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
+          );
+          b.velocities.set(
+            this.cpuState.velocities.subarray(b.vertOffset * 3, (b.vertOffset + b.vertexCount) * 3),
+          );
+          if (speeds) {
+            let maxS = 0;
+            for (let i = 0; i < b.vertexCount; i++) {
+              const s = Math.hypot(b.velocities[i * 3], b.velocities[i * 3 + 1], b.velocities[i * 3 + 2]);
+              if (s > maxS) maxS = s;
+            }
+            speeds[bIdx] = maxS;
           }
-          speeds[bIdx] = maxS;
+        }
+        if (speeds) {
+          this.updateSleepFromBodySpeeds(speeds, count * this.fixedDt);
         }
       }
-      if (speeds) {
-        this.updateSleepFromBodySpeeds(speeds, count * this.fixedDt);
+      if (this.cpuRigidScene) {
+        const rs = this.cpuRigidScene;
+        for (let i = 0; i < this.rigidBodies.length; i++) {
+          const rb = this.rigidBodies[i];
+          rb.pos[0] = rs.bodyPos[i * 3]; rb.pos[1] = rs.bodyPos[i * 3 + 1]; rb.pos[2] = rs.bodyPos[i * 3 + 2];
+          rb.rot[0] = rs.bodyRot[i * 4]; rb.rot[1] = rs.bodyRot[i * 4 + 1]; rb.rot[2] = rs.bodyRot[i * 4 + 2]; rb.rot[3] = rs.bodyRot[i * 4 + 3];
+          rb.linVel[0] = rs.bodyLinVel[i * 3]; rb.linVel[1] = rs.bodyLinVel[i * 3 + 1]; rb.linVel[2] = rs.bodyLinVel[i * 3 + 2];
+          rb.angVel[0] = rs.bodyAngVel[i * 3]; rb.angVel[1] = rs.bodyAngVel[i * 3 + 1]; rb.angVel[2] = rs.bodyAngVel[i * 3 + 2];
+          rb.adaptiveScale = rs.adaptiveScale[i];
+        }
       }
     }
     this._stepCount += count;
@@ -2934,6 +4055,8 @@ export class NedoWorld implements World {
       simTime: this._simTime,
       stepCount: this._stepCount,
       bodyCount: this.bodies.length,
+      rigidBodyCount: this.rigidBodies.length,
+      jointCount: this.joints.length,
       colliderCount: this.analyticColliders.length + this.triMeshColliders.size,
       vertexCount: verts,
       triangleCount: tris,
@@ -3155,13 +4278,20 @@ export class NedoWorld implements World {
     if (this._isDisposed) return;
     this._isDisposed = true;
     for (const b of this.bodies) b.disposed = true;
+    for (const rb of this.rigidBodies) rb.disposed = true;
+    for (const j of this.joints) j.disposed = true;
+    for (const a of this.attachments) a.disposed = true;
     this.bodies = [];
+    this.rigidBodies = [];
+    this.joints = [];
+    this.attachments = [];
     this.analyticColliders = [];
     this.triMeshColliders.clear();
     this.springs = [];
     this.stitches = [];
     this.clearPendingPatches();
     this.cpuState = null;
+    this.cpuRigidScene = null;
     this.gpu?.dispose();
     if (this.ownsDevice && this.device) {
       this.device.destroy();
@@ -3213,10 +4343,36 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     ? await resolveWeights(options.weights)
     : await loadDefaultWeights(effectivePrecision === 'f16' ? 'fp16' : 'fp32');
 
+  let rigidWeights: ParsedNedoWeights | null = null;
+  if (options.rigid) {
+    const rOpt = typeof options.rigid === 'object' ? options.rigid : {};
+    rigidWeights = rOpt.weights
+      ? await resolveWeights(rOpt.weights)
+      : await loadRigidWeights('fp32');
+    if (rigidWeights.modelKind !== 'rigid') {
+      throw new ConfigValidationError(
+        `rigid.weights must be a NEDW v2 'rigid' checkpoint (got modelKind='${rigidWeights.modelKind}').`,
+      );
+    }
+  }
+
+  const preloadGroups =
+    options.preloadPipelines === 'all'
+      ? 'all'
+      : options.preloadPipelines
+        ? options.preloadPipelines
+        : options.rigid
+          ? (['rigid'] as PipelineGroupName[])
+          : undefined;
+
   const gpu =
     backend === 'webgpu' && device
-      ? await GpuSolverBackend.create(device, weights, effectivePrecision, options.preloadPipelines)
+      ? await GpuSolverBackend.create(device, weights, effectivePrecision, preloadGroups)
       : null;
 
-  return new NedoWorld(device, ownsDevice, backend, effectivePrecision, weights, options, gpu);
+  if (gpu && rigidWeights) {
+    gpu.initRigidPipeline(rigidWeights);
+  }
+
+  return new NedoWorld(device, ownsDevice, backend, effectivePrecision, weights, options, gpu, rigidWeights);
 }

@@ -22,6 +22,15 @@ import {
   type OptimizerHistory,
 } from './nnRef.ts';
 import {
+  accumulateAttachmentsCpu,
+  accumulateRigidDeformableContactCpu,
+  beginRigidSubstepCpu,
+  evalRigidBaseForcesCpu,
+  finalizeRigidSubstepCpu,
+  iterateRigidOptimizerCpu,
+  type CpuRigidScene,
+} from './rigidRef.ts';
+import {
   datProjectCpu,
   detectSelfContactPairsCpu,
   evalSelfContactGradientsCpu,
@@ -288,14 +297,39 @@ export function evalAnalyticColliderSDF(
   };
 }
 
+export interface CpuRigidStepBinding {
+  scene: CpuRigidScene;
+  weights: ParsedNedoWeights;
+  iterations: number;
+  planes?: readonly CpuAnalyticCollider[];
+}
+
 /**
  * Execute one exact NeDO implicit Euler substep on CPU (matches GPU solver equations).
  */
 export function stepCpuReference(
-  state: CpuSceneState,
+  state: CpuSceneState | null,
   weights: ParsedNedoWeights,
   cfg: CpuStepConfig,
+  rigid?: CpuRigidStepBinding | null,
 ): { gradRms: Float32Array; logScale: Float32Array } {
+  const hasRig = rigid != null && rigid.scene.numBodies > 0;
+  if (!state || state.numVertices === 0) {
+    if (hasRig) {
+      const dt = cfg.dt;
+      const [gx, gy, gz] = cfg.gravity;
+      const rs = rigid!.scene;
+      const planes = rigid!.planes ?? (state ? state.colliders : []);
+      beginRigidSubstepCpu(rs, [gx, gy, gz], dt, cfg.initialization);
+      for (let iter = 0; iter < rigid!.iterations; iter++) {
+        evalRigidBaseForcesCpu(rs, planes, dt, cfg.frictionEps);
+        iterateRigidOptimizerCpu(rs, rigid!.weights, iter === 0);
+      }
+      finalizeRigidSubstepCpu(rs, [gx, gy, gz], dt);
+    }
+    return { gradRms: new Float32Array(0), logScale: new Float32Array(0) };
+  }
+
   const N = state.numVertices;
   const dt = cfg.dt;
   const invDt2 = 1.0 / (dt * dt);
@@ -305,6 +339,10 @@ export function stepCpuReference(
   const gHatY = gMag > 0 ? gy / gMag : -1;
   const gHatZ = gMag > 0 ? gz / gMag : 0;
   const frictionSmooth = cfg.frictionEps * dt;
+
+  if (hasRig) {
+    beginRigidSubstepCpu(rigid!.scene, [gx, gy, gz], dt, cfg.initialization);
+  }
 
   const datEnabled = Boolean(cfg.dat);
   const datGamma = cfg.datGamma ?? 0.85;
@@ -439,9 +477,14 @@ export function stepCpuReference(
   // 2. Iterative NeDO optimization loop
   const grad = new Float32Array(N * 3);
   let lastGradRms: Float32Array = new Float32Array(state.numGroups);
+  const rigidIters = hasRig ? rigid!.iterations : 0;
+  const totalIters = Math.max(cfg.iterations, rigidIters);
 
-  for (let iter = 0; iter < cfg.iterations; iter++) {
-    grad.fill(0);
+  for (let iter = 0; iter < totalIters; iter++) {
+    const runDef = iter < cfg.iterations;
+    const runRig = hasRig && iter < rigidIters;
+    if (runDef) {
+      grad.fill(0);
 
     // Vertex terms: inertia + gravity + external forces + analytic colliders
     for (let i = 0; i < N; i++) {
@@ -584,7 +627,30 @@ export function stepCpuReference(
         grad,
       );
     }
+    } // end if (runDef) base forces
 
+    if (runRig) {
+      evalRigidBaseForcesCpu(rigid!.scene, state.colliders, dt, cfg.frictionEps);
+    }
+
+    if (hasRig) {
+      accumulateRigidDeformableContactCpu(
+        rigid!.scene,
+        N,
+        candidate,
+        state.positions,
+        state.frictionCoefs,
+        state.contactRadii,
+        cfg.bodyContactRadius,
+        cfg.bodyContactStiffness,
+        cfg.frictionEps,
+        dt,
+        grad,
+      );
+      accumulateAttachmentsCpu(rigid!.scene, candidate, state.positions, dt, grad);
+    }
+
+    if (runDef) {
     // NeDO neural optimizer forward
     const nnOut = nedoForwardRef(
       weights.fp32,
@@ -640,6 +706,11 @@ export function stepCpuReference(
       state.history.lastUpdate[o + 2] = candidate[o + 2] - prevCand[o + 2];
     }
     state.history.logScale.set(nnOut.nextLogScale);
+    } // end if (runDef) optimizer
+
+    if (runRig) {
+      iterateRigidOptimizerCpu(rigid!.scene, rigid!.weights, iter === 0);
+    }
   }
 
   // 3. Finalize step
@@ -648,6 +719,9 @@ export function stepCpuReference(
     state.prevVelocities[i] = state.velocities[i];
     state.velocities[i] = (candidate[i] - state.positions[i]) * invDt;
     state.positions[i] = candidate[i];
+  }
+  if (hasRig) {
+    finalizeRigidSubstepCpu(rigid!.scene, [gx, gy, gz], dt);
   }
 
   return { gradRms: lastGradRms, logScale: state.history.logScale.slice() };

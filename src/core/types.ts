@@ -263,7 +263,35 @@ export interface ContactOptions {
   eePairCapacity?: number;
 }
 
-export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry';
+export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
+
+/**
+ * Configuration for experimental `NeDORigid` rigid-body & articulation support (Newton Neural PR #8).
+ * Pass `rigid: true` or a `RigidOptions` object to `createWorld()` to load `NeDORigid` weights.
+ */
+export interface RigidOptions {
+  /** Optional custom `.nedw` v2 rigid weights binary, URL, or Uint8Array. Defaults to bundled `nedo-rigid-pr8`. */
+  weights?: ArrayBuffer | Uint8Array | string | URL;
+  /** Number of `NeDORigid` optimizer iterations per substep (1..60). Default: 10 (matches PR #8). */
+  iterations?: number;
+  /**
+   * Normalisation group for rigid step scales (`linear` & `angular`):
+   * - `'world'` (default): all rigid bodies share one pair of step scales (matches packaged checkpoint training).
+   * - `'articulation'`: each articulation (connected component of joints) has its own pair of step scales.
+   */
+  scaleBy?: 'world' | 'articulation';
+  /**
+   * What the first iteration of each substep sees of the previous substep's rigid history.
+   * Default: `'carry'` (matches packaged checkpoint training).
+   */
+  historyAtStepStart?: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
+  /** Default rigid-vs-plane contact penalty stiffness in N/m. Default: 30_000. */
+  contactStiffness?: number;
+  /** Default rigid-vs-plane contact approach damping in N·s/m. Default: 0. */
+  contactDamping?: number;
+  /** Default rigid shape contact margin in meters. Default: 0.0025. */
+  contactMargin?: number;
+}
 
 export interface SleepingOptions {
   /** Enable automatic sleep for settled bodies/groups (skips GPU compute when all groups are quiet). Default: false. */
@@ -299,6 +327,11 @@ export interface WorldOptions {
   contact?: ContactOptions;
   /** Optional automatic sleeping for settled scenes (default disabled). */
   sleeping?: SleepingOptions;
+  /**
+   * Enable experimental `NeDORigid` rigid-body, articulation, and two-way rigid–deformable coupling support.
+   * Pass `true` for defaults (bundled `nedo-rigid-pr8` weights, 10 rigid iterations/substep) or a `RigidOptions` object.
+   */
+  rigid?: boolean | RigidOptions;
   /**
    * Optional compute pipeline groups to pre-compile asynchronously during `createWorld()`.
    * By default only core pipelines compile upfront in parallel (`createComputePipelineAsync`),
@@ -463,6 +496,224 @@ export interface StitchDescriptor {
   stiffness?: number;
 }
 
+// ── Rigid Bodies, Articulation Joints & Two-Way Attachments (NeDORigid) ─────
+
+/** Compound primitive collision shape attached to a `RigidBody` (local body coordinates, SI units). */
+export type RigidShapeDescriptor =
+  | {
+      type: 'sphere';
+      /** Sphere radius in meters (> 0). */
+      radius: number;
+      localPosition?: Vec3Tuple;
+      localRotation?: QuatTuple;
+      /** Coulomb friction coefficient (>= 0). Default: 0.6. */
+      friction?: number;
+      /** Contact penalty stiffness in N/m. Defaults to world `rigid.contactStiffness`. */
+      contactStiffness?: number;
+      /** Contact approach damping in N·s/m. Defaults to world `rigid.contactDamping`. */
+      contactDamping?: number;
+      /** Contact surface margin in meters. Defaults to world `rigid.contactMargin`. */
+      margin?: number;
+    }
+  | {
+      type: 'box';
+      /** Box half-extents [hx, hy, hz] in meters (all > 0). */
+      halfExtents: Vec3Tuple;
+      localPosition?: Vec3Tuple;
+      localRotation?: QuatTuple;
+      /** Coulomb friction coefficient (>= 0). Default: 0.6. */
+      friction?: number;
+      contactStiffness?: number;
+      contactDamping?: number;
+      margin?: number;
+    }
+  | {
+      type: 'capsule';
+      /** Capsule radius in meters (> 0). */
+      radius: number;
+      /** Capsule cylindrical half-height along local Y axis in meters (>= 0). Total length = 2 * (halfHeight + radius). */
+      halfHeight: number;
+      localPosition?: Vec3Tuple;
+      localRotation?: QuatTuple;
+      /** Coulomb friction coefficient (>= 0). Default: 0.6. */
+      friction?: number;
+      contactStiffness?: number;
+      contactDamping?: number;
+      margin?: number;
+    };
+
+/** Descriptor for creating a dynamic or kinematic `RigidBody` solved by `NeDORigid` (SI units). */
+export interface RigidBodyDescriptor {
+  /** Initial world position of the body frame origin in meters. Default: [0, 0, 0]. */
+  position?: Vec3Tuple;
+  /** Initial world orientation quaternion [x, y, z, w]. Default: [0, 0, 0, 1]. */
+  rotation?: QuatTuple;
+  /** Initial center-of-mass linear velocity in world frame (m/s). Default: [0, 0, 0]. */
+  linearVelocity?: Vec3Tuple;
+  /** Initial angular velocity in world frame (rad/s). Default: [0, 0, 0]. */
+  angularVelocity?: Vec3Tuple;
+  /**
+   * Body mass in kg. Omit to auto-compute from `density` × compound shape volume (falls back to 1 kg if no shapes).
+   * Set `kinematic: true` or `mass: 0` for a kinematic/infinite-mass body.
+   */
+  mass?: number;
+  /** Volumetric mass density in kg/m³ used when `mass` is omitted. Default: 1000. */
+  density?: number;
+  /**
+   * Body-frame inertia tensor about COM in kg·m²: either principal diagonal `[Ixx, Iyy, Izz]` or row-major 3×3 (9 numbers).
+   * Omit to auto-compute analytically from compound primitive shapes via the parallel-axis theorem.
+   */
+  inertia?: Vec3Tuple | readonly [number, number, number, number, number, number, number, number, number];
+  /** Local center-of-mass offset in meters. Omit to auto-compute from compound shapes (or [0, 0, 0]). */
+  com?: Vec3Tuple;
+  /** True for kinematic / infinite-mass body driven by `setTransform()`. Default: false. */
+  kinematic?: boolean;
+  /** Optional angular velocity damping rate in 1/s. Default: 0. */
+  angularDamping?: number;
+  /** Compound primitive shapes attached to this body (used for plane contact & two-way deformable contact). */
+  shapes?: readonly RigidShapeDescriptor[];
+  /** Optional explicit articulation/object ID for gradient RMS normalization (auto-inferred from joints if omitted). */
+  articulation?: number;
+  /** Optional label for diagnostics. */
+  label?: string;
+}
+
+export type JointTypeName = 'fixed' | 'ball' | 'revolute' | 'prismatic' | 'distance';
+
+/**
+ * Descriptor for a plain-penalty articulation joint between `parent` (or `null` for world frame) and `child`.
+ * Matches Newton `SolverNeDO` joint conventions (SI units).
+ */
+export interface JointDescriptor {
+  type: JointTypeName;
+  /** Parent rigid body, or `null` to anchor directly to the static world frame. */
+  parent: RigidBody | null;
+  /** Child rigid body. */
+  child: RigidBody;
+  /** Joint frame anchor in parent (or world if `parent === null`) local coordinates (m). Default: [0, 0, 0]. */
+  parentAnchor?: Vec3Tuple;
+  /** Joint frame orientation in parent (or world) local coordinates [x, y, z, w]. Default: [0, 0, 0, 1]. */
+  parentRotation?: QuatTuple;
+  /** Joint frame anchor in child local coordinates (m). Default: [0, 0, 0]. */
+  childAnchor?: Vec3Tuple;
+  /** Joint frame orientation in child local coordinates [x, y, z, w]. Default: [0, 0, 0, 1]. */
+  childRotation?: QuatTuple;
+  /** Local joint axis in parent joint frame (for `revolute` and `prismatic`). Default: [0, 1, 0] (revolute) or [1, 0, 0] (prismatic). */
+  axis?: Vec3Tuple;
+  /** Linear constraint penalty stiffness in N/m. Default: 1e5. */
+  linearStiffness?: number;
+  /** Angular constraint penalty stiffness in N·m/rad. Default: 1e5. */
+  angularStiffness?: number;
+  /** Linear constraint penalty damping in N·s/m. Default: 0. */
+  linearDamping?: number;
+  /** Angular constraint penalty damping in N·m·s/rad. Default: 0. */
+  angularDamping?: number;
+  /** Lower DOF limit (rad for `revolute`, m for `prismatic`/`distance`). Omit for unbounded (or `0` for `distance`). */
+  limitLower?: number;
+  /** Upper DOF limit (rad for `revolute`, m for `prismatic`/`distance`). Omit (or negative for `distance`) for unbounded. */
+  limitUpper?: number;
+  /** Limit penalty stiffness (N·m/rad or N/m). Defaults to `angularStiffness` / `linearStiffness`. */
+  limitStiffness?: number;
+  /** Limit penalty damping (N·m·s/rad or N·s/m). Default: 0. */
+  limitDamping?: number;
+  /** Initial PD drive target position (rad for `revolute`, m for `prismatic`). Default: 0. */
+  targetPosition?: number;
+  /** Initial PD drive target velocity (rad/s or m/s). Default: 0. */
+  targetVelocity?: number;
+  /** PD drive position stiffness (`target_ke`, N·m/rad or N/m). Default: 0 (no drive). */
+  driveStiffness?: number;
+  /** PD drive velocity damping (`target_kd`, N·m·s/rad or N·s/m). Default: 0. */
+  driveDamping?: number;
+  /** Whether the joint starts enabled. Default: true. */
+  enabled?: boolean;
+  label?: string;
+}
+
+/** Descriptor for a two-way spring-damper attachment linking a deformable vertex to a point on a `RigidBody`. */
+export interface AttachmentDescriptor {
+  body: RigidBody;
+  deformable: DeformableBody;
+  vertexIndex: number;
+  /** Local anchor point in `body` frame (m). Omit to capture from the vertex's current world position. */
+  localPoint?: Vec3Tuple;
+  /** Spring stiffness in N/m. Default: 1e4. */
+  stiffness?: number;
+  /** Spring damping in N·s/m. Default: 0. */
+  damping?: number;
+  enabled?: boolean;
+  label?: string;
+}
+
+/** Runtime handle for a `NeDORigid` rigid body. */
+export interface RigidBody {
+  readonly id: number;
+  readonly label?: string;
+  readonly mass: number;
+  readonly kinematic: boolean;
+  readonly com: Readonly<Vec3Tuple>;
+  readonly shapeCount: number;
+  readonly isDisposed: boolean;
+
+  /** Synchronous non-blocking world position [x, y, z] in meters (latest completed GPU ring snapshot or exact CPU state). */
+  getPosition(out?: Float32Array | [number, number, number]): [number, number, number];
+  /** Synchronous non-blocking world rotation quaternion [x, y, z, w]. */
+  getRotation(out?: Float32Array | [number, number, number, number]): [number, number, number, number];
+  /** Synchronous non-blocking COM linear velocity [vx, vy, vz] in m/s. */
+  getLinearVelocity(out?: Float32Array | [number, number, number]): [number, number, number];
+  /** Synchronous non-blocking world angular velocity [wx, wy, wz] in rad/s. */
+  getAngularVelocity(out?: Float32Array | [number, number, number]): [number, number, number];
+
+  /** Explicit async readback of exact GPU (or CPU) pose and velocity. */
+  readState(): Promise<{
+    position: [number, number, number];
+    rotation: [number, number, number, number];
+    linearVelocity: [number, number, number];
+    angularVelocity: [number, number, number];
+  }>;
+
+  /** Sets world pose directly (for kinematic driving or teleporting). */
+  setTransform(position: Vec3Tuple, rotation?: QuatTuple): void;
+  /** Sets COM linear velocity (m/s) and world angular velocity (rad/s). */
+  setVelocity(linearVelocity: Vec3Tuple, angularVelocity?: Vec3Tuple): void;
+  /** Accumulates external world force (N) at COM for upcoming substeps. */
+  applyForce(force: Vec3Tuple): void;
+  /** Accumulates external world torque (N·m) about COM for upcoming substeps. */
+  applyTorque(torque: Vec3Tuple): void;
+  /** Clears accumulated external force and torque on this body. */
+  clearForces(): void;
+}
+
+/** Runtime handle for an articulation joint. */
+export interface JointHandle {
+  readonly id: number;
+  readonly type: JointTypeName;
+  readonly label?: string;
+  readonly parent: RigidBody | null;
+  readonly child: RigidBody;
+  readonly isDisposed: boolean;
+
+  /** Updates live PD drive target position (`target_q`, rad or m) with zero topology rebuild. */
+  setTargetPosition(target: number): void;
+  /** Updates live PD drive target velocity (`target_qd`, rad/s or m/s) with zero topology rebuild. */
+  setTargetVelocity(targetVelocity: number): void;
+  /** Enables or disables this joint. */
+  setEnabled(enabled: boolean): void;
+  dispose(): void;
+}
+
+/** Runtime handle for a two-way particle–rigid-body attachment. */
+export interface AttachmentHandle {
+  readonly id: number;
+  readonly body: RigidBody;
+  readonly deformable: DeformableBody;
+  readonly vertexIndex: number;
+  readonly isDisposed: boolean;
+  setStiffness(stiffness: number): void;
+  setDamping(damping: number): void;
+  setEnabled(enabled: boolean): void;
+  dispose(): void;
+}
+
 // ── Runtime Handles & Diagnostics ───────────────────────────────────────────
 
 export interface GPUBufferViewSlice {
@@ -621,6 +872,8 @@ export interface WorldStats {
   readonly simTime: number;
   readonly stepCount: number;
   readonly bodyCount: number;
+  readonly rigidBodyCount: number;
+  readonly jointCount: number;
   readonly colliderCount: number;
   readonly vertexCount: number;
   readonly triangleCount: number;
@@ -678,11 +931,15 @@ export interface World {
 
   addCloth(desc: ClothDescriptor): ClothBody;
   addSoftBody(desc: SoftBodyDescriptor): SoftBody;
+  addRigidBody(desc: RigidBodyDescriptor): RigidBody;
+  addJoint(desc: JointDescriptor): JointHandle;
+  addAttachment(desc: AttachmentDescriptor): AttachmentHandle;
   addCollider(desc: ColliderDescriptor): Collider;
   addSpring(desc: SpringDescriptor): SpringHandle;
   addStitch(desc: StitchDescriptor): StitchHandle;
 
   removeBody(body: DeformableBody): void;
+  removeRigidBody(body: RigidBody): void;
   removeCollider(collider: Collider): void;
 
   /** Advances physics via fixed-step accumulator; encodes & submits 1 GPU command buffer. Returns substeps run. */

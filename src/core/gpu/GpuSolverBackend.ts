@@ -48,6 +48,10 @@ import {
   type TriMeshPipelines,
 } from './pipelineCache.ts';
 import type { BodyTelemetry } from '../types.ts';
+import {
+  RigidGpuPipeline,
+  type PackedRigidWorldData,
+} from './RigidGpuPipeline.ts';
 
 const POOL_BUCKETS = 32;
 const HASH_CELLS_SMALL = 2_048;
@@ -135,6 +139,7 @@ export interface GpuStepUniforms {
   numAnalyticColliders: number;
   numSprings: number;
   numStitches: number;
+  rigidIterations?: number;
 }
 
 export interface GpuTriMeshColliderResource {
@@ -359,6 +364,9 @@ export class GpuSolverBackend {
   private res: TopologyResources | null = null;
   private hasInitialSnapshot = false;
   private triMeshes: GpuTriMeshColliderResource[] = [];
+  private rigid: RigidGpuPipeline | null = null;
+  private standaloneColliders: GPUBuffer | null = null;
+  private standaloneCollidersCap = 0;
 
   // Command-order staging upload arena (preserves per-step uniforms/colliders/edits inside deferred encoders)
   private uploadArena: GPUBuffer;
@@ -1264,40 +1272,73 @@ export class GpuSolverBackend {
     q.submit([enc.finish()]);
   }
 
-  encodeUploadAnalyticColliders(encoder: GPUCommandEncoder, data: Float32Array, count: number): void {
-    if (!this.res || count === 0) return;
-    const r = this.res;
-    if (count > r.analyticCapacity) {
-      const nextCap = Math.max(count, r.analyticCapacity * 2);
-      const newBuf = createStorageBuffer(this.device, 'analyticColliders', nextCap * ANALYTIC_COLLIDER_FLOATS * 4);
-      const oldBuf = r.analyticColliders;
-      const idx = r.allBuffers.indexOf(oldBuf);
-      if (idx >= 0) r.allBuffers[idx] = newBuf;
-      else r.allBuffers.push(newBuf);
-      this.retireBuffer(oldBuf);
-      r.analyticColliders = newBuf;
-      r.analyticCapacity = nextCap;
-      r.bgVertexBase = this.device.createBindGroup({
-        layout: this.core.pVertexBase.getBindGroupLayout(0),
-        entries: [
-          r.uVertexBase, r.posMass, r.candPin, r.inertial, r.extForce, r.vertProps, r.analyticColliders, r.gradBuf,
-        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
-      r.bgDatInit = this.device.createBindGroup({
-        layout: this.core.pDatInit.getBindGroupLayout(0),
-        entries: [
-          r.uDatInit, r.candPin, r.proposed, r.analyticColliders, r.dispBuf, r.fractionsU32, r.refreshFlag,
-        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
-      r.bgNnProposeDatInit = this.device.createBindGroup({
-        layout: this.core.pNnProposeDatInit.getBindGroupLayout(0),
-        entries: [
-          r.uDatInit, r.candPin, r.direction, r.groupState, r.pinTargets, r.analyticColliders, r.dispBuf, r.fractionsU32, r.refreshFlag,
-        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
-      r.bgTelemetry = null;
+  initRigidPipeline(weights: ParsedNedoWeights): RigidGpuPipeline {
+    if (!this.rigid) {
+      this.rigid = new RigidGpuPipeline(this.device, weights);
     }
-    this.stageCopy(encoder, r.analyticColliders, 0, data, count * ANALYTIC_COLLIDER_FLOATS * 4);
+    return this.rigid;
+  }
+
+  getRigidPipeline(): RigidGpuPipeline | null {
+    return this.rigid;
+  }
+
+  uploadRigidTopology(data: PackedRigidWorldData): void {
+    if (!this.rigid) {
+      throw new Error('Rigid GPU pipeline not initialized before uploading rigid topology.');
+    }
+    this.rigid.uploadTopology(data);
+  }
+
+  schedulePostSubmitTasks(): void {
+    this.rigid?.scheduleRingMap();
+  }
+
+  encodeUploadAnalyticColliders(encoder: GPUCommandEncoder, data: Float32Array, count: number): void {
+    if (count === 0) return;
+    if (this.res) {
+      const r = this.res;
+      if (count > r.analyticCapacity) {
+        const nextCap = Math.max(count, r.analyticCapacity * 2);
+        const newBuf = createStorageBuffer(this.device, 'analyticColliders', nextCap * ANALYTIC_COLLIDER_FLOATS * 4);
+        const oldBuf = r.analyticColliders;
+        const idx = r.allBuffers.indexOf(oldBuf);
+        if (idx >= 0) r.allBuffers[idx] = newBuf;
+        else r.allBuffers.push(newBuf);
+        this.retireBuffer(oldBuf);
+        r.analyticColliders = newBuf;
+        r.analyticCapacity = nextCap;
+        r.bgVertexBase = this.device.createBindGroup({
+          layout: this.core.pVertexBase.getBindGroupLayout(0),
+          entries: [
+            r.uVertexBase, r.posMass, r.candPin, r.inertial, r.extForce, r.vertProps, r.analyticColliders, r.gradBuf,
+          ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+        r.bgDatInit = this.device.createBindGroup({
+          layout: this.core.pDatInit.getBindGroupLayout(0),
+          entries: [
+            r.uDatInit, r.candPin, r.proposed, r.analyticColliders, r.dispBuf, r.fractionsU32, r.refreshFlag,
+          ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+        r.bgNnProposeDatInit = this.device.createBindGroup({
+          layout: this.core.pNnProposeDatInit.getBindGroupLayout(0),
+          entries: [
+            r.uDatInit, r.candPin, r.direction, r.groupState, r.pinTargets, r.analyticColliders, r.dispBuf, r.fractionsU32, r.refreshFlag,
+          ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+        r.bgTelemetry = null;
+      }
+      this.stageCopy(encoder, r.analyticColliders, 0, data, count * ANALYTIC_COLLIDER_FLOATS * 4);
+    } else if (this.rigid) {
+      if (!this.standaloneColliders || count > this.standaloneCollidersCap) {
+        const nextCap = Math.max(count, Math.max(8, this.standaloneCollidersCap * 2));
+        const newBuf = createStorageBuffer(this.device, 'rigidAnalyticColliders', nextCap * ANALYTIC_COLLIDER_FLOATS * 4);
+        if (this.standaloneColliders) this.retireBuffer(this.standaloneColliders);
+        this.standaloneColliders = newBuf;
+        this.standaloneCollidersCap = nextCap;
+      }
+      this.stageCopy(encoder, this.standaloneColliders, 0, data, count * ANALYTIC_COLLIDER_FLOATS * 4);
+    }
   }
 
   encodeUploadConstraints(
@@ -1775,6 +1816,10 @@ export class GpuSolverBackend {
       }
     }
 
+    if (this.rigid && this.rigid.shapeCount > 0) {
+      this.rigid.encodeDatTruncateInPass(pass, r.candPin, r.dispBuf, r.fractionsU32, r.numVerts);
+    }
+
     if (tetInversionGuard && r.numTets > 0 && r.bgDatTet) {
       const tp = this.getTetP();
       pass.setPipeline(tp.pDatTet);
@@ -1811,38 +1856,83 @@ export class GpuSolverBackend {
    * inside ONE single GPUComputePassEncoder (zero encoder transitions, zero CPU-GPU sync, zero heap allocs).
    */
   encodeSubsteps(encoder: GPUCommandEncoder, substeps: number, cfg: GpuStepUniforms): void {
-    if (!this.res || substeps <= 0) return;
     const r = this.res;
+    const rig = this.rigid && this.rigid.bodyCount > 0 ? this.rigid : null;
+    if ((!r && !rig) || substeps <= 0) return;
+
+    const rigidIters = cfg.rigidIterations ?? cfg.iterations;
+    const totalIters = Math.max(r ? cfg.iterations : 0, rig ? rigidIters : 0);
+
+    if (rig) {
+      rig.writeStepUniforms(
+        {
+          dt: cfg.dt,
+          gravity: cfg.gravity,
+          initMode: cfg.initMode,
+          frictionEps: cfg.frictionEps,
+          bodyContactRadius: cfg.bodyContactRadius,
+          bodyContactStiffness: cfg.bodyContactStiffness,
+          datGamma: cfg.datGamma,
+        },
+        cfg.numAnalyticColliders,
+        r ? r.numVerts : 0,
+      );
+    }
+
+    if (!r && rig) {
+      // Rigid-only fast path inside a single GPUComputePassEncoder
+      const collidersBuf = this.standaloneColliders;
+      const pass = encoder.beginComputePass({ label: 'nedo-rigid-substeps' });
+      for (let s = 0; s < substeps; s++) {
+        rig.encodePredictInPass(pass);
+        for (let iter = 0; iter < rigidIters; iter++) {
+          rig.encodeBaseForcesInPass(pass, collidersBuf, cfg.numAnalyticColliders);
+          rig.encodeOptimizerIterationInPass(pass, iter === 0);
+        }
+        rig.encodeFinalizeInPass(pass);
+      }
+      pass.end();
+      rig.encodeRingReadbackCopy(encoder);
+      return;
+    }
+
+    // Deformable-only or coupled deformable + rigid inside ONE single GPUComputePassEncoder
+    const res = r!;
     const c = this.core;
     this.encodeStepUniforms(encoder, cfg);
 
-    const vertWg = Math.ceil(r.numVerts / 64);
-    const vertWg128 = Math.ceil(r.numVerts / 128);
-    const faceWg = Math.ceil(r.numClothFaces / 64);
-    const hingeWg = Math.ceil(r.numHinges / 64);
-    const tetWg = Math.ceil(r.numTets / 64);
-    const groupWg = Math.ceil(r.numGroups / 64);
+    const vertWg = Math.ceil(res.numVerts / 64);
+    const vertWg128 = Math.ceil(res.numVerts / 128);
+    const faceWg = Math.ceil(res.numClothFaces / 64);
+    const hingeWg = Math.ceil(res.numHinges / 64);
+    const tetWg = Math.ceil(res.numTets / 64);
+    const groupWg = Math.ceil(res.numGroups / 64);
     const constraintCount = Math.max(cfg.numSprings, cfg.numStitches);
     const constraintWg = Math.ceil(constraintCount / 64);
 
     const nnVertsPerWg = this.precision === 'f16' ? 64 : 32;
-    const nnWgTotal = Math.ceil(r.numVerts / nnVertsPerWg);
+    const nnWgTotal = Math.ceil(res.numVerts / nnVertsPerWg);
     const nnWgX = Math.min(nnWgTotal, MAX_WG_X);
     const nnWgY = Math.ceil(nnWgTotal / MAX_WG_X);
 
-    const doSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
+    const doSelf = cfg.selfContact && (res.numSurfFaces > 0 || res.numSurfEdges > 0);
     const exactRefresh = cfg.refreshMode === 'dat-exact';
-    const clothP = (r.numClothFaces > 0 || r.numHinges > 0) ? this.getClothP() : null;
-    const tetP = r.numTets > 0 ? this.getTetP() : null;
-    const selfP = doSelf ? this.ensureSelfContactBound(r) : null;
+    const clothP = (res.numClothFaces > 0 || res.numHinges > 0) ? this.getClothP() : null;
+    const tetP = res.numTets > 0 ? this.getTetP() : null;
+    const selfP = doSelf ? this.ensureSelfContactBound(res) : null;
     const triMeshP = this.triMeshes.length > 0 ? this.getTriMeshP() : null;
 
-    encoder.clearBuffer(r.diagU32, 0, 12);
+    encoder.clearBuffer(res.diagU32, 0, 12);
     const pass = encoder.beginComputePass({ label: 'nedo-substeps' });
     for (let s = 0; s < substeps; s++) {
+      // Predict rigid first so shapeWorld poses match step start if DAT runs during predict
+      if (rig) {
+        rig.encodePredictInPass(pass);
+      }
+
       // Predict (+ initial spatial hash snapshot on first step or substep/!dat mode, + predict DAT projection)
       pass.setPipeline(c.pPredict);
-      pass.setBindGroup(0, r.bgPredict);
+      pass.setBindGroup(0, res.bgPredict);
       pass.dispatchWorkgroups(vertWg);
 
       if (doSelf && (!this.hasInitialSnapshot || !cfg.dat || !exactRefresh)) {
@@ -1857,124 +1947,158 @@ export class GpuSolverBackend {
       }
 
       // Solver iterations (groupStats & poolBuckets are cleared in-place by pNnScaleHead!)
-      for (let iter = 0; iter < cfg.iterations; iter++) {
-        // 1. Base vertex gradient (inertia + gravity + extForce + analytic colliders)
-        pass.setPipeline(c.pVertexBase);
-        pass.setBindGroup(0, r.bgVertexBase);
-        pass.dispatchWorkgroups(vertWg);
+      for (let iter = 0; iter < totalIters; iter++) {
+        const runDef = iter < cfg.iterations;
+        const runRig = rig !== null && iter < rigidIters;
 
-        // 2. GPU Flat-BVH Triangle Mesh Colliders
-        if (triMeshP) {
-          for (let t = 0; t < this.triMeshes.length; t++) {
-            const tm = this.triMeshes[t];
-            if (!tm.enabled || !tm.bindGroup) continue;
-            pass.setPipeline(triMeshP.pBvhTriMesh);
-            pass.setBindGroup(0, tm.bindGroup);
-            pass.dispatchWorkgroups(vertWg);
-          }
-        }
-
-        // 3. Deterministic Cloth Stretching + Bending (element -> fused static CSR gather)
-        if (clothP && r.numClothFaces > 0 && r.numHinges > 0) {
-          pass.setPipeline(clothP.pClothStretch);
-          pass.setBindGroup(0, r.bgClothStretch!);
-          pass.dispatchWorkgroups(faceWg);
-          pass.setPipeline(clothP.pClothBend);
-          pass.setBindGroup(0, r.bgClothBend!);
-          pass.dispatchWorkgroups(hingeWg);
-          pass.setPipeline(c.pGatherGradPair);
-          pass.setBindGroup(0, r.bgGatherClothPair);
+        if (runDef) {
+          // 1. Base vertex gradient (inertia + gravity + extForce + analytic colliders)
+          pass.setPipeline(c.pVertexBase);
+          pass.setBindGroup(0, res.bgVertexBase);
           pass.dispatchWorkgroups(vertWg);
-        } else if (clothP) {
-          if (r.numClothFaces > 0) {
+
+          // 2. GPU Flat-BVH Triangle Mesh Colliders
+          if (triMeshP) {
+            for (let t = 0; t < this.triMeshes.length; t++) {
+              const tm = this.triMeshes[t];
+              if (!tm.enabled || !tm.bindGroup) continue;
+              pass.setPipeline(triMeshP.pBvhTriMesh);
+              pass.setBindGroup(0, tm.bindGroup);
+              pass.dispatchWorkgroups(vertWg);
+            }
+          }
+
+          // 3. Deterministic Cloth Stretching + Bending (element -> fused static CSR gather)
+          if (clothP && res.numClothFaces > 0 && res.numHinges > 0) {
             pass.setPipeline(clothP.pClothStretch);
-            pass.setBindGroup(0, r.bgClothStretch!);
+            pass.setBindGroup(0, res.bgClothStretch!);
             pass.dispatchWorkgroups(faceWg);
-            pass.setPipeline(c.pGatherGrad);
-            pass.setBindGroup(0, r.bgGatherFace);
-            pass.dispatchWorkgroups(vertWg);
-          }
-          if (r.numHinges > 0) {
             pass.setPipeline(clothP.pClothBend);
-            pass.setBindGroup(0, r.bgClothBend!);
+            pass.setBindGroup(0, res.bgClothBend!);
             pass.dispatchWorkgroups(hingeWg);
+            pass.setPipeline(c.pGatherGradPair);
+            pass.setBindGroup(0, res.bgGatherClothPair);
+            pass.dispatchWorkgroups(vertWg);
+          } else if (clothP) {
+            if (res.numClothFaces > 0) {
+              pass.setPipeline(clothP.pClothStretch);
+              pass.setBindGroup(0, res.bgClothStretch!);
+              pass.dispatchWorkgroups(faceWg);
+              pass.setPipeline(c.pGatherGrad);
+              pass.setBindGroup(0, res.bgGatherFace);
+              pass.dispatchWorkgroups(vertWg);
+            }
+            if (res.numHinges > 0) {
+              pass.setPipeline(clothP.pClothBend);
+              pass.setBindGroup(0, res.bgClothBend!);
+              pass.dispatchWorkgroups(hingeWg);
+              pass.setPipeline(c.pGatherGrad);
+              pass.setBindGroup(0, res.bgGatherHinge);
+              pass.dispatchWorkgroups(vertWg);
+            }
+          }
+
+          // 4. Deterministic Stable Neo-Hookean Tetrahedra (element -> static CSR gather)
+          if (tetP && res.numTets > 0) {
+            pass.setPipeline(tetP.pTetSnh);
+            pass.setBindGroup(0, res.bgTet!);
+            pass.dispatchWorkgroups(tetWg);
             pass.setPipeline(c.pGatherGrad);
-            pass.setBindGroup(0, r.bgGatherHinge);
+            pass.setBindGroup(0, res.bgGatherTet);
+            pass.dispatchWorkgroups(vertWg);
+          }
+
+          // 5. Springs & stitches
+          if (constraintCount > 0) {
+            pass.setPipeline(c.pConstraints);
+            pass.setBindGroup(0, res.bgConstraints);
+            pass.dispatchWorkgroups(constraintWg);
+          }
+
+          // 6. Dynamic VT & EE self/inter-body contact & friction (indirect dispatch!)
+          if (selfP && cfg.clothContactStiffness > 0) {
+            pass.setPipeline(selfP.pContactVt);
+            pass.setBindGroup(0, res.bgContactVt!);
+            pass.dispatchWorkgroupsIndirect(res.indirectArgs, 0);
+
+            pass.setPipeline(selfP.pContactEe);
+            pass.setBindGroup(0, res.bgContactEe!);
+            pass.dispatchWorkgroupsIndirect(res.indirectArgs, 3 * 4);
+          }
+        }
+
+        // 6b. Rigid base forces (inertia + syncShapes + joints + plane contacts)
+        if (runRig) {
+          rig!.encodeBaseForcesInPass(pass, res.analyticColliders, cfg.numAnalyticColliders);
+        }
+
+        // 6c. Two-way deformable <-> rigid coupling (contacts + particle-body attachments)
+        if (rig && (runDef || runRig)) {
+          rig.encodeDeformableCouplingInPass(
+            pass,
+            res.posMass,
+            res.candPin,
+            res.vertProps,
+            res.gradBuf,
+            res.numVerts,
+          );
+        }
+
+        // 7a. NeDO Deformable GNN Forward + DAT / Commit
+        if (runDef) {
+          pass.setPipeline(c.pNnReducePeak);
+          pass.setBindGroup(0, res.bgNnReduce);
+          pass.dispatchWorkgroups(vertWg128);
+
+          pass.setPipeline(c.pNnReduceSq);
+          pass.setBindGroup(0, res.bgNnReduce);
+          pass.dispatchWorkgroups(vertWg128);
+
+          pass.setPipeline(c.pNnReduceFinalize);
+          pass.setBindGroup(0, res.bgNnReduce);
+          pass.dispatchWorkgroups(groupWg);
+
+          pass.setPipeline(c.pNnEncode);
+          pass.setBindGroup(0, res.bgNnEncode);
+          pass.dispatchWorkgroups(nnWgX, nnWgY);
+
+          pass.setPipeline(c.pNnUpdate);
+          pass.setBindGroup(0, res.bgNnUpdate);
+          pass.dispatchWorkgroups(nnWgX, nnWgY);
+
+          pass.setPipeline(c.pNnScaleHead);
+          pass.setBindGroup(0, res.bgNnFinish);
+          pass.dispatchWorkgroups(res.numGroups);
+
+          if (cfg.dat) {
+            this.encodeDatProject(pass, true, doSelf, false, true, exactRefresh, cfg.tetInversionGuard);
+          } else {
+            pass.setPipeline(c.pNnProposeCommitNoDat);
+            pass.setBindGroup(0, res.bgNnProposeCommitNoDat);
             pass.dispatchWorkgroups(vertWg);
           }
         }
 
-        // 4. Deterministic Stable Neo-Hookean Tetrahedra (element -> static CSR gather)
-        if (tetP && r.numTets > 0) {
-          pass.setPipeline(tetP.pTetSnh);
-          pass.setBindGroup(0, r.bgTet!);
-          pass.dispatchWorkgroups(tetWg);
-          pass.setPipeline(c.pGatherGrad);
-          pass.setBindGroup(0, r.bgGatherTet);
-          pass.dispatchWorkgroups(vertWg);
-        }
-
-        // 5. Springs & stitches
-        if (constraintCount > 0) {
-          pass.setPipeline(c.pConstraints);
-          pass.setBindGroup(0, r.bgConstraints);
-          pass.dispatchWorkgroups(constraintWg);
-        }
-
-        // 6. Dynamic VT & EE self/inter-body contact & friction (indirect dispatch!)
-        if (selfP && cfg.clothContactStiffness > 0) {
-          pass.setPipeline(selfP.pContactVt);
-          pass.setBindGroup(0, r.bgContactVt!);
-          pass.dispatchWorkgroupsIndirect(r.indirectArgs, 0);
-
-          pass.setPipeline(selfP.pContactEe);
-          pass.setBindGroup(0, r.bgContactEe!);
-          pass.dispatchWorkgroupsIndirect(r.indirectArgs, 3 * 4);
-        }
-
-        // 7. NeDO 4-Stage Fused GNN Forward
-        pass.setPipeline(c.pNnReducePeak);
-        pass.setBindGroup(0, r.bgNnReduce);
-        pass.dispatchWorkgroups(vertWg128);
-
-        pass.setPipeline(c.pNnReduceSq);
-        pass.setBindGroup(0, r.bgNnReduce);
-        pass.dispatchWorkgroups(vertWg128);
-
-        pass.setPipeline(c.pNnReduceFinalize);
-        pass.setBindGroup(0, r.bgNnReduce);
-        pass.dispatchWorkgroups(groupWg);
-
-        pass.setPipeline(c.pNnEncode);
-        pass.setBindGroup(0, r.bgNnEncode);
-        pass.dispatchWorkgroups(nnWgX, nnWgY);
-
-        pass.setPipeline(c.pNnUpdate);
-        pass.setBindGroup(0, r.bgNnUpdate);
-        pass.dispatchWorkgroups(nnWgX, nnWgY);
-
-        pass.setPipeline(c.pNnScaleHead);
-        pass.setBindGroup(0, r.bgNnFinish);
-        pass.dispatchWorkgroups(r.numGroups);
-
-        // 8. Fused Propose + DAT Truncation / Direct Commit (eliminates proposed round-trip + 1 dispatch/iter!)
-        if (cfg.dat) {
-          this.encodeDatProject(pass, true, doSelf, false, true, exactRefresh, cfg.tetInversionGuard);
-        } else {
-          pass.setPipeline(c.pNnProposeCommitNoDat);
-          pass.setBindGroup(0, r.bgNnProposeCommitNoDat);
-          pass.dispatchWorkgroups(vertWg);
+        // 7b. NeDORigid GNN Forward + Pose Update + History Commit
+        if (runRig) {
+          rig!.encodeOptimizerIterationInPass(pass, iter === 0);
         }
       }
 
-      // Finalize substep: prevVel = vel; vel = (cand - pos) / dt; pos = cand
+      // Finalize substep
       pass.setPipeline(c.pFinalize);
-      pass.setBindGroup(0, r.bgPredict);
+      pass.setBindGroup(0, res.bgPredict);
       pass.dispatchWorkgroups(vertWg);
+      if (rig) {
+        rig.encodeFinalizeInPass(pass);
+      }
     }
 
     this.encodeRenderExportInPass(pass);
     pass.end();
+    if (rig) {
+      rig.encodeRingReadbackCopy(encoder);
+    }
   }
 
   private encodeRenderExportInPass(pass: GPUComputePassEncoder): void {
@@ -2362,6 +2486,14 @@ export class GpuSolverBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.destroyTopology();
+    if (this.rigid) {
+      this.rigid.dispose();
+      this.rigid = null;
+    }
+    if (this.standaloneColliders) {
+      this.standaloneColliders.destroy();
+      this.standaloneColliders = null;
+    }
     for (const b of this.retiredBuffers) {
       b.destroy();
     }

@@ -7,10 +7,11 @@
  * MeshStandardNodeMaterial, custom TSL NodeMaterial) and automatic shadow maps!
  */
 
-import { BufferAttribute, BufferGeometry, type Mesh } from 'three';
+import { BufferAttribute, BufferGeometry, type Mesh, type Object3D } from 'three';
 import type {
   ClothBody,
   DeformableBody,
+  RigidBody,
   SoftBody,
   World,
 } from '../core/types.ts';
@@ -495,6 +496,45 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
       readback?.dispose();
       readback = null;
       destroyGpuSkin();
+    },
+  };
+}
+
+export interface ThreeRigidBinding {
+  readonly body: RigidBody;
+  readonly target: Object3D;
+  /**
+   * Synchronously copies the latest non-blocking rigid-body pose (`position`, `quaternion`)
+   * into `target` with zero heap allocations. Call once per animation frame before `renderer.render()`.
+   */
+  update(): void;
+  dispose(): void;
+}
+
+/**
+ * Bind a `NeDORigid` `RigidBody` handle to any Three.js `Object3D` (`Mesh`, `Group`, etc.).
+ * Works identically on `WebGPURenderer`, `WebGLRenderer`, and `cpu-ref` with zero per-frame allocations.
+ */
+export function createThreeRigidBinding(body: RigidBody, target: Object3D): ThreeRigidBinding {
+  const posScratch = new Float32Array(3);
+  const rotScratch = new Float32Array(4);
+  let disposed = false;
+
+  const sync = () => {
+    if (disposed || body.isDisposed) return;
+    body.getPosition(posScratch);
+    body.getRotation(rotScratch);
+    target.position.set(posScratch[0], posScratch[1], posScratch[2]);
+    target.quaternion.set(rotScratch[0], rotScratch[1], rotScratch[2], rotScratch[3]);
+  };
+  sync();
+
+  return {
+    body,
+    target,
+    update: sync,
+    dispose() {
+      disposed = true;
     },
   };
 }

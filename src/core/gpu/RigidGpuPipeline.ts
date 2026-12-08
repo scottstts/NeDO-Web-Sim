@@ -1,0 +1,995 @@
+/**
+ * Self-contained WebGPU compute pipeline for NeDORigid (rigid bodies, articulations,
+ * primitive-vs-plane contact, two-way deformable coupling, and particle-body attachments).
+ *
+ * - Strictly <= 8 storage buffers per compute stage
+ * - Zero-stall single GPUCommandEncoder encoding
+ * - Triple-buffered non-blocking MAP_READ staging ring for synchronous zero-alloc transform sync
+ *
+ * SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers (upstream algorithms)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type { ParsedNedoWeights } from '../weights.ts';
+import { alignBufferSize, createStorageBuffer, createStorageBufferWithData } from './deviceUtils.ts';
+import { buildMeshGraphCSR } from '../mesh/topology.ts';
+import { getRigidPipelinesSync, type RigidPipelines } from './pipelineCache.ts';
+
+export interface PackedRigidWorldData {
+  numBodies: number;
+  numObjects: number;
+  numGroups: number;
+  numJoints: number;
+  numShapes: number;
+  numAttachments: number;
+  bodyPose: Float32Array;       // [B * 8]  (pos.xyz,0, quat.xyzw)
+  bodyPoseRest: Float32Array;   // [B * 8]
+  bodyVel: Float32Array;        // [B * 8]  (linVel.xyz, adaptScale, angVel.xyz, angDamp)
+  bodyExtWrench: Float32Array;  // [B * 8]  (extF.xyz,0, extT.xyz,0)
+  bodyMassProps: Float32Array;  // [B * 28] (7 vec4s/body)
+  objFreeCount: Float32Array;   // [O]
+  groupInvSize: Float32Array;   // [G]
+  jointEdges: Uint32Array;      // [E * 2] undirected enabled non-free body-body joint pairs
+  jointMeta: Float32Array;      // [J * 32] (8 vec4s/joint)
+  jointControl: Float32Array;   // [J * 4]  (targetQ, targetQd, anglePrev, 0)
+  rigidShapes: Float32Array;    // [S * 16] (4 vec4s/shape)
+  attachments: Float32Array;    // [A * 8]  (2 vec4s/attachment)
+  historyAtStepStart: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
+}
+
+export interface RigidGpuStepUniforms {
+  dt: number;
+  gravity: readonly [number, number, number];
+  initMode: 0 | 1 | 2;
+  frictionEps: number;
+  bodyContactRadius: number;
+  bodyContactStiffness: number;
+  datGamma: number;
+}
+
+const RING_SLOTS = 3;
+
+interface RigidTopologyResources {
+  numBodies: number;
+  numObjects: number;
+  numGroups: number;
+  numJoints: number;
+  numShapes: number;
+  numAttachments: number;
+  historyAtStepStart: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
+  // Body & force buffers
+  bodyPose: GPUBuffer;
+  bodyPosePrev: GPUBuffer;
+  bodyPoseRest: GPUBuffer;
+  bodyInertiaPose: GPUBuffer;
+  bodyVel: GPUBuffer;
+  bodyExtWrench: GPUBuffer;
+  bodyMassProps: GPUBuffer;
+  bodyForceTorque: GPUBuffer;
+  bodyReadback: GPUBuffer;
+  // Joints, shapes, attachments
+  jointMeta: GPUBuffer;
+  jointControl: GPUBuffer;
+  rigidShapes: GPUBuffer;
+  shapeWorld: GPUBuffer;
+  attachments: GPUBuffer;
+  // NeDORigid NN & history buffers
+  histRot: GPUBuffer;
+  histData: GPUBuffer;
+  gradBody: GPUBuffer;
+  features: GPUBuffer;
+  h0V: GPUBuffer;
+  dirProp: GPUBuffer;
+  objMeta: GPUBuffer;
+  objStats: GPUBuffer;
+  groupState: GPUBuffer;
+  poolAtomic: GPUBuffer;
+  graphRowPtr: GPUBuffer;
+  graphColIdx: GPUBuffer;
+  // Staging ring (non-blocking transform readback)
+  ringBufs: GPUBuffer[];
+  ringState: Uint8Array; // 0=idle, 1=copied/pendingMap, 2=mapping
+  ringCopySlot: number;
+  latestStates: Float32Array; // [B * 16]: pos(4), quat(4), linVel(4), angVel(4)
+  latestSeq: number;
+  // Cached static bind groups
+  bgPredict: GPUBindGroup;
+  bgJointAngles: GPUBindGroup;
+  bgInertiaForce: GPUBindGroup;
+  bgJointForces: GPUBindGroup;
+  bgSyncShapes: GPUBindGroup;
+  bgStepStart: GPUBindGroup;
+  bgClearIter: GPUBindGroup;
+  bgTransportGrad: GPUBindGroup;
+  bgAccumSq: GPUBindGroup;
+  bgBuildFeatures: GPUBindGroup;
+  bgNnEncode: GPUBindGroup;
+  bgNnUpdate: GPUBindGroup;
+  bgNnScale: GPUBindGroup;
+  bgApplyCheck: GPUBindGroup;
+  bgCommitHistory: GPUBindGroup;
+  bgFinalize: GPUBindGroup;
+  // Cached dynamic-partner bind groups
+  bgPlaneContacts: GPUBindGroup | null;
+  bgPlaneCollidersRef: GPUBuffer | null;
+  bgCoupling: GPUBindGroup | null;
+  bgCouplingGradRef: GPUBuffer | null;
+  bgAttachments: GPUBindGroup | null;
+  bgAttachmentsGradRef: GPUBuffer | null;
+  bgDatTruncate: GPUBindGroup | null;
+  bgDatRef: GPUBuffer | null;
+}
+
+export class RigidGpuPipeline {
+  private readonly device: GPUDevice;
+  private readonly weights: ParsedNedoWeights;
+  private readonly pipes: RigidPipelines;
+  private readonly weightsBuf: GPUBuffer;
+
+  // Reusable uniform buffers + typed CPU views (zero per-frame allocations)
+  private readonly uPredict: GPUBuffer;
+  private readonly uJointAngles: GPUBuffer;
+  private readonly uForces: GPUBuffer;
+  private readonly uJoints: GPUBuffer;
+  private readonly uSyncShapes: GPUBuffer;
+  private readonly uPlaneContacts: GPUBuffer;
+  private readonly uCoupling: GPUBuffer;
+  private readonly uAttachments: GPUBuffer;
+  private readonly uDatTruncate: GPUBuffer;
+  private readonly uStepStart: GPUBuffer;
+  private readonly uClearIter: GPUBuffer;
+  private readonly uPre: GPUBuffer;
+  private readonly uNn: GPUBuffer;
+  private readonly uApply: GPUBuffer;
+  private readonly uFinalize: GPUBuffer;
+
+  private readonly f32Tmp8 = new Float32Array(8);
+  private readonly u32Tmp8 = new Uint32Array(this.f32Tmp8.buffer);
+  private readonly f32Tmp4 = new Float32Array(4);
+  private readonly u32Tmp4 = new Uint32Array(this.f32Tmp4.buffer);
+
+  private topo: RigidTopologyResources | null = null;
+  private disposed = false;
+
+  constructor(device: GPUDevice, weights: ParsedNedoWeights) {
+    this.device = device;
+    this.weights = weights;
+    this.pipes = getRigidPipelinesSync(device);
+
+    this.weightsBuf = createStorageBufferWithData(device, 'nedo-rigid-weights', weights.fp32);
+
+    const mkUniform = (bytes: number, label: string) =>
+      device.createBuffer({
+        label,
+        size: alignBufferSize(bytes),
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+
+    this.uPredict = mkUniform(32, 'u-rigid-predict');
+    this.uJointAngles = mkUniform(16, 'u-rigid-joint-angles');
+    this.uForces = mkUniform(32, 'u-rigid-forces');
+    this.uJoints = mkUniform(16, 'u-rigid-joints');
+    this.uSyncShapes = mkUniform(16, 'u-rigid-sync-shapes');
+    this.uPlaneContacts = mkUniform(16, 'u-rigid-plane-contacts');
+    this.uCoupling = mkUniform(32, 'u-rigid-coupling');
+    this.uAttachments = mkUniform(16, 'u-rigid-attachments');
+    this.uDatTruncate = mkUniform(16, 'u-rigid-dat-truncate');
+    this.uStepStart = mkUniform(32, 'u-rigid-step-start');
+    this.uClearIter = mkUniform(16, 'u-rigid-clear-iter');
+    this.uPre = mkUniform(16, 'u-rigid-pre');
+    this.uNn = mkUniform(16, 'u-rigid-nn');
+    this.uApply = mkUniform(16, 'u-rigid-apply');
+    this.uFinalize = mkUniform(32, 'u-rigid-finalize');
+  }
+
+  get bodyCount(): number {
+    return this.topo?.numBodies ?? 0;
+  }
+
+  get shapeCount(): number {
+    return this.topo?.numShapes ?? 0;
+  }
+
+  get attachmentCount(): number {
+    return this.topo?.numAttachments ?? 0;
+  }
+
+  get latestReadbackSeq(): number {
+    return this.topo?.latestSeq ?? 0;
+  }
+
+  /** Latest non-blocking GPU readback of [pos(4), quat(4), linVel(4), angVel(4)] per body. */
+  getLatestBodyStates(): Float32Array | null {
+    return this.topo?.latestStates ?? null;
+  }
+
+  uploadTopology(data: PackedRigidWorldData): void {
+    this.destroyTopology();
+    if (data.numBodies <= 0) return;
+
+    const dev = this.device;
+    const B = data.numBodies;
+    const O = Math.max(data.numObjects, 1);
+    const G = Math.max(data.numGroups, 1);
+    const J = data.numJoints;
+    const S = data.numShapes;
+    const A = data.numAttachments;
+    const bodyPose = createStorageBufferWithData(dev, 'rigid-bodyPose', data.bodyPose);
+    const bodyPosePrev = createStorageBufferWithData(dev, 'rigid-bodyPosePrev', data.bodyPose);
+    const bodyPoseRest = createStorageBufferWithData(dev, 'rigid-bodyPoseRest', data.bodyPoseRest);
+    const bodyInertiaPose = createStorageBufferWithData(dev, 'rigid-bodyInertiaPose', data.bodyPose);
+    const bodyVel = createStorageBufferWithData(dev, 'rigid-bodyVel', data.bodyVel);
+    const bodyExtWrench = createStorageBufferWithData(dev, 'rigid-bodyExtWrench', data.bodyExtWrench);
+    const bodyMassProps = createStorageBufferWithData(dev, 'rigid-bodyMassProps', data.bodyMassProps);
+    const bodyForceTorque = createStorageBuffer(dev, 'rigid-bodyForceTorque', B * 32);
+
+    const initReadback = new Float32Array(B * 16);
+    for (let b = 0; b < B; b++) {
+      initReadback[b * 16 + 0] = data.bodyPose[b * 8 + 0];
+      initReadback[b * 16 + 1] = data.bodyPose[b * 8 + 1];
+      initReadback[b * 16 + 2] = data.bodyPose[b * 8 + 2];
+      initReadback[b * 16 + 4] = data.bodyPose[b * 8 + 4];
+      initReadback[b * 16 + 5] = data.bodyPose[b * 8 + 5];
+      initReadback[b * 16 + 6] = data.bodyPose[b * 8 + 6];
+      initReadback[b * 16 + 7] = data.bodyPose[b * 8 + 7];
+      initReadback[b * 16 + 8] = data.bodyVel[b * 8 + 0];
+      initReadback[b * 16 + 9] = data.bodyVel[b * 8 + 1];
+      initReadback[b * 16 + 10] = data.bodyVel[b * 8 + 2];
+      initReadback[b * 16 + 11] = data.bodyVel[b * 8 + 3];
+      initReadback[b * 16 + 12] = data.bodyVel[b * 8 + 4];
+      initReadback[b * 16 + 13] = data.bodyVel[b * 8 + 5];
+      initReadback[b * 16 + 14] = data.bodyVel[b * 8 + 6];
+    }
+    const bodyReadback = createStorageBufferWithData(dev, 'rigid-bodyReadback', initReadback);
+
+    const jointMeta =
+      J > 0
+        ? createStorageBufferWithData(dev, 'rigid-jointMeta', data.jointMeta)
+        : createStorageBuffer(dev, 'rigid-jointMeta-empty', 128);
+    const jointControl =
+      J > 0
+        ? createStorageBufferWithData(dev, 'rigid-jointControl', data.jointControl)
+        : createStorageBuffer(dev, 'rigid-jointControl-empty', 16);
+    const rigidShapes =
+      S > 0
+        ? createStorageBufferWithData(dev, 'rigid-shapes', data.rigidShapes)
+        : createStorageBuffer(dev, 'rigid-shapes-empty', 64);
+    const shapeWorld = createStorageBuffer(dev, 'rigid-shapeWorld', Math.max(S, 1) * 7 * 16);
+    const attachments =
+      A > 0
+        ? createStorageBufferWithData(dev, 'rigid-attachments', data.attachments)
+        : createStorageBuffer(dev, 'rigid-attachments-empty', 32);
+
+    // History rotation starts at identity (empty history)
+    const histRotArr = new Float32Array(B * 4);
+    for (let b = 0; b < B; b++) histRotArr[b * 4 + 3] = 1.0;
+    const histRot = createStorageBufferWithData(dev, 'rigid-histRot', histRotArr);
+    const histData = createStorageBuffer(dev, 'rigid-histData', B * 36 * 4);
+    const gradBody = createStorageBuffer(dev, 'rigid-gradBody', B * 6 * 4);
+    const features = createStorageBuffer(dev, 'rigid-features', B * 42 * 4);
+    const h0V = createStorageBuffer(dev, 'rigid-h0V', B * 96 * 16);
+    const dirProp = createStorageBuffer(dev, 'rigid-dirProp', B * 12 * 4);
+
+    const objMeta = createStorageBufferWithData(
+      dev,
+      'rigid-objMeta',
+      data.objFreeCount.length > 0 ? data.objFreeCount : new Float32Array([1]),
+    );
+    const objStats = createStorageBuffer(dev, 'rigid-objStats', O * 16);
+
+    const initLin = Math.log(this.weights.initialScale);
+    const initAng = Math.log(
+      this.weights.initialRotationalScale > 0 ? this.weights.initialRotationalScale : this.weights.initialScale,
+    );
+    const gsInit = new Float32Array(G * 8);
+    for (let g = 0; g < G; g++) {
+      gsInit[g * 8 + 0] = initLin;
+      gsInit[g * 8 + 1] = initAng;
+      gsInit[g * 8 + 2] = initLin;
+      gsInit[g * 8 + 3] = initAng;
+      gsInit[g * 8 + 4] = initLin;
+      gsInit[g * 8 + 5] = initAng;
+      gsInit[g * 8 + 6] = data.groupInvSize[g] ?? 1.0;
+      gsInit[g * 8 + 7] = 0;
+    }
+    const groupState = createStorageBufferWithData(dev, 'rigid-groupState', gsInit);
+    const poolAtomic = createStorageBuffer(dev, 'rigid-poolAtomic', G * 192 * 4);
+
+    const csr = buildMeshGraphCSR(data.jointEdges, B);
+    const graphRowPtr = createStorageBufferWithData(dev, 'rigid-graphRowPtr', csr.rowPtr);
+    const graphColIdx = createStorageBufferWithData(dev, 'rigid-graphColIdx', csr.colIndices);
+
+    // Static uniforms that only depend on topology counts
+    this.u32Tmp4[0] = J;
+    this.u32Tmp4[1] = 0;
+    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uJointAngles, 0, this.u32Tmp4);
+
+    this.u32Tmp4[0] = S;
+    dev.queue.writeBuffer(this.uSyncShapes, 0, this.u32Tmp4);
+
+    this.u32Tmp4[0] = B;
+    this.u32Tmp4[1] = O;
+    dev.queue.writeBuffer(this.uPre, 0, this.u32Tmp4);
+
+    this.u32Tmp4[0] = B;
+    this.u32Tmp4[1] = G;
+    this.u32Tmp4[2] = this.weights.scaleResponse === 'log_reciprocal' ? 1 : 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uNn, 0, this.u32Tmp4);
+
+    this.u32Tmp4[0] = B;
+    this.u32Tmp4[1] = G;
+    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uApply, 0, this.u32Tmp4);
+
+    this.u32Tmp8[0] = B;
+    this.u32Tmp8[1] = G;
+    this.u32Tmp8[2] = data.historyAtStepStart === 'clear' || data.historyAtStepStart === 'keep_scale' ? 1 : 0;
+    this.u32Tmp8[3] = data.historyAtStepStart === 'clear' || data.historyAtStepStart === 'reset_scale' ? 1 : 0;
+    this.f32Tmp8[4] = this.weights.scaleCarryRatio >= 1.0 ? Math.log(this.weights.scaleCarryRatio) : 0.0;
+    this.u32Tmp8[5] = 0;
+    this.u32Tmp8[6] = 0;
+    this.u32Tmp8[7] = 0;
+    dev.queue.writeBuffer(this.uStepStart, 0, this.u32Tmp8);
+
+    this.u32Tmp4[0] = O * 4;
+    this.u32Tmp4[1] = G * 192;
+    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uClearIter, 0, this.u32Tmp4);
+
+    const ringBytes = alignBufferSize(B * 64);
+    const ringBufs: GPUBuffer[] = [];
+    for (let i = 0; i < RING_SLOTS; i++) {
+      ringBufs.push(
+        dev.createBuffer({
+          label: `rigid-readback-ring-${i}`,
+          size: ringBytes,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        }),
+      );
+    }
+
+    const mkBg = (pipe: GPUComputePipeline, bufs: GPUBuffer[]) =>
+      dev.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+
+    const p = this.pipes;
+    this.topo = {
+      numBodies: B,
+      numObjects: O,
+      numGroups: G,
+      numJoints: J,
+      numShapes: S,
+      numAttachments: A,
+      historyAtStepStart: data.historyAtStepStart,
+      bodyPose,
+      bodyPosePrev,
+      bodyPoseRest,
+      bodyInertiaPose,
+      bodyVel,
+      bodyExtWrench,
+      bodyMassProps,
+      bodyForceTorque,
+      bodyReadback,
+      jointMeta,
+      jointControl,
+      rigidShapes,
+      shapeWorld,
+      attachments,
+      histRot,
+      histData,
+      gradBody,
+      features,
+      h0V,
+      dirProp,
+      objMeta,
+      objStats,
+      groupState,
+      poolAtomic,
+      graphRowPtr,
+      graphColIdx,
+      ringBufs,
+      ringState: new Uint8Array(RING_SLOTS),
+      ringCopySlot: -1,
+      latestStates: initReadback,
+      latestSeq: 0,
+      bgPredict: mkBg(p.pPredict, [
+        this.uPredict,
+        bodyPose,
+        bodyPosePrev,
+        bodyInertiaPose,
+        bodyVel,
+        bodyExtWrench,
+        bodyMassProps,
+      ]),
+      bgJointAngles: mkBg(p.pJointAngles, [
+        this.uJointAngles,
+        bodyPose,
+        bodyPoseRest,
+        jointMeta,
+        jointControl,
+      ]),
+      bgInertiaForce: mkBg(p.pInertiaForce, [
+        this.uForces,
+        bodyPose,
+        bodyInertiaPose,
+        bodyMassProps,
+        bodyForceTorque,
+      ]),
+      bgJointForces: mkBg(p.pJointForces, [
+        this.uJoints,
+        bodyPose,
+        bodyPosePrev,
+        bodyPoseRest,
+        bodyMassProps,
+        jointMeta,
+        jointControl,
+        bodyForceTorque,
+      ]),
+      bgSyncShapes: mkBg(p.pSyncShapes, [
+        this.uSyncShapes,
+        bodyPose,
+        bodyPosePrev,
+        bodyMassProps,
+        rigidShapes,
+        shapeWorld,
+      ]),
+      bgStepStart: mkBg(p.pStepStart, [this.uStepStart, histData, groupState]),
+      bgClearIter: mkBg(p.pClearIter, [this.uClearIter, objStats, poolAtomic]),
+      bgTransportGrad: mkBg(p.pTransportGrad, [
+        this.uPre,
+        bodyPose,
+        bodyMassProps,
+        bodyForceTorque,
+        histRot,
+        histData,
+        gradBody,
+        objStats,
+      ]),
+      bgAccumSq: mkBg(p.pAccumSq, [this.uPre, bodyMassProps, gradBody, objStats]),
+      bgBuildFeatures: mkBg(p.pBuildFeatures, [
+        this.uPre,
+        bodyMassProps,
+        gradBody,
+        histData,
+        objStats,
+        objMeta,
+        features,
+      ]),
+      bgNnEncode: mkBg(p.pNnEncode, [this.uNn, features, this.weightsBuf, h0V]),
+      bgNnUpdate: mkBg(p.pNnUpdate, [
+        this.uNn,
+        h0V,
+        graphRowPtr,
+        graphColIdx,
+        bodyMassProps,
+        this.weightsBuf,
+        dirProp,
+        poolAtomic,
+      ]),
+      bgNnScale: mkBg(p.pNnScale, [this.uNn, poolAtomic, this.weightsBuf, groupState]),
+      bgApplyCheck: mkBg(p.pApplyCheck, [
+        this.uApply,
+        histRot,
+        bodyMassProps,
+        gradBody,
+        dirProp,
+        bodyPose,
+        groupState,
+      ]),
+      bgCommitHistory: mkBg(p.pCommitHistory, [
+        this.uApply,
+        bodyMassProps,
+        gradBody,
+        dirProp,
+        groupState,
+        histData,
+      ]),
+      bgFinalize: mkBg(p.pFinalize, [
+        this.uFinalize,
+        bodyPose,
+        bodyPosePrev,
+        bodyMassProps,
+        bodyVel,
+        bodyReadback,
+      ]),
+      bgPlaneContacts: null,
+      bgPlaneCollidersRef: null,
+      bgCoupling: null,
+      bgCouplingGradRef: null,
+      bgAttachments: null,
+      bgAttachmentsGradRef: null,
+      bgDatTruncate: null,
+      bgDatRef: null,
+    };
+  }
+
+  /** Write live joint target_q / target_qd without touching GPU-maintained anglePrev (bytes 0..8 per joint). */
+  writeJointTargets(jointIndex: number, targetQ: number, targetQd: number): void {
+    if (!this.topo || jointIndex < 0 || jointIndex >= this.topo.numJoints) return;
+    this.f32Tmp4[0] = targetQ;
+    this.f32Tmp4[1] = targetQd;
+    this.device.queue.writeBuffer(this.topo.jointControl, jointIndex * 16, this.f32Tmp4, 0, 2);
+  }
+
+  writeExtWrenches(extWrenches: Float32Array): void {
+    if (!this.topo) return;
+    this.device.queue.writeBuffer(this.topo.bodyExtWrench, 0, extWrenches as Float32Array<ArrayBuffer>);
+  }
+
+  writeBodyPose(bodyIndex: number, pos: readonly [number, number, number], rot: readonly [number, number, number, number], updatePrev = false): void {
+    if (!this.topo || bodyIndex < 0 || bodyIndex >= this.topo.numBodies) return;
+    this.f32Tmp8[0] = pos[0];
+    this.f32Tmp8[1] = pos[1];
+    this.f32Tmp8[2] = pos[2];
+    this.f32Tmp8[3] = 0;
+    this.f32Tmp8[4] = rot[0];
+    this.f32Tmp8[5] = rot[1];
+    this.f32Tmp8[6] = rot[2];
+    this.f32Tmp8[7] = rot[3];
+    this.device.queue.writeBuffer(this.topo.bodyPose, bodyIndex * 32, this.f32Tmp8);
+    if (updatePrev) {
+      this.device.queue.writeBuffer(this.topo.bodyPosePrev, bodyIndex * 32, this.f32Tmp8);
+    }
+    const base = bodyIndex * 16;
+    this.topo.latestStates[base + 0] = pos[0];
+    this.topo.latestStates[base + 1] = pos[1];
+    this.topo.latestStates[base + 2] = pos[2];
+    this.topo.latestStates[base + 4] = rot[0];
+    this.topo.latestStates[base + 5] = rot[1];
+    this.topo.latestStates[base + 6] = rot[2];
+    this.topo.latestStates[base + 7] = rot[3];
+  }
+
+  writeBodyVelocity(bodyIndex: number, linVel: readonly [number, number, number], angVel: readonly [number, number, number], adaptiveScale: number, angDamping: number): void {
+    if (!this.topo || bodyIndex < 0 || bodyIndex >= this.topo.numBodies) return;
+    this.f32Tmp8[0] = linVel[0];
+    this.f32Tmp8[1] = linVel[1];
+    this.f32Tmp8[2] = linVel[2];
+    this.f32Tmp8[3] = adaptiveScale;
+    this.f32Tmp8[4] = angVel[0];
+    this.f32Tmp8[5] = angVel[1];
+    this.f32Tmp8[6] = angVel[2];
+    this.f32Tmp8[7] = angDamping;
+    this.device.queue.writeBuffer(this.topo.bodyVel, bodyIndex * 32, this.f32Tmp8);
+    const base = bodyIndex * 16;
+    this.topo.latestStates[base + 8] = linVel[0];
+    this.topo.latestStates[base + 9] = linVel[1];
+    this.topo.latestStates[base + 10] = linVel[2];
+    this.topo.latestStates[base + 12] = angVel[0];
+    this.topo.latestStates[base + 13] = angVel[1];
+    this.topo.latestStates[base + 14] = angVel[2];
+  }
+
+  writeStepUniforms(u: RigidGpuStepUniforms, numColliders: number, numVerts: number): void {
+    const t = this.topo;
+    if (!t) return;
+    const dev = this.device;
+    const invDt = 1.0 / u.dt;
+    const invDt2 = invDt * invDt;
+
+    // uPredict
+    this.f32Tmp8[0] = u.dt;
+    this.f32Tmp8[1] = u.gravity[0];
+    this.f32Tmp8[2] = u.gravity[1];
+    this.f32Tmp8[3] = u.gravity[2];
+    this.u32Tmp8[4] = t.numBodies;
+    this.u32Tmp8[5] = t.numJoints;
+    this.u32Tmp8[6] = u.initMode;
+    this.u32Tmp8[7] = 0;
+    dev.queue.writeBuffer(this.uPredict, 0, this.f32Tmp8);
+
+    // uForces
+    this.f32Tmp8[0] = u.dt;
+    this.f32Tmp8[1] = invDt;
+    this.f32Tmp8[2] = invDt2;
+    this.f32Tmp8[3] = u.frictionEps * u.dt;
+    this.u32Tmp8[4] = t.numBodies;
+    this.u32Tmp8[5] = t.numShapes;
+    this.u32Tmp8[6] = numColliders;
+    this.u32Tmp8[7] = 0;
+    dev.queue.writeBuffer(this.uForces, 0, this.f32Tmp8);
+
+    // uJoints
+    this.f32Tmp4[0] = u.dt;
+    this.f32Tmp4[1] = invDt;
+    this.u32Tmp4[2] = t.numJoints;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uJoints, 0, this.f32Tmp4);
+
+    // uPlaneContacts
+    this.f32Tmp4[0] = invDt;
+    this.f32Tmp4[1] = u.frictionEps * u.dt;
+    this.u32Tmp4[2] = t.numShapes;
+    this.u32Tmp4[3] = numColliders;
+    dev.queue.writeBuffer(this.uPlaneContacts, 0, this.f32Tmp4);
+
+    // uCoupling
+    this.f32Tmp8[0] = u.bodyContactRadius;
+    this.f32Tmp8[1] = u.bodyContactStiffness;
+    this.f32Tmp8[2] = u.frictionEps * u.dt;
+    this.u32Tmp8[3] = numVerts;
+    this.u32Tmp8[4] = t.numShapes;
+    this.u32Tmp8[5] = 0;
+    this.u32Tmp8[6] = 0;
+    this.u32Tmp8[7] = 0;
+    dev.queue.writeBuffer(this.uCoupling, 0, this.f32Tmp8);
+
+    // uAttachments
+    this.f32Tmp4[0] = invDt;
+    this.u32Tmp4[1] = t.numAttachments;
+    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uAttachments, 0, this.f32Tmp4);
+
+    // uDatTruncate
+    this.u32Tmp4[0] = numVerts;
+    this.u32Tmp4[1] = t.numShapes;
+    this.f32Tmp4[2] = u.datGamma;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uDatTruncate, 0, this.u32Tmp4);
+
+    // uFinalize
+    this.f32Tmp8[0] = invDt;
+    this.f32Tmp8[1] = u.gravity[0];
+    this.f32Tmp8[2] = u.gravity[1];
+    this.f32Tmp8[3] = u.gravity[2];
+    this.u32Tmp8[4] = t.numBodies;
+    this.u32Tmp8[5] = 0;
+    this.u32Tmp8[6] = 0;
+    this.u32Tmp8[7] = 0;
+    dev.queue.writeBuffer(this.uFinalize, 0, this.f32Tmp8);
+  }
+
+  encodePredictInPass(pass: GPUComputePassEncoder): void {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return;
+    if (t.numJoints > 0) {
+      pass.setPipeline(this.pipes.pJointAngles);
+      pass.setBindGroup(0, t.bgJointAngles);
+      pass.dispatchWorkgroups(Math.ceil(t.numJoints / 64));
+    }
+    pass.setPipeline(this.pipes.pPredict);
+    pass.setBindGroup(0, t.bgPredict);
+    pass.dispatchWorkgroups(Math.ceil(t.numBodies / 64));
+    if (t.numShapes > 0) {
+      pass.setPipeline(this.pipes.pSyncShapes);
+      pass.setBindGroup(0, t.bgSyncShapes);
+      pass.dispatchWorkgroups(Math.ceil(t.numShapes / 64));
+    }
+  }
+
+  encodeBaseForcesInPass(pass: GPUComputePassEncoder, collidersBuf: GPUBuffer | null, numColliders: number): void {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return;
+
+    if (t.numShapes > 0 && numColliders > 0 && collidersBuf && t.bgPlaneCollidersRef !== collidersBuf) {
+      t.bgPlaneCollidersRef = collidersBuf;
+      t.bgPlaneContacts = this.device.createBindGroup({
+        layout: this.pipes.pPlaneContacts.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.uPlaneContacts } },
+          { binding: 1, resource: { buffer: t.shapeWorld } },
+          { binding: 2, resource: { buffer: collidersBuf } },
+          { binding: 3, resource: { buffer: t.bodyForceTorque } },
+        ],
+      });
+    }
+
+    pass.setPipeline(this.pipes.pInertiaForce);
+    pass.setBindGroup(0, t.bgInertiaForce);
+    pass.dispatchWorkgroups(Math.ceil(t.numBodies / 64));
+
+    if (t.numShapes > 0) {
+      pass.setPipeline(this.pipes.pSyncShapes);
+      pass.setBindGroup(0, t.bgSyncShapes);
+      pass.dispatchWorkgroups(Math.ceil(t.numShapes / 64));
+    }
+
+    if (t.numJoints > 0) {
+      pass.setPipeline(this.pipes.pJointForces);
+      pass.setBindGroup(0, t.bgJointForces);
+      pass.dispatchWorkgroups(Math.ceil(t.numJoints / 64));
+    }
+
+    if (t.numShapes > 0 && numColliders > 0 && t.bgPlaneContacts) {
+      pass.setPipeline(this.pipes.pPlaneContacts);
+      pass.setBindGroup(0, t.bgPlaneContacts);
+      pass.dispatchWorkgroups(Math.ceil(t.numShapes / 64));
+    }
+  }
+
+  encodeDeformableCouplingInPass(
+    pass: GPUComputePassEncoder,
+    posMass: GPUBuffer,
+    candPin: GPUBuffer,
+    vertProps: GPUBuffer,
+    gradBuf: GPUBuffer,
+    numVerts: number,
+  ): void {
+    const t = this.topo;
+    if (!t || numVerts === 0 || (t.numShapes === 0 && t.numAttachments === 0)) return;
+
+    if (t.numShapes > 0 && t.bgCouplingGradRef !== gradBuf) {
+      t.bgCouplingGradRef = gradBuf;
+      t.bgCoupling = this.device.createBindGroup({
+        layout: this.pipes.pDeformableCoupling.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.uCoupling } },
+          { binding: 1, resource: { buffer: posMass } },
+          { binding: 2, resource: { buffer: candPin } },
+          { binding: 3, resource: { buffer: vertProps } },
+          { binding: 4, resource: { buffer: t.shapeWorld } },
+          { binding: 5, resource: { buffer: gradBuf } },
+          { binding: 6, resource: { buffer: t.bodyForceTorque } },
+        ],
+      });
+    }
+
+    if (t.numAttachments > 0 && t.bgAttachmentsGradRef !== gradBuf) {
+      t.bgAttachmentsGradRef = gradBuf;
+      t.bgAttachments = this.device.createBindGroup({
+        layout: this.pipes.pAttachments.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.uAttachments } },
+          { binding: 1, resource: { buffer: posMass } },
+          { binding: 2, resource: { buffer: candPin } },
+          { binding: 3, resource: { buffer: t.bodyPose } },
+          { binding: 4, resource: { buffer: t.bodyPosePrev } },
+          { binding: 5, resource: { buffer: t.bodyMassProps } },
+          { binding: 6, resource: { buffer: t.attachments } },
+          { binding: 7, resource: { buffer: gradBuf } },
+          { binding: 8, resource: { buffer: t.bodyForceTorque } },
+        ],
+      });
+    }
+
+    if (t.numShapes > 0 && t.bgCoupling) {
+      pass.setPipeline(this.pipes.pDeformableCoupling);
+      pass.setBindGroup(0, t.bgCoupling);
+      pass.dispatchWorkgroups(Math.ceil(numVerts / 64));
+    }
+    if (t.numAttachments > 0 && t.bgAttachments) {
+      pass.setPipeline(this.pipes.pAttachments);
+      pass.setBindGroup(0, t.bgAttachments);
+      pass.dispatchWorkgroups(Math.ceil(t.numAttachments / 64));
+    }
+  }
+
+  encodeDatTruncateInPass(
+    pass: GPUComputePassEncoder,
+    candPin: GPUBuffer,
+    dispBuf: GPUBuffer,
+    fractionsU32: GPUBuffer,
+    numVerts: number,
+  ): void {
+    const t = this.topo;
+    if (!t || t.numShapes === 0 || numVerts === 0) return;
+
+    if (t.bgDatRef !== fractionsU32) {
+      t.bgDatRef = fractionsU32;
+      t.bgDatTruncate = this.device.createBindGroup({
+        layout: this.pipes.pDatTruncate.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.uDatTruncate } },
+          { binding: 1, resource: { buffer: candPin } },
+          { binding: 2, resource: { buffer: dispBuf } },
+          { binding: 3, resource: { buffer: t.shapeWorld } },
+          { binding: 4, resource: { buffer: fractionsU32 } },
+        ],
+      });
+    }
+
+    pass.setPipeline(this.pipes.pDatTruncate);
+    pass.setBindGroup(0, t.bgDatTruncate!);
+    pass.dispatchWorkgroups(Math.ceil(numVerts / 64));
+  }
+
+  encodeOptimizerIterationInPass(pass: GPUComputePassEncoder, isFirstIterOfStep: boolean): void {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return;
+
+    const wgBodies = Math.ceil(t.numBodies / 64);
+    const wgBodiesOrGroups = Math.ceil(Math.max(t.numBodies, t.numGroups) / 64);
+    const clearLen = Math.max(t.numObjects * 4, t.numGroups * 192);
+
+    if (isFirstIterOfStep) {
+      pass.setPipeline(this.pipes.pStepStart);
+      pass.setBindGroup(0, t.bgStepStart);
+      pass.dispatchWorkgroups(wgBodiesOrGroups);
+    }
+
+    pass.setPipeline(this.pipes.pClearIter);
+    pass.setBindGroup(0, t.bgClearIter);
+    pass.dispatchWorkgroups(Math.ceil(clearLen / 64));
+
+    pass.setPipeline(this.pipes.pTransportGrad);
+    pass.setBindGroup(0, t.bgTransportGrad);
+    pass.dispatchWorkgroups(wgBodies);
+
+    pass.setPipeline(this.pipes.pAccumSq);
+    pass.setBindGroup(0, t.bgAccumSq);
+    pass.dispatchWorkgroups(wgBodies);
+
+    pass.setPipeline(this.pipes.pBuildFeatures);
+    pass.setBindGroup(0, t.bgBuildFeatures);
+    pass.dispatchWorkgroups(wgBodies);
+
+    pass.setPipeline(this.pipes.pNnEncode);
+    pass.setBindGroup(0, t.bgNnEncode);
+    pass.dispatchWorkgroups(t.numBodies);
+
+    pass.setPipeline(this.pipes.pNnUpdate);
+    pass.setBindGroup(0, t.bgNnUpdate);
+    pass.dispatchWorkgroups(t.numBodies);
+
+    pass.setPipeline(this.pipes.pNnScale);
+    pass.setBindGroup(0, t.bgNnScale);
+    pass.dispatchWorkgroups(t.numGroups);
+
+    pass.setPipeline(this.pipes.pApplyCheck);
+    pass.setBindGroup(0, t.bgApplyCheck);
+    pass.dispatchWorkgroups(wgBodies);
+
+    pass.setPipeline(this.pipes.pCommitHistory);
+    pass.setBindGroup(0, t.bgCommitHistory);
+    pass.dispatchWorkgroups(wgBodiesOrGroups);
+  }
+
+  encodeFinalizeInPass(pass: GPUComputePassEncoder): void {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return;
+    pass.setPipeline(this.pipes.pFinalize);
+    pass.setBindGroup(0, t.bgFinalize);
+    pass.dispatchWorkgroups(Math.ceil(t.numBodies / 64));
+  }
+
+  /** Non-blocking copy into a free ring slot at the end of a frame's command encoder. */
+  encodeRingReadbackCopy(encoder: GPUCommandEncoder): void {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return;
+    t.ringCopySlot = -1;
+    // Allow at most 1 in-flight mapAsync
+    for (let i = 0; i < RING_SLOTS; i++) {
+      if (t.ringState[i] !== 0) continue;
+      // Ensure we don't queue a second concurrent map if one is already mapping
+      let anyMapping = false;
+      for (let k = 0; k < RING_SLOTS; k++) {
+        if (t.ringState[k] === 2) {
+          anyMapping = true;
+          break;
+        }
+      }
+      if (anyMapping) return;
+      encoder.copyBufferToBuffer(t.bodyReadback, 0, t.ringBufs[i], 0, t.numBodies * 64);
+      t.ringState[i] = 1;
+      t.ringCopySlot = i;
+      return;
+    }
+  }
+
+  /** Call immediately after `device.queue.submit([cmd])` to trigger non-blocking async map. */
+  scheduleRingMap(): void {
+    const t = this.topo;
+    if (!t || t.ringCopySlot < 0) return;
+    const slot = t.ringCopySlot;
+    t.ringCopySlot = -1;
+    t.ringState[slot] = 2;
+    const buf = t.ringBufs[slot];
+    const expectedTopo = t;
+    buf
+      .mapAsync(GPUMapMode.READ)
+      .then(() => {
+        if (this.disposed || this.topo !== expectedTopo) {
+          try {
+            buf.unmap();
+          } catch {
+            // Buffer already destroyed
+          }
+          return;
+        }
+        const view = new Float32Array(buf.getMappedRange(), 0, expectedTopo.numBodies * 16);
+        expectedTopo.latestStates.set(view);
+        expectedTopo.latestSeq += 1;
+        buf.unmap();
+        expectedTopo.ringState[slot] = 0;
+      })
+      .catch(() => {
+        if (this.topo === expectedTopo) {
+          expectedTopo.ringState[slot] = 0;
+        }
+      });
+  }
+
+  /** Explicit async readback (for tests, diagnostics, and deterministic inspection). */
+  async readBodyStatesNow(): Promise<Float32Array> {
+    const t = this.topo;
+    if (!t || t.numBodies === 0) return new Float32Array(0);
+    const bytes = alignBufferSize(t.numBodies * 64);
+    const staging = this.device.createBuffer({
+      label: 'rigid-read-now',
+      size: bytes,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const enc = this.device.createCommandEncoder({ label: 'rigid-read-now-enc' });
+    enc.copyBufferToBuffer(t.bodyReadback, 0, staging, 0, t.numBodies * 64);
+    this.device.queue.submit([enc.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(t.numBodies * 16);
+    out.set(new Float32Array(staging.getMappedRange(), 0, t.numBodies * 16));
+    staging.unmap();
+    staging.destroy();
+    t.latestStates.set(out);
+    t.latestSeq += 1;
+    return out;
+  }
+
+  private destroyTopology(): void {
+    const t = this.topo;
+    if (!t) return;
+    this.topo = null;
+    for (const b of [
+      t.bodyPose,
+      t.bodyPosePrev,
+      t.bodyPoseRest,
+      t.bodyInertiaPose,
+      t.bodyVel,
+      t.bodyExtWrench,
+      t.bodyMassProps,
+      t.bodyForceTorque,
+      t.bodyReadback,
+      t.jointMeta,
+      t.jointControl,
+      t.rigidShapes,
+      t.shapeWorld,
+      t.attachments,
+      t.histRot,
+      t.histData,
+      t.gradBody,
+      t.features,
+      t.h0V,
+      t.dirProp,
+      t.objMeta,
+      t.objStats,
+      t.groupState,
+      t.poolAtomic,
+      t.graphRowPtr,
+      t.graphColIdx,
+      ...t.ringBufs,
+    ]) {
+      b.destroy();
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.destroyTopology();
+    for (const b of [
+      this.weightsBuf,
+      this.uPredict,
+      this.uJointAngles,
+      this.uForces,
+      this.uJoints,
+      this.uSyncShapes,
+      this.uPlaneContacts,
+      this.uCoupling,
+      this.uAttachments,
+      this.uDatTruncate,
+      this.uStepStart,
+      this.uClearIter,
+      this.uPre,
+      this.uNn,
+      this.uApply,
+      this.uFinalize,
+    ]) {
+      b.destroy();
+    }
+  }
+}

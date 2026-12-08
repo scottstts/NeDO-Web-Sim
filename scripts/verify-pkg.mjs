@@ -49,14 +49,18 @@ try {
       ClothPresets,
       SoftBodyPresets,
     } from 'nedo-web-sim';
-    import { loadDefaultWeights } from 'nedo-web-sim/weights';
+    import { loadDefaultWeights, loadRigidWeights, loadLocalDeformableWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
 
     const w = await loadDefaultWeights('fp32');
     if (w.paramCount !== 113574) throw new Error('Unexpected paramCount: ' + w.paramCount);
+    const wr = await loadRigidWeights('fp32');
+    if (wr.paramCount !== 455048 || wr.modelKind !== 'rigid') throw new Error('Unexpected rigid weights: ' + wr.paramCount);
+    const wl = await loadLocalDeformableWeights('fp32');
+    if (wl.paramCount !== 113380 || wl.modelKind !== 'deformable-local') throw new Error('Unexpected local deformable weights: ' + wl.paramCount);
 
-    const world = await createWorld({ backend: 'cpu-ref', solverIterations: 3 });
+    const world = await createWorld({ backend: 'cpu-ref', solverIterations: 3, rigid: { iterations: 4 } });
     const g = createClothGrid({ segmentsX: 2, segmentsY: 2 });
     const welded = weldSurfaceMesh(g.positions, g.triangles);
     if (!welded.simPositions || !welded.simTriangles || !welded.renderToSim) {
@@ -74,20 +78,29 @@ try {
     const frame = sampleSurfaceSocket(sock, b.positions);
     if (!Number.isFinite(frame.position[0])) throw new Error('Invalid socket frame');
 
+    const rb = world.addRigidBody({ position: [0.5, 0.5, 0], shapes: [{ type: 'box', halfExtents: [0.05, 0.05, 0.05] }] });
+    const jt = world.addJoint({ type: 'revolute', parent: null, child: rb, axis: [0, 0, 1], parentAnchor: [0.45, 0.5, 0], childAnchor: [-0.05, 0, 0] });
+    const att = world.addAttachment({ body: rb, deformable: cloth, vertexIndex: 4, localPoint: [0, -0.06, 0], stiffness: 5000 });
+
     const cap = world.growContactCapacities(1024, 2048);
     if (cap.vtCapacity < 1024 || cap.eeCapacity < 2048) throw new Error('growContactCapacities failed');
 
     world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
     world.addCollider({ type: 'cylinder', center: [1, 0, 0], radius: 0.1, halfHeight: 0.2 });
     world.step(2);
+    const rbState = await rb.readState();
+    if (!Number.isFinite(rbState.position[1])) throw new Error('Non-finite rigid body position in consumer smoke test');
     const tel = await world.readTelemetry();
     if (tel.length !== 2) throw new Error('Unexpected telemetry count');
     const pos = await cloth.readPositions();
     if (!Number.isFinite(pos[12])) throw new Error('Non-finite position in consumer smoke test');
     if (typeof createWebGLReadbackBridge !== 'function') throw new Error('Missing webgl export');
     if (typeof countTriangleIntersections !== 'function') throw new Error('Missing testing export');
+    att.dispose();
+    jt.dispose();
+    world.removeRigidBody(rb);
     world.dispose();
-    console.log('Consumer smoke check PASSED:', { params: w.paramCount, clothVerts: cloth.vertexCount, softTets: soft.tetCount });
+    console.log('Consumer smoke check PASSED:', { params: w.paramCount, rigidParams: wr.paramCount, clothVerts: cloth.vertexCount, softTets: soft.tetCount });
   `;
   writeFileSync(join(consumerDir, 'smoke.mjs'), smokeScript);
   const smokeOut = run('node', ['smoke.mjs'], consumerDir);
@@ -108,9 +121,25 @@ try {
       type GrabOptions,
       type PipelineGroupName,
       type SurfaceSocket,
+      type RigidOptions,
+      type RigidBody,
+      type RigidBodyDescriptor,
+      type RigidShapeDescriptor,
+      type JointDescriptor,
+      type JointHandle,
+      type AttachmentDescriptor,
+      type AttachmentHandle,
     } from 'nedo-web-sim';
-    import { createThreeBinding, createGeometryFromCloth, createGeometryFromTetMesh, getWebGPUDevice, type ThreeBindingOptions } from 'nedo-web-sim/three';
-    import { loadDefaultWeights } from 'nedo-web-sim/weights';
+    import {
+      createThreeBinding,
+      createThreeRigidBinding,
+      createGeometryFromCloth,
+      createGeometryFromTetMesh,
+      getWebGPUDevice,
+      type ThreeBindingOptions,
+      type ThreeRigidBinding,
+    } from 'nedo-web-sim/three';
+    import { loadDefaultWeights, loadRigidWeights, loadLocalDeformableWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
     export type Check = [
@@ -119,7 +148,16 @@ try {
       GrabOptions,
       PipelineGroupName,
       SurfaceSocket,
+      RigidOptions,
+      RigidBody,
+      RigidBodyDescriptor,
+      RigidShapeDescriptor,
+      JointDescriptor,
+      JointHandle,
+      AttachmentDescriptor,
+      AttachmentHandle,
       ThreeBindingOptions,
+      ThreeRigidBinding,
       typeof createWorld,
       typeof weldSurfaceMesh,
       typeof createTetSurfaceSocket,
@@ -128,10 +166,13 @@ try {
       typeof ClothPresets.cotton,
       typeof SoftBodyPresets.firmGel,
       typeof createThreeBinding,
+      typeof createThreeRigidBinding,
       typeof createGeometryFromCloth,
       typeof createGeometryFromTetMesh,
       typeof getWebGPUDevice,
       typeof loadDefaultWeights,
+      typeof loadRigidWeights,
+      typeof loadLocalDeformableWeights,
       typeof createWebGLReadbackBridge,
       typeof countTriangleIntersections,
     ];
