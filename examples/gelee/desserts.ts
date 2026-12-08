@@ -1,11 +1,9 @@
 /**
  * Gelée — procedural tetrahedral cages and high-resolution visual skins.
  *
- * Every dessert is a coarse tet cage (simulated) plus a dense, smooth render surface that is
- * barycentrically embedded in that cage. Because the embedding binding only moves positions on
- * the GPU, each visual vertex also carries three embedded "stencil" points (an inward base point
- * and two tangent offsets). They are skinned by the same cage, and the material rebuilds a smooth
- * deformed normal from their cross product in the vertex shader.
+ * Every dessert is a coarse tet cage (simulated) plus a dense, smooth watertight render surface
+ * barycentrically embedded in that cage. `createThreeBinding({ ..., embedding, syncNormals: true })`
+ * skins both positions and smooth deformed vertex normals directly on the GPU.
  */
 
 import * as THREE from 'three/webgpu';
@@ -38,11 +36,6 @@ export interface SkinData {
   /** Render geometry (positions in world space at the cage's drop pose). */
   readonly geometry: THREE.BufferGeometry;
   readonly embedding: BarycentricEmbedding;
-  /** Stencil attributes (base, tangent-u, tangent-v) and their embeddings. */
-  readonly stencilAttributes: readonly THREE.BufferAttribute[];
-  readonly stencilEmbeddings: readonly BarycentricEmbedding[];
-  readonly stencilExterior: number;
-  readonly exteriorSamples: number[][];
 }
 
 // ── Cage utilities ────────────────────────────────────────────────────────────
@@ -221,97 +214,19 @@ export function createTetLocator(cage: Cage): TetLocator {
 // ── Skin assembly ─────────────────────────────────────────────────────────────
 
 /**
- * Builds render attributes for an indexed, welded geometry with world-space rest positions:
- * `restPos` (for procedural shading that sticks to the material) plus three stencil attributes
- * (an inward base point and two tangent offsets). Each stencil triple is pulled further inside
- * (and its tangent span shortened) until all three points lie strictly inside the cage, so their
- * skinned positions are true interpolations and the reconstructed normal can never flip.
+ * Builds render attributes for an indexed, watertight geometry with world-space rest positions:
+ * `restPos` (for procedural shading that sticks to the material) plus the tetrahedral barycentric
+ * embedding used by `createThreeBinding(..., { embedding, syncNormals: true })`.
  */
-export function buildSkin(
-  geometry: THREE.BufferGeometry,
-  cage: Cage,
-  opts: { inward: number; tangent: number },
-): SkinData {
+export function buildSkin(geometry: THREE.BufferGeometry, cage: Cage): SkinData {
   geometry.computeVertexNormals();
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
-  const nrm = geometry.getAttribute('normal') as THREE.BufferAttribute;
-  const n = pos.count;
   const rest = new Float32Array(pos.array as Float32Array);
   geometry.setAttribute('restPos', new THREE.BufferAttribute(new Float32Array(rest), 3));
 
   const embedding = computeBarycentricEmbedding(rest, cage.positions, cage.tetrahedra);
-
-  const locator = createTetLocator(cage);
-  const S = [new Float32Array(n * 3), new Float32Array(n * 3), new Float32Array(n * 3)];
-  const ids = [new Uint32Array(n), new Uint32Array(n), new Uint32Array(n)];
-  const wts = [new Float32Array(n * 4), new Float32Array(n * 4), new Float32Array(n * 4)];
-  const exterior = [0, 0, 0];
-  const exteriorSamples: number[][] = [];
-  const attempts: [number, number, number][] = [
-    [1, 1, 0], [1.4, 0.8, 0], [1.9, 0.62, 0], [2.6, 0.48, 0], [3.4, 0.36, 0], [4.4, 0.27, 0], [3.4, 0.3, 0.12], [3.4, 0.3, 0.25], [3.4, 0.3, 0.4],
-  ];
-  let gcx = 0, gcy = 0, gcz = 0;
-  for (let v = 0; v < cage.vertexCount; v++) { gcx += cage.positions[v * 3]; gcy += cage.positions[v * 3 + 1]; gcz += cage.positions[v * 3 + 2]; }
-  gcx /= cage.vertexCount; gcy /= cage.vertexCount; gcz /= cage.vertexCount;
-  const wTmp = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
-  const pts = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  const hits = [{ tet: 0, penalty: 0 }, { tet: 0, penalty: 0 }, { tet: 0, penalty: 0 }];
-  for (let i = 0; i < n; i++) {
-    let nx = nrm.getX(i), ny = nrm.getY(i), nz = nrm.getZ(i);
-    const nl = Math.hypot(nx, ny, nz) || 1;
-    nx /= nl; ny /= nl; nz /= nl;
-    // t1 = normalize(n x a), t2 = n x t1  =>  t1 x t2 = n
-    const ax = Math.abs(ny) < 0.9 ? 0 : 1, ay = Math.abs(ny) < 0.9 ? 1 : 0, az = 0;
-    let t1x = ny * az - nz * ay, t1y = nz * ax - nx * az, t1z = nx * ay - ny * ax;
-    const tl = Math.hypot(t1x, t1y, t1z) || 1;
-    t1x /= tl; t1y /= tl; t1z /= tl;
-    let t2x = ny * t1z - nz * t1y, t2y = nz * t1x - nx * t1z, t2z = nx * t1y - ny * t1x;
-    // Point the meridian tangent upwards (away from the flat foot) and flip t1 with it so that
-    // t1 x t2 = n still holds; near the floor a downward tangent would leave the cage.
-    if (t2y < 0) { t2x = -t2x; t2y = -t2y; t2z = -t2z; t1x = -t1x; t1y = -t1y; t1z = -t1z; }
-    for (let a = 0; a < attempts.length; a++) {
-      const inward = opts.inward * attempts[a][0];
-      const tangent = opts.tangent * attempts[a][1];
-      const pull = attempts[a][2];
-      const bx0 = rest[i * 3] - nx * inward, by0 = rest[i * 3 + 1] - ny * inward, bz0 = rest[i * 3 + 2] - nz * inward;
-      // last resort: slide the whole stencil towards the cage centroid (differences are unchanged)
-      const bx = bx0 + (gcx - bx0) * pull, by = by0 + (gcy - by0) * pull, bz = bz0 + (gcz - bz0) * pull;
-      pts[0][0] = bx; pts[0][1] = by; pts[0][2] = bz;
-      pts[1][0] = bx + t1x * tangent; pts[1][1] = by + t1y * tangent; pts[1][2] = bz + t1z * tangent;
-      pts[2][0] = bx + t2x * tangent; pts[2][1] = by + t2y * tangent; pts[2][2] = bz + t2z * tangent;
-      let ok = true;
-      for (let k = 0; k < 3; k++) {
-        const h = locator.locate(pts[k][0], pts[k][1], pts[k][2], wTmp[k]);
-        hits[k].tet = h.tet; hits[k].penalty = h.penalty;
-        if (h.penalty > 0) ok = false;
-      }
-      if (ok || a === attempts.length - 1) break;
-    }
-    for (let k = 0; k < 3; k++) {
-      S[k][i * 3] = pts[k][0]; S[k][i * 3 + 1] = pts[k][1]; S[k][i * 3 + 2] = pts[k][2];
-      ids[k][i] = hits[k].tet;
-      wts[k].set(wTmp[k], i * 4);
-      if (hits[k].penalty > 0) { exterior[k]++; if (exteriorSamples.length < 12) exteriorSamples.push([k, +pts[k][0].toFixed(4), +pts[k][1].toFixed(4), +pts[k][2].toFixed(4), +hits[k].penalty.toFixed(3)]); }
-    }
-  }
-  const stencilEmbeddings: BarycentricEmbedding[] = [0, 1, 2].map((k) => ({
-    tetIds: ids[k],
-    weights: wts[k],
-    exteriorCount: exterior[k],
-  }));
-  const stencilAttributes = S.map((a) => new THREE.BufferAttribute(a, 3));
-  geometry.setAttribute('skinS0', stencilAttributes[0]);
-  geometry.setAttribute('skinS1', stencilAttributes[1]);
-  geometry.setAttribute('skinS2', stencilAttributes[2]);
   geometry.computeBoundingSphere();
-  return {
-    geometry,
-    embedding,
-    stencilAttributes,
-    stencilEmbeddings,
-    stencilExterior: exterior[0] + exterior[1] + exterior[2],
-    exteriorSamples,
-  };
+  return { geometry, embedding };
 }
 
 // ── Lathe solids: cage and authored skin share one (rho, theta, v) map ────────

@@ -1371,6 +1371,7 @@ export class NedoWorld implements World {
         get material() { return rec.clothMat!; },
         setMaterial(patch: Partial<ClothMaterial>) {
           if (rec.disposed || world._isDisposed) return;
+          world.wakeGroup(rec.solverGroup);
           const next = { ...rec.clothMat!, ...patch };
           validateClothMaterial(next);
           const densityChanged = next.density !== rec.clothMat!.density;
@@ -1401,6 +1402,7 @@ export class NedoWorld implements World {
       get material() { return rec.tetMat!; },
       setMaterial(patch: Partial<SoftBodyMaterial>) {
         if (rec.disposed || world._isDisposed) return;
+        world.wakeGroup(rec.solverGroup);
         const next = { ...rec.tetMat!, ...patch };
         validateSoftBodyMaterial(next);
         const densityChanged = next.density !== rec.tetMat!.density && !rec.tetDensity;

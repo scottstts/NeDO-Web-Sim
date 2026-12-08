@@ -1,9 +1,10 @@
 /**
  * Gelée — a soft-matter patisserie counter.
  *
- * Four volumetric desserts (Stable Neo-Hookean tet cages, NeDO solver on the shared WebGPU device)
- * sit on a swaying brass-gallery cake stand. Each cage drives a dense render skin through
- * barycentric embedding; smooth deformed normals are rebuilt in TSL from embedded stencil points.
+ * Four volumetric desserts (Stable Neo-Hookean tet cages with Tet-DAT inversion guard and
+ * rotation-invariant Rayleigh strain damping, NeDO solver on the shared WebGPU device) sit on a
+ * brass-gallery cake stand. Each cage drives a dense watertight render skin through barycentric
+ * embedding (`syncNormals: true`), updating deformed positions and smooth normals directly on GPU.
  */
 
 import * as THREE from 'three/webgpu';
@@ -12,6 +13,7 @@ import {
   SoftBodyPresets,
   buildTetTopology,
   createWorld,
+  type BodyReadbackStream,
   type Collider,
   type GrabHandle,
   type QuatTuple,
@@ -49,7 +51,6 @@ import {
   createMarshmallowMaterial,
   createMirrorGlazeMaterial,
   createSugaredGumdropMaterial,
-  skinnedNormalView,
 } from './materials.ts';
 import { STAND, buildStage, type Stage } from './stage.ts';
 
@@ -67,17 +68,16 @@ interface Dessert {
   readonly body: SoftBody;
   readonly baseMaterial: SoftBodyMaterial;
   readonly mesh: THREE.Mesh;
-  readonly bindings: ThreeBinding[];
+  readonly binding: ThreeBinding;
+  readonly stream: BodyReadbackStream;
   readonly cage: Cage;
   readonly cageReport: CageReport;
   readonly surfaceVerts: Uint32Array;
   readonly mass: number;
-  readonly cache: Float32Array; // low-rate CPU snapshot for synchronous picking
+  readonly cache: Float32Array; // non-blocking streamed CPU snapshot for synchronous picking
   readonly fresh: Float32Array; // exact snapshot taken at grab time
   readonly visualVerts: number;
   readonly exterior: number;
-  readonly stencilExterior: number;
-  readonly exteriorSamples: number[][];
 }
 
 declare global {
@@ -120,12 +120,13 @@ async function main(): Promise<void> {
   document.body.appendChild(renderer.domElement);
   await renderer.init();
 
-  const device = getWebGPUDevice(renderer);
-  if (!device) {
+  const maybeDevice = getWebGPUDevice(renderer);
+  if (!maybeDevice) {
     showMessage('This renderer did not start on WebGPU — Gelée needs a WebGPU-capable browser.');
     veil?.classList.add('gone');
     return;
   }
+  const device: GPUDevice = maybeDevice;
 
   const world: World = await createWorld({
     device,
@@ -133,8 +134,20 @@ async function main(): Promise<void> {
     fixedDt: FIXED_DT,
     solverIterations: 5,
     maxSubsteps: MAX_SUBSTEPS,
-    contact: { dat: true, selfContact: true, queryRadius: 0.008 },
+    contact: {
+      dat: true,
+      selfContact: true,
+      queryRadius: 0.008,
+      refreshMode: 'substep',
+      tetInversionGuard: true,
+    },
+    sleeping: {
+      enabled: true,
+      speedThreshold: 0.002,
+      quietTime: 1.5,
+    },
   });
+  await world.warmPipelines(['tet', 'selfContact', 'skinning', 'telemetry']);
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.02, 12);
@@ -183,54 +196,59 @@ async function main(): Promise<void> {
     physics: SoftBodyMaterial;
     tetStiffnessScale?: Float32Array;
     tetDensity?: Float32Array;
-    skin: { inward: number; tangent: number };
   }): Dessert {
     const cageReport = finalizeCage(spec.cage);
     if (!cageReport.valid) throw new Error(`${spec.label}: tet cage failed validation`);
+    const physics: SoftBodyMaterial = {
+      ...spec.physics,
+      contactRadius: spec.physics.contactRadius ?? REST_GAP,
+    };
+    // Compact convex desserts never self-fold; per-body selfContact: false skips redundant
+    // intra-body VT/EE pairs while keeping full inter-dessert collisions active!
     const body = world.addSoftBody({
       positions: spec.cage.positions,
       tetrahedra: spec.cage.tetrahedra,
-      material: spec.physics,
+      material: physics,
       tetStiffnessScale: spec.tetStiffnessScale,
       tetDensity: spec.tetDensity,
+      selfContact: false,
       solverGroup: solverGroup++,
       label: spec.label,
     });
-    const skin = buildSkin(spec.visual, spec.cage, spec.skin);
+    const skin = buildSkin(spec.visual, spec.cage);
     const mesh = new THREE.Mesh(skin.geometry, spec.material);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.name = spec.label;
     scene.add(mesh);
-    const bindings: ThreeBinding[] = [
-      createThreeBinding({ renderer, world, body, mesh, embedding: skin.embedding, syncNormals: false }),
-    ];
-    // Stencil skins write straight into the extra vertex attributes of the same render mesh.
-    skin.stencilAttributes.forEach((attr, i) => {
-      const proxyGeom = new THREE.BufferGeometry();
-      proxyGeom.setAttribute('position', attr);
-      const proxy = new THREE.Mesh(proxyGeom);
-      bindings.push(
-        createThreeBinding({ renderer, world, body, mesh: proxy, embedding: skin.stencilEmbeddings[i], syncNormals: false }),
-      );
+    // Single GPU binding skins both deformed positions and smooth deformed normals directly into geometry!
+    const binding = createThreeBinding({
+      renderer,
+      world,
+      body,
+      mesh,
+      embedding: skin.embedding,
+      syncNormals: true,
+      normalMode: 'recompute',
     });
+    const stream = body.createReadbackStream();
     const topo = buildTetTopology(spec.cage.positions, spec.cage.tetrahedra);
+    const cache = new Float32Array(spec.cage.positions);
     const d: Dessert = {
       label: spec.label,
       body,
-      baseMaterial: { ...spec.physics },
+      baseMaterial: { ...physics },
       mesh,
-      bindings,
+      binding,
+      stream,
       cage: spec.cage,
       cageReport,
       surfaceVerts: topo.surfaceVertexIds,
-      mass: cageMass(spec.cage, spec.tetDensity ?? spec.physics.density),
-      cache: new Float32Array(body.vertexCount * 3),
+      mass: cageMass(spec.cage, spec.tetDensity ?? physics.density),
+      cache,
       fresh: new Float32Array(body.vertexCount * 3),
       visualVerts: (skin.geometry.getAttribute('position') as THREE.BufferAttribute).count,
       exterior: skin.embedding.exteriorCount,
-      stencilExterior: skin.stencilExterior,
-      exteriorSamples: skin.exteriorSamples,
     };
     desserts.push(d);
     return d;
@@ -252,9 +270,15 @@ async function main(): Promise<void> {
       center: new THREE.Vector3(dome.base[0], 0, dome.base[2]),
       layerY: dome.base[1] + dome.H * (dome.layerV + 0.012),
     }),
-    physics: { ...SoftBodyPresets.jelly, youngModulus: 46_000, poissonRatio: 0.44, friction: 0.75, dampingRate: 0.32 },
+    physics: {
+      ...SoftBodyPresets.jelly,
+      youngModulus: 46_000,
+      poissonRatio: 0.44,
+      friction: 0.75,
+      dampingRate: 0.12,
+      strainDamping: 0.0012,
+    },
     tetStiffnessScale: perTet(domeCage, (_x, y) => 1 - 0.64 * smooth01(0.22, 0.95, (y - dome.base[1]) / dome.H)),
-    skin: { inward: 0.0045, tangent: 0.009 },
   });
 
   // Apricot pâte-de-fruit gumdrop: stiff, dense core inside a soft sugared shell.
@@ -269,10 +293,18 @@ async function main(): Promise<void> {
     cage: gumCage,
     visual: buildGumdropVisual(gum, gumCage),
     material: createSugaredGumdropMaterial(),
-    physics: { density: 1150, youngModulus: 50_000, poissonRatio: 0.45, friction: 0.85, clothFriction: 0.8, lameShift: true, dampingRate: 0.45 },
+    physics: {
+      density: 1150,
+      youngModulus: 50_000,
+      poissonRatio: 0.45,
+      friction: 0.85,
+      clothFriction: 0.8,
+      lameShift: true,
+      dampingRate: 0.15,
+      strainDamping: 0.0016,
+    },
     tetStiffnessScale: perTet(gumCage, (x, y, z) => 1 + 5 * coreW(x, y, z)),
     tetDensity: perTet(gumCage, (x, y, z) => 1100 + 450 * coreW(x, y, z)),
-    skin: { inward: 0.003, tangent: 0.0065 },
   });
 
   // Mirror-glaze berry entremet on a sablé disc: firm gel, glossy, bounces back quickly.
@@ -287,8 +319,11 @@ async function main(): Promise<void> {
       biscuitTop: ent.base[1] + ent.H * ENTREMET_BISCUIT_V,
       wellY: ent.base[1] + ent.H * 0.7,
     }),
-    physics: { ...SoftBodyPresets.firmGel },
-    skin: { inward: 0.003, tangent: 0.007 },
+    physics: {
+      ...SoftBodyPresets.firmGel,
+      dampingRate: 0.12,
+      strainDamping: 0.0008,
+    },
   });
 
   // Guimauve: a hand-cut marshmallow square — foam, matte, slow to recover.
@@ -298,26 +333,22 @@ async function main(): Promise<void> {
     cage: buildCubeCage(cube),
     visual: buildCubeVisual(cube, 0.96),
     material: createMarshmallowMaterial(),
-    physics: { ...SoftBodyPresets.foam },
-    skin: { inward: 0.003, tangent: 0.007 },
+    physics: {
+      ...SoftBodyPresets.foam,
+      dampingRate: 0.3,
+      strainDamping: 0.0045,
+    },
   });
 
-  // ── validation views (?view=clay): single-sided neutral clay, desserts keep skinned normals ──
+  // ── validation views (?view=clay): single-sided neutral clay (uses GPU-updated smooth normals) ──
   const viewMode = new URLSearchParams(location.search).get('view');
   if (viewMode === 'clay') {
     const clay = new THREE.MeshStandardNodeMaterial({ color: 0xb8b8b8, roughness: 0.65, side: THREE.FrontSide });
-    const dessertMeshes = new Set<THREE.Object3D>(desserts.map((d) => d.mesh));
     scene.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
       const mat = o.material as THREE.Material | THREE.Material[];
       if (!Array.isArray(mat) && mat.visible === false) return;
-      if (dessertMeshes.has(o)) {
-        const m = new THREE.MeshStandardNodeMaterial({ color: 0xb8b8b8, roughness: 0.65, side: THREE.FrontSide });
-        m.normalNode = skinnedNormalView();
-        o.material = m;
-      } else {
-        o.material = clay;
-      }
+      o.material = clay;
     });
   }
 
@@ -392,6 +423,7 @@ async function main(): Promise<void> {
     if (s > 0 && s < 1.4) return; // let the previous bump finish
     joltStart = simClock + FIXED_DT;
     joltDir = -joltDir;
+    world.wakeAll();
     pulseButton('jolt-btn');
   }
 
@@ -400,28 +432,25 @@ async function main(): Promise<void> {
     pointerId: number;
     dessert: Dessert;
     vertex: number;
-    handles: GrabHandle[];
-    offsets: Float32Array;
+    handle: GrabHandle | null;
     anchor: THREE.Vector3;
     plane: THREE.Plane;
     cancelled: boolean;
     ready: boolean;
   }
   let grab: ActiveGrab | null = null;
-  let cacheValid = false;
-  let cacheInFlight = false;
+  let cacheValid = true;
   let downInfo: { x: number; y: number; t: number; id: number } | null = null;
   const targetTuple: [number, number, number] = [0, 0, 0];
   const dragPoint = new THREE.Vector3();
   const camDir = new THREE.Vector3();
 
-  function refreshCache(): void {
-    if (cacheInFlight || world.isDisposed) return;
-    cacheInFlight = true;
-    Promise.all(desserts.map((d) => d.body.readPositions(d.cache)))
-      .then(() => { cacheValid = true; })
-      .catch((err: unknown) => console.warn('[gelee] position snapshot failed', err))
-      .finally(() => { cacheInFlight = false; });
+  function refreshCache(schedule: boolean): void {
+    if (world.isDisposed) return;
+    for (const d of desserts) {
+      if (d.stream.consumeLatest(d.cache)) cacheValid = true;
+      if (schedule) d.stream.scheduleReadback();
+    }
   }
 
   function setRayFromEvent(ev: PointerEvent): void {
@@ -469,15 +498,14 @@ async function main(): Promise<void> {
       pointerId: ev.pointerId,
       dessert: hit.dessert,
       vertex: hit.vertex,
-      handles: [],
-      offsets: new Float32Array(0),
+      handle: null,
       anchor: new THREE.Vector3(),
       plane: new THREE.Plane(),
       cancelled: false,
       ready: false,
     };
     grab = g;
-    // Exact positions for the chosen body, then attach a small patch of springs.
+    // Exact positions for the chosen body, then attach a single force-capped, damped patch grab.
     void hit.dessert.body.readPositions(hit.dessert.fresh).then(() => {
       if (g.cancelled || world.isDisposed) return;
       const d = g.dessert;
@@ -486,24 +514,13 @@ async function main(): Promise<void> {
       if (refined) g.vertex = refined.vertex;
       const v0 = g.vertex;
       g.anchor.set(P[v0 * 3], P[v0 * 3 + 1], P[v0 * 3 + 2]);
-      const patch: number[] = [];
-      const R = 0.017;
-      for (let k = 0; k < d.surfaceVerts.length; k++) {
-        const v = d.surfaceVerts[k];
-        const dx = P[v * 3] - g.anchor.x, dy = P[v * 3 + 1] - g.anchor.y, dz = P[v * 3 + 2] - g.anchor.z;
-        if (dx * dx + dy * dy + dz * dz <= R * R) patch.push(v);
-      }
-      if (patch.length === 0) patch.push(v0);
       const kTotal = Math.min(450, Math.max(16, d.mass * 380));
-      const kEach = kTotal / patch.length;
-      g.offsets = new Float32Array(patch.length * 3);
-      for (let i = 0; i < patch.length; i++) {
-        const v = patch[i];
-        g.offsets[i * 3] = P[v * 3] - g.anchor.x;
-        g.offsets[i * 3 + 1] = P[v * 3 + 1] - g.anchor.y;
-        g.offsets[i * 3 + 2] = P[v * 3 + 2] - g.anchor.z;
-        g.handles.push(d.body.grab(v, [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]], kEach));
-      }
+      g.handle = d.body.grab(v0, [g.anchor.x, g.anchor.y, g.anchor.z], {
+        stiffness: kTotal,
+        radius: 0.017,
+        maxForce: Math.max(8, d.mass * 120),
+        damping: Math.max(0.25, d.mass * 2.5),
+      });
       camera.getWorldDirection(camDir);
       g.plane.setFromNormalAndCoplanarPoint(camDir, g.anchor);
       g.ready = true;
@@ -514,7 +531,7 @@ async function main(): Promise<void> {
   }
 
   function updateGrabTarget(ev: PointerEvent): void {
-    if (!grab || !grab.ready) return;
+    if (!grab || !grab.ready || !grab.handle) return;
     setRayFromEvent(ev);
     if (!raycaster.ray.intersectPlane(grab.plane, dragPoint)) return;
     // keep the pull within a sensible radius, and allow pressing a little into the tray
@@ -523,18 +540,16 @@ async function main(): Promise<void> {
     if (tmpV.length() > maxPull) tmpV.setLength(maxPull);
     dragPoint.copy(grab.anchor).add(tmpV);
     dragPoint.y = Math.max(dragPoint.y, STAND.trayTop + 0.45 * Math.max(0, grab.anchor.y - STAND.trayTop));
-    for (let i = 0; i < grab.handles.length; i++) {
-      targetTuple[0] = dragPoint.x + grab.offsets[i * 3];
-      targetTuple[1] = dragPoint.y + grab.offsets[i * 3 + 1];
-      targetTuple[2] = dragPoint.z + grab.offsets[i * 3 + 2];
-      grab.handles[i].setTarget(targetTuple);
-    }
+    targetTuple[0] = dragPoint.x;
+    targetTuple[1] = dragPoint.y;
+    targetTuple[2] = dragPoint.z;
+    grab.handle.setTarget(targetTuple);
   }
 
   function endGrab(): void {
     if (!grab) return;
     grab.cancelled = true;
-    for (const h of grab.handles) h.release();
+    grab.handle?.release();
     if (canvas.hasPointerCapture(grab.pointerId)) canvas.releasePointerCapture(grab.pointerId);
     grab = null;
     controls.enabled = true;
@@ -584,7 +599,8 @@ async function main(): Promise<void> {
     for (const d of desserts) {
       d.body.setMaterial({
         youngModulus: d.baseMaterial.youngModulus * firmness,
-        dampingRate: (d.baseMaterial.dampingRate ?? 0.3) * wobble,
+        dampingRate: (d.baseMaterial.dampingRate ?? 0.12) * wobble,
+        strainDamping: (d.baseMaterial.strainDamping ?? 0.0012) * wobble,
       });
     }
   }
@@ -642,8 +658,11 @@ async function main(): Promise<void> {
     accumulator = 0;
     applyKinematics(0);
     syncVisualKinematics();
-    for (const d of desserts) d.body.reset();
-    cacheValid = false;
+    for (const d of desserts) {
+      d.body.reset();
+      d.cache.set(d.cage.positions);
+    }
+    cacheValid = true;
     pulseButton('replate-btn');
   }
 
@@ -683,12 +702,11 @@ async function main(): Promise<void> {
   // ── first frame: compile, then start the clock so the drop is seen ────────
   applyKinematics(0);
   syncVisualKinematics();
-  const syncEncoder = () => {
-    const enc = device.createCommandEncoder({ label: 'gelee-skin' });
-    for (const d of desserts) for (const b of d.bindings) b.update(enc);
-    device.queue.submit([enc.finish()]);
-  };
-  syncEncoder();
+  {
+    const initEnc = device.createCommandEncoder({ label: 'gelee-init-skin' });
+    for (const d of desserts) d.binding.update(initEnc);
+    device.queue.submit([initEnc.finish()]);
+  }
   await renderer.compileAsync(scene, camera);
   renderer.render(scene, camera);
   veil?.classList.add('gone');
@@ -711,19 +729,37 @@ async function main(): Promise<void> {
     const dt = Math.min(0.05, (now - prev) / 1000);
     prev = now;
 
+    let stepsToRun = 0;
     if (!paused) {
       accumulator += dt;
       let n = Math.floor(accumulator / FIXED_DT);
       if (n > MAX_SUBSTEPS) { n = MAX_SUBSTEPS; accumulator = 0; } else accumulator -= n * FIXED_DT;
-      for (let i = 0; i < n; i++) {
-        simClock += FIXED_DT;
-        if (!autoJoltDone && simClock > 1.25) { autoJoltDone = true; jolt(); }
-        applyKinematics(simClock);
-        world.step(1);
-      }
-      syncVisualKinematics();
+      stepsToRun = n;
     }
-    syncEncoder();
+
+    // Encode all substeps + all 4 visual mesh skinning syncs into ONE GPUCommandEncoder per frame!
+    const enc = device.createCommandEncoder({ label: 'gelee-frame' });
+    if (stepsToRun > 0) {
+      const tEnd = simClock + stepsToRun * FIXED_DT;
+      const triggersAutoJolt = !autoJoltDone && tEnd > 1.25;
+      const joltEnd = joltStart + JOLT_DURATION + FIXED_DT * 2;
+      const joltActive = triggersAutoJolt || (tEnd >= joltStart && simClock <= joltEnd);
+      if (!joltActive) {
+        // Stand is stationary: batch all substeps into a SINGLE GPU compute pass!
+        simClock = tEnd;
+        world.encodeStep(enc, stepsToRun);
+      } else {
+        for (let i = 0; i < stepsToRun; i++) {
+          simClock += FIXED_DT;
+          if (!autoJoltDone && simClock > 1.25) { autoJoltDone = true; jolt(); }
+          applyKinematics(simClock);
+          world.encodeStep(enc, 1);
+        }
+        syncVisualKinematics();
+      }
+    }
+    for (const d of desserts) d.binding.update(enc);
+    device.queue.submit([enc.finish()]);
 
     // gentle idle camera drift
     const idle = (now - lastInteraction) / 1000 > 5 && !grab;
@@ -733,7 +769,7 @@ async function main(): Promise<void> {
     renderer.render(scene, camera);
 
     frame++;
-    if (frame % 8 === 0) refreshCache();
+    refreshCache(frame % 8 === 0);
     if (frame % 45 === 0) pollDiagnostics();
     fpsFrames++;
     if (now - fpsTime > 500) {
@@ -759,16 +795,21 @@ async function main(): Promise<void> {
       tets: d.body.tetCount,
       visualVerts: d.visualVerts,
       exterior: d.exterior,
-      stencilExterior: d.stencilExterior,
-      exteriorSamples: d.exteriorSamples,
       cage: d.cageReport,
       mass: d.mass,
       surfaceVerts: d.surfaceVerts,
       tetrahedra: d.cage.tetrahedra,
       restPositions: d.cage.positions,
     })),
-    bindingModes: desserts.flatMap((d) => d.bindings.map((b) => b.mode)),
-    telemetry: () => ({ fps, pixelRatio, ...world.getStats(), skinVerts: desserts.reduce((s, d) => s + d.visualVerts, 0) }),
+    bindingModes: desserts.map((d) => d.binding.mode),
+    telemetry: () => ({
+      fps,
+      pixelRatio,
+      ...world.getStats(),
+      sleepingCount: desserts.filter((d) => d.body.isSleeping).length,
+      skinVerts: desserts.reduce((s, d) => s + d.visualVerts, 0),
+    }),
+    bodyTelemetry: () => world.readTelemetry(),
     jolt,
     replate,
     setPaused,
@@ -791,7 +832,10 @@ async function main(): Promise<void> {
   window.addEventListener('pagehide', () => {
     running = false;
     endGrab();
-    for (const d of desserts) for (const b of d.bindings) b.dispose();
+    for (const d of desserts) {
+      d.stream.dispose();
+      d.binding.dispose();
+    }
     controls.dispose();
     stage.dispose();
     world.dispose();

@@ -20,7 +20,7 @@ export type FormPart =
       readonly friction: number;
       readonly torso: boolean;
     }
-  | { readonly kind: 'box'; readonly label: string; readonly c: V3; readonly h: V3; readonly yaw: number; readonly friction: number; readonly torso: false };
+  | { readonly kind: 'cylinder'; readonly label: string; readonly c: V3; readonly r: number; readonly hh: number; readonly friction: number; readonly torso: false };
 
 /** Torso bottom (flat, wood-capped) height. */
 export const TORSO_BOTTOM = 0.805;
@@ -84,8 +84,7 @@ export const FORM_PARTS: readonly FormPart[] = [
   { kind: 'capsule', label: 'neck', a: [0, 1.33, -0.008], b: [0, 1.428, -0.008], r: 0.046, friction: 0, torso: false },
   { kind: 'capsule', label: 'stand-pole', a: [0, 0.14, 0], b: [0, 0.8, 0], r: 0.024, friction: 0.1, torso: false },
   { kind: 'sphere', label: 'stand-foot', c: [0, 0.005, 0], r: 0.128, friction: 0.6, torso: false },
-  { kind: 'box', label: 'turntable-a', c: [0, 0.03, 0], h: [0.372, 0.03, 0.372], yaw: 0, friction: 0.6, torso: false },
-  { kind: 'box', label: 'turntable-b', c: [0, 0.03, 0], h: [0.372, 0.03, 0.372], yaw: Math.PI / 4, friction: 0.6, torso: false },
+  { kind: 'cylinder', label: 'turntable', c: [0, TURNTABLE_TOP * 0.5, 0], r: TURNTABLE_RADIUS, hh: TURNTABLE_TOP * 0.5, friction: 0.6, torso: false },
 ];
 
 export function partDescriptor(p: FormPart): ColliderDescriptor {
@@ -94,12 +93,12 @@ export function partDescriptor(p: FormPart): ColliderDescriptor {
       return { type: 'sphere', center: [...p.c], radius: p.r, friction: p.friction, label: p.label };
     case 'capsule':
       return { type: 'capsule', a: [...p.a], b: [...p.b], radius: p.r, friction: p.friction, label: p.label };
-    case 'box':
+    case 'cylinder':
       return {
-        type: 'box',
+        type: 'cylinder',
         center: [...p.c],
-        halfExtents: [...p.h],
-        rotation: [0, Math.sin(p.yaw / 2), 0, Math.cos(p.yaw / 2)],
+        radius: p.r,
+        halfHeight: p.hh,
         friction: p.friction,
         label: p.label,
       };
@@ -120,7 +119,7 @@ export function partPose(p: FormPart, angle: number, outPos: [number, number, nu
   outPos[0] = lx * c + lz * s;
   outPos[1] = ly;
   outPos[2] = -lx * s + lz * c;
-  const yaw = angle + (p.kind === 'box' ? p.yaw : 0);
+  const yaw = angle;
   outRot[0] = 0;
   outRot[1] = Math.sin(yaw / 2);
   outRot[2] = 0;

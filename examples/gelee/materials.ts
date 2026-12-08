@@ -1,9 +1,9 @@
 /**
  * Gelée — TSL node materials for the desserts and the stage.
  *
- * Desserts are skinned on the GPU from coarse tet cages; their `normal` attribute stays at the rest
- * pose, so every dessert material rebuilds a smooth deformed normal from three embedded stencil
- * points (`skinS0..2`) in the vertex stage. Procedural detail reads the rest-pose `restPos`
+ * Desserts are skinned on the GPU from coarse tet cages via `ThreeBinding` (`syncNormals: true`),
+ * which writes both deformed positions and smooth deformed normals straight into the render
+ * geometry's `position` and `normal` attributes. Procedural detail reads the rest-pose `restPos`
  * attribute so it sticks to the material while the body squashes.
  */
 
@@ -13,7 +13,6 @@ import {
   attribute,
   clamp,
   color,
-  cross,
   float,
   length,
   mix,
@@ -26,21 +25,11 @@ import {
   positionWorld,
   sin,
   smoothstep,
-  transformNormalToView,
   uniform,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl';
-
-/** Smooth, deformed view-space normal reconstructed from the skinned stencil points. */
-export function skinnedNormalView() {
-  const s0 = attribute('skinS0', 'vec3');
-  const s1 = attribute('skinS1', 'vec3');
-  const s2 = attribute('skinS2', 'vec3');
-  const nLocal = normalize(cross(s1.sub(s0), s2.sub(s0)));
-  return normalize(transformNormalToView(nLocal).toVarying('vGeleeSkinNormal'));
-}
 
 export const restPos = () => attribute('restPos', 'vec3');
 
@@ -82,7 +71,6 @@ export function createLayeredJellyMaterial(opts: { center: THREE.Vector3; layerY
   const wrap = float(1).sub(abs(normalView.z)).pow(2);
   m.emissiveNode = mix(color(0xffd9b4).mul(wrap.mul(0.1).add(0.03)), color(0xff6480).mul(0.1), jelly)
     .add(vec3(1, 0.96, 0.95).mul(bubbles.mul(0.22)));
-  m.normalNode = skinnedNormalView();
   m.castShadowNode = vec4(mix(color(0x000000), color(0xd98c98), jelly.mul(0.55)), 1);
   return m;
 }
@@ -106,8 +94,7 @@ export function createSugaredGumdropMaterial(): THREE.MeshPhysicalNodeMaterial {
   m.attenuationColor = new THREE.Color(0xec8a3e);
   m.attenuationDistance = 0.04;
   m.roughnessNode = mix(float(0.34), float(0.08), sugar);
-  const n = skinnedNormalView();
-  m.normalNode = normalize(n.add(facet.mul(sugar).mul(1.6)));
+  m.normalNode = normalize(normalView.add(facet.mul(sugar).mul(1.6)));
   m.specularIntensity = 1.0;
   m.emissiveNode = color(0xff9142).mul(0.035);
   m.castShadowNode = vec4(color(0x6a3010), 1);
@@ -129,7 +116,6 @@ export function createMarshmallowMaterial(): THREE.MeshPhysicalNodeMaterial {
   m.sheenRoughness = 0.7;
   m.specularIntensity = 0.35;
   m.emissiveNode = color(0xffdcd0).mul(0.025);
-  m.normalNode = skinnedNormalView();
   return m;
 }
 
@@ -156,9 +142,8 @@ export function createMirrorGlazeMaterial(opts: { center: THREE.Vector3; biscuit
   m.clearcoatRoughness = 0.02;
   m.ior = 1.5;
   m.specularIntensityNode = float(0.5).mul(float(1).sub(leaf)).add(leaf);
-  const n = skinnedNormalView();
   const crinkle = mx_noise_float(rp.mul(900)).mul(leaf).mul(0.35);
-  m.normalNode = normalize(n.add(vec3(crinkle, crinkle.mul(0.5), crinkle.negate())));
+  m.normalNode = normalize(normalView.add(vec3(crinkle, crinkle.mul(0.5), crinkle.negate())));
   return m;
 }
 

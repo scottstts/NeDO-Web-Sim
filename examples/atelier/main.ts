@@ -5,7 +5,7 @@
  * - a short-sleeved shirt cut as a front and a back piece with grown-on sleeves. The render mesh
  *   keeps the two pieces as separate UV islands; `weldSurfaceMesh()` welds the side, sleeve and
  *   shoulder seams into one simulation mesh and `renderToSim` drives the islands on the GPU;
- * Colliders: analytic dress form (spheres + capsules + boxes) rotated kinematically per substep.
+ * Colliders: analytic dress form (spheres + capsules + exact turntable cylinder) rotated kinematically per substep.
  *
  * Seams are welded, not held by `addStitch()`: measured in this solver, cloth joined by live
  * stitches never comes to rest (5–17 stitches at the default 1000 N/m keep two panels churning
@@ -17,6 +17,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   ClothPresets,
   createWorld,
+  type BodyReadbackStream,
   type ClothBody,
   type Collider,
   type GrabHandle,
@@ -39,22 +40,19 @@ const MAX_SUBSTEPS = 5;
 const DEFAULT_FABRIC: FabricId = 'cotton';
 const TURN_MAX = 0.6; // rad/s at 100 %
 
+/** Subtle rotation-invariant Rayleigh strain-rate damping (seconds) tuned per weave. */
+const FABRIC_STRAIN_DAMPING: Record<FabricId, number> = {
+  silk: 0.0004,
+  cotton: 0.001,
+  denim: 0.0018,
+  canvas: 0.0022,
+};
+
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 function smoothstep(e0: number, e1: number, x: number): number {
   const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
   return t * t * (3 - 2 * t);
-}
-
-function buildAdjacency(triangles: Uint32Array, vertexCount: number): number[][] {
-  const adj: Set<number>[] = Array.from({ length: vertexCount }, () => new Set<number>());
-  for (let f = 0; f < triangles.length; f += 3) {
-    const a = triangles[f], b = triangles[f + 1], c = triangles[f + 2];
-    adj[a].add(b).add(c);
-    adj[b].add(a).add(c);
-    adj[c].add(a).add(b);
-  }
-  return adj.map((s) => [...s]);
 }
 
 function showPanelMessage(text: string): void {
@@ -101,8 +99,9 @@ async function main(): Promise<void> {
   const studio = buildStudio(scene, [textures.silk.print, textures.denim.print, textures.cotton.print]);
 
   // ── Physics world ──
+  const device = getWebGPUDevice(renderer);
   const world: World = await createWorld({
-    device: getWebGPUDevice(renderer),
+    device: device ?? undefined,
     precision: 'auto',
     fixedDt: FIXED_DT,
     solverIterations: 5,
@@ -117,6 +116,7 @@ async function main(): Promise<void> {
       bodyContactStiffness: 1500,
     },
   });
+  await world.warmPipelines(['cloth', 'selfContact', 'skinning', 'telemetry']);
 
   world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8, label: 'floor' });
   const formColliders: Collider[] = FORM_PARTS.map((p) => world.addCollider(partDescriptor(p)));
@@ -125,7 +125,11 @@ async function main(): Promise<void> {
   const shirt: ClothBody = world.addCloth({
     positions: shirtMesh.simPositions,
     triangles: shirtMesh.simTriangles,
-    material: { ...ClothPresets[DEFAULT_FABRIC] },
+    material: {
+      ...ClothPresets[DEFAULT_FABRIC],
+      strainDamping: FABRIC_STRAIN_DAMPING[DEFAULT_FABRIC],
+      contactRadius: 0.004,
+    },
     solverGroup: 0,
     label: 'shirt',
   });
@@ -189,9 +193,10 @@ async function main(): Promise<void> {
 
   // ── Simulation state ──
   const bodies: ClothBody[] = [shirt];
-  const adjacency = [buildAdjacency(shirtMesh.simTriangles, shirt.vertexCount)];
   const areas = [shirtMesh.vertexArea];
   const restPos = [shirtMesh.simPositions];
+  const windBuffers = bodies.map((b) => new Float32Array(b.vertexCount * 3));
+  const readbackStreams: BodyReadbackStream[] = bodies.map((b) => b.createReadbackStream());
   const snapshots = bodies.map((b) => new Float32Array(b.vertexCount * 3));
   snapshots.forEach((s, i) => s.set(restPos[i]));
   const pickBuffers = bodies.map((b) => new Float32Array(b.vertexCount * 3));
@@ -218,8 +223,7 @@ async function main(): Promise<void> {
     }
   }
 
-  // Wind: area-weighted pressure (N/m²) so light silk flutters more than heavy canvas.
-  const force: [number, number, number] = [0, 0, 0];
+  // Wind: area-weighted pressure (N/m²) uploaded in one bulk setExternalForces() call per body.
   function updateWind(t: number): void {
     const gustT = t - gustStart;
     const gust = gustT >= 0 && gustT < 1.6 ? gustStrength * (gustT / 0.22) * Math.exp(1 - gustT / 0.22) : 0;
@@ -241,18 +245,18 @@ async function main(): Promise<void> {
       const b = bodies[bi];
       const area = areas[bi];
       const rp = restPos[bi];
-      b.clearForces();
+      const wf = windBuffers[bi];
       for (let i = 0; i < b.vertexCount; i++) {
         const x = rp[i * 3], z = rp[i * 3 + 2];
         const turb = 0.5 + 0.5 * Math.sin(1.9 * t + 11 * x + 6 * z) * Math.sin(0.83 * t - 7 * z + 3 * x);
         const pBase = base * (0.35 + 0.9 * turb);
         const pG = gust * (0.7 + 0.3 * Math.sin(14 * x + 9 * z + 6 * t));
         const a = area[i];
-        force[0] = a * (pBase * wx + pG * gustDir.x);
-        force[1] = a * (pBase * 0.12 + pG * 0.25);
-        force[2] = a * (pBase * wz + pG * gustDir.z);
-        b.applyForce(force, i);
+        wf[i * 3] = a * (pBase * wx + pG * gustDir.x);
+        wf[i * 3 + 1] = a * (pBase * 0.12 + pG * 0.25);
+        wf[i * 3 + 2] = a * (pBase * wz + pG * gustDir.z);
       }
+      b.setExternalForces(wf);
     }
   }
 
@@ -289,8 +293,7 @@ async function main(): Promise<void> {
     pending: boolean;
     released: boolean;
     body: number;
-    handles: GrabHandle[];
-    offsets: Float32Array;
+    handle: GrabHandle | null;
     target: [number, number, number];
   }
   let grab: GrabState | null = null;
@@ -347,8 +350,7 @@ async function main(): Promise<void> {
       pending: true,
       released: false,
       body: -1,
-      handles: [],
-      offsets: new Float32Array(0),
+      handle: null,
       target: [0, 0, 0],
     };
     grab = state;
@@ -361,16 +363,14 @@ async function main(): Promise<void> {
         const hit = pick(sets) ?? quick;
         const p = sets[hit.body];
         const body = bodies[hit.body];
-        const ring = [hit.vertex, ...adjacency[hit.body][hit.vertex]];
         const cx = p[hit.vertex * 3], cy = p[hit.vertex * 3 + 1], cz = p[hit.vertex * 3 + 2];
-        state.offsets = new Float32Array(ring.length * 3);
         state.target = [cx, cy, cz];
-        ring.forEach((v, k) => {
-          const ox = p[v * 3] - cx, oy = p[v * 3 + 1] - cy, oz = p[v * 3 + 2] - cz;
-          state.offsets[k * 3] = ox;
-          state.offsets[k * 3 + 1] = oy;
-          state.offsets[k * 3 + 2] = oz;
-          state.handles.push(body.grab(v, [cx + ox, cy + oy, cz + oz], k === 0 ? 90 : 35));
+        // Single weighted, force-capped, damped patch grab (distributes pull across local fabric neighbors).
+        state.handle = body.grab(hit.vertex, state.target, {
+          stiffness: 200,
+          radius: 0.045,
+          maxForce: 18,
+          damping: 0.5,
         });
         camera.getWorldDirection(tmpV);
         dragPlane.setFromNormalAndCoplanarPoint(tmpV, hitPoint.set(cx, cy, cz));
@@ -390,23 +390,20 @@ async function main(): Promise<void> {
   function onPointerMove(e: PointerEvent): void {
     lastPointer.x = e.clientX;
     lastPointer.y = e.clientY;
-    if (!grab || grab.pending || e.pointerId !== grab.pointerId) return;
+    if (!grab || grab.pending || !grab.handle || e.pointerId !== grab.pointerId) return;
     setRay(e.clientX, e.clientY);
     if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
     // Keep the dragged patch above the floor.
-    hitPoint.y = Math.max(0.02, hitPoint.y);
-    for (let k = 0; k < grab.handles.length; k++) {
-      targetTuple[0] = hitPoint.x + grab.offsets[k * 3];
-      targetTuple[1] = hitPoint.y + grab.offsets[k * 3 + 1];
-      targetTuple[2] = hitPoint.z + grab.offsets[k * 3 + 2];
-      grab.handles[k].setTarget(targetTuple);
-    }
+    targetTuple[0] = hitPoint.x;
+    targetTuple[1] = Math.max(0.02, hitPoint.y);
+    targetTuple[2] = hitPoint.z;
+    grab.handle.setTarget(targetTuple);
   }
 
   function releaseGrab(): void {
     if (!grab) return;
     grab.released = true;
-    for (const h of grab.handles) h.release();
+    grab.handle?.release();
     if (canvas.hasPointerCapture(grab.pointerId)) canvas.releasePointerCapture(grab.pointerId);
     grab = null;
     controls.enabled = true;
@@ -469,7 +466,11 @@ async function main(): Promise<void> {
     if (busy || id === fabric) return;
     busy = true;
     try {
-      shirt.setMaterial({ ...ClothPresets[id] });
+      shirt.setMaterial({
+        ...ClothPresets[id],
+        strainDamping: FABRIC_STRAIN_DAMPING[id],
+        contactRadius: 0.004,
+      });
       shirtMat.apply(id);
       fabric = id;
       refreshSwatches();
@@ -531,6 +532,7 @@ async function main(): Promise<void> {
     disposed = true;
     renderer.setAnimationLoop(null);
     releaseGrab();
+    for (const s of readbackStreams) s.dispose();
     for (const b of bindings) b.dispose();
     world.dispose();
     controls.dispose();
@@ -548,7 +550,6 @@ async function main(): Promise<void> {
   let fpsFrames = 0;
   let fpsT0 = prev;
   let fps = 0;
-  let snapshotInFlight = false;
   let lastSnapshot = 0;
   let breathPrevX = 0;
   let breathPrevY = 0;
@@ -560,6 +561,7 @@ async function main(): Promise<void> {
     prev = now;
 
     if (sceneTime >= freezeAtGlobal()) paused = true;
+    let stepsToRun = 0;
     if (!paused && !busy) {
       acc += dt;
       let n = Math.floor(acc / FIXED_DT);
@@ -569,20 +571,43 @@ async function main(): Promise<void> {
       } else {
         acc -= n * FIXED_DT;
       }
-      if (n > 0) {
-        const tEnd = sceneTime + n * FIXED_DT;
+      stepsToRun = n;
+    }
+
+    if (device) {
+      // Encode all substeps + visual mesh sync into ONE GPUCommandEncoder and 1 queue.submit() per frame.
+      const enc = device.createCommandEncoder({ label: 'atelier-frame' });
+      if (stepsToRun > 0) {
+        const tEnd = sceneTime + stepsToRun * FIXED_DT;
         updateWind(tEnd);
-        for (let s = 0; s < n; s++) {
+        if (Math.abs(turnSpeed) < 1e-6) {
+          sceneTime = tEnd;
+          world.encodeStep(enc, stepsToRun);
+        } else {
+          for (let s = 0; s < stepsToRun; s++) {
+            sceneTime += FIXED_DT;
+            turnAngle += turnSpeed * FIXED_DT;
+            poseColliders(turnAngle);
+            world.encodeStep(enc, 1);
+          }
+        }
+      }
+      for (const b of bindings) b.update(enc);
+      device.queue.submit([enc.finish()]);
+    } else {
+      if (stepsToRun > 0) {
+        const tEnd = sceneTime + stepsToRun * FIXED_DT;
+        updateWind(tEnd);
+        for (let s = 0; s < stepsToRun; s++) {
           sceneTime += FIXED_DT;
           turnAngle += turnSpeed * FIXED_DT;
           poseColliders(turnAngle);
           world.step(1);
         }
       }
+      for (const b of bindings) b.update();
     }
     studio.turntable.rotation.y = turnAngle;
-
-    for (const b of bindings) b.update();
 
     updateIntroCam();
     // Idle camera breathing (applied as deltas so OrbitControls keeps ownership).
@@ -598,17 +623,15 @@ async function main(): Promise<void> {
 
     renderer.render(scene, camera);
 
-    // Cached positions for synchronous grab gating (refreshed ~3x per second).
-    if (!snapshotInFlight && !busy && now - lastSnapshot > 330) {
-      snapshotInFlight = true;
+    // Non-blocking triple-buffered pick snapshots via body.createReadbackStream() (~3x/s).
+    for (let i = 0; i < readbackStreams.length; i++) {
+      readbackStreams[i].consumeLatest(snapshots[i]);
+    }
+    if (!busy && now - lastSnapshot > 330) {
       lastSnapshot = now;
-      void Promise.all(bodies.map((b, i) => b.readPositions(snapshots[i])))
-        .catch((err: unknown) => {
-          if (!disposed) console.error('Snapshot readback failed', err); // teardown aborts in-flight maps
-        })
-        .finally(() => {
-          snapshotInFlight = false;
-        });
+      for (let i = 0; i < readbackStreams.length; i++) {
+        readbackStreams[i].scheduleReadback();
+      }
     }
     if (!diagInFlight && now - lastDiag > 500) {
       diagInFlight = true;
@@ -695,6 +718,7 @@ async function main(): Promise<void> {
     },
     setFabric,
     resetScene,
+    telemetry: () => world.readTelemetry(),
   };
 }
 
