@@ -897,4 +897,403 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       expect(r.msPerSubstep, `${r.scene} msPerSubstep`).toBeGreaterThan(0);
     }
   });
+
+  test('measures realistic downstream multi-instance and render-contention workloads', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const report = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE, THREE_GPU } = window.__nedoHarness;
+      const caps = await Nedo.probeCapabilities();
+      const prec: 'fp32' | 'f16' = caps.shaderF16 ? 'f16' : 'fp32';
+
+      interface DownstreamRow {
+        scene: string;
+        precision: string;
+        bodies: number;
+        colliders: number;
+        verts: number;
+        msPerSubstep: number;
+        effectiveFps60Hz: number;
+        activeVt: number;
+        activeEe: number;
+        invertedTets: number;
+        nanDetected: boolean;
+      }
+      const rows: DownstreamRow[] = [];
+
+      // 1. Crowded Level: 24 independent deformable bodies (12 soft bodies + 12 cloths, 24 solver groups)
+      //    spread across a 24m x 24m level — all awake
+      {
+        const w = await Nedo.createWorld({
+          precision: prec,
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: true, selfContact: true, refreshMode: 'substep', queryRadius: 0.015 },
+        });
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        for (let i = 0; i < 12; i++) {
+          const cx = ((i % 4) - 1.5) * 4.0;
+          const cz = (Math.floor(i / 4) - 1) * 4.0;
+          const box = Nedo.createTetBox({ size: [0.18, 0.18, 0.18], cells: [3, 3, 3], center: [cx, 0.25, cz] });
+          w.addSoftBody({
+            positions: box.positions,
+            tetrahedra: box.tetrahedra,
+            selfContact: false,
+            material: Nedo.SoftBodyPresets.jelly,
+          });
+        }
+        for (let i = 0; i < 12; i++) {
+          const cx = ((i % 4) - 1.5) * 4.0 + 2.0;
+          const cz = (Math.floor(i / 4) - 1) * 4.0 + 2.0;
+          const g = Nedo.createClothGrid({ width: 0.5, height: 0.5, segmentsX: 12, segmentsY: 12, center: [cx, 0.8, cz] });
+          w.addCloth({
+            positions: g.positions,
+            triangles: g.triangles,
+            pinnedVertices: [0, 12],
+            selfContact: false,
+            material: Nedo.ClothPresets.cotton,
+          });
+        }
+        w.step(10);
+        await w.device!.queue.onSubmittedWorkDone();
+        const t0 = performance.now();
+        for (let f = 0; f < 10; f++) w.step(5);
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+        const diag = await w.readDiagnostics();
+        rows.push({
+          scene: 'Crowded Level (24 bodies, 24 groups, all awake)',
+          precision: prec,
+          bodies: diag.bodyCount,
+          colliders: diag.colliderCount,
+          verts: diag.vertexCount,
+          msPerSubstep: Number((totalMs / 50).toFixed(3)),
+          effectiveFps60Hz: Number((1000 / ((totalMs / 50) * 5)).toFixed(1)),
+          activeVt: diag.activeVtPairs,
+          activeEe: diag.activeEePairs,
+          invertedTets: diag.invertedTetCount,
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      }
+
+      // 2. Crowded Level with Mixed Sleep: 24 bodies where 20 are settled/idle & 4 are actively disturbed
+      {
+        const w = await Nedo.createWorld({
+          precision: prec,
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: true, selfContact: true, refreshMode: 'substep', queryRadius: 0.015 },
+          sleeping: { enabled: true, speedThreshold: 0.05, quietTime: 0.08 },
+        });
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        const bodies = [];
+        for (let i = 0; i < 12; i++) {
+          const cx = ((i % 4) - 1.5) * 4.0;
+          const cz = (Math.floor(i / 4) - 1) * 4.0;
+          // Rest on floor so idle bodies quickly sleep
+          const box = Nedo.createTetBox({ size: [0.18, 0.18, 0.18], cells: [3, 3, 3], center: [cx, 0.092, cz] });
+          bodies.push(
+            w.addSoftBody({
+              positions: box.positions,
+              tetrahedra: box.tetrahedra,
+              selfContact: false,
+              material: { ...Nedo.SoftBodyPresets.firmGel, dampingRate: 3.0, strainDamping: 0.005 },
+            }),
+          );
+        }
+        for (let i = 0; i < 12; i++) {
+          const cx = ((i % 4) - 1.5) * 4.0 + 2.0;
+          const cz = (Math.floor(i / 4) - 1) * 4.0 + 2.0;
+          const g = Nedo.createClothGrid({ width: 0.5, height: 0.5, segmentsX: 12, segmentsY: 12, center: [cx, 0.005, cz] });
+          bodies.push(
+            w.addCloth({
+              positions: g.positions,
+              triangles: g.triangles,
+              selfContact: false,
+              material: { ...Nedo.ClothPresets.cotton, dampingRate: 3.0 },
+            }),
+          );
+        }
+        // Let the 20 settled bodies fall asleep while keeping 4 awake via impulse
+        for (let k = 0; k < 15; k++) {
+          bodies[0].applyImpulse([0.05, 0.08, 0]);
+          bodies[1].applyImpulse([-0.05, 0.08, 0]);
+          bodies[12].applyImpulse([0.02, 0.04, 0]);
+          bodies[13].applyImpulse([-0.02, 0.04, 0]);
+          w.step(10);
+          await w.device!.queue.onSubmittedWorkDone();
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        const t0 = performance.now();
+        for (let f = 0; f < 10; f++) {
+          bodies[0].applyImpulse([0.02, 0.03, 0]);
+          bodies[1].applyImpulse([-0.02, 0.03, 0]);
+          bodies[12].applyImpulse([0.01, 0.02, 0]);
+          bodies[13].applyImpulse([-0.01, 0.02, 0]);
+          w.step(5);
+        }
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+        const diag = await w.readDiagnostics();
+        rows.push({
+          scene: 'Crowded Level (24 bodies: 4 active + 20 sleeping)',
+          precision: prec,
+          bodies: diag.bodyCount,
+          colliders: diag.colliderCount,
+          verts: diag.vertexCount,
+          msPerSubstep: Number((totalMs / 50).toFixed(3)),
+          effectiveFps60Hz: Number((1000 / ((totalMs / 50) * 5)).toFixed(1)),
+          activeVt: diag.activeVtPairs,
+          activeEe: diag.activeEePairs,
+          invertedTets: diag.invertedTetCount,
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      }
+
+      // 3. Multi-Character Cloth: 8 characters x 12 limb capsule colliders (96 capsules + floor) + 8 capes
+      {
+        const w = await Nedo.createWorld({
+          precision: prec,
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: true, selfContact: true, refreshMode: 'substep', queryRadius: 0.015 },
+        });
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        for (let c = 0; c < 8; c++) {
+          const cx = ((c % 4) - 1.5) * 3.5;
+          const cz = (Math.floor(c / 4) - 0.5) * 3.5;
+          // 12 character body/limb capsules around (cx, cz)
+          for (let l = 0; l < 12; l++) {
+            const ox = ((l % 3) - 1) * 0.14;
+            const oy = 0.25 + Math.floor(l / 3) * 0.32;
+            const oz = (l % 2) * 0.06;
+            w.addCollider({
+              type: 'capsule',
+              a: [cx + ox, oy, cz + oz],
+              b: [cx + ox, oy + 0.22, cz + oz],
+              radius: 0.07,
+            });
+          }
+          // Cape behind character (~441 verts each => 3,528 total verts)
+          const cape = Nedo.createClothGrid({
+            width: 0.6,
+            height: 0.8,
+            segmentsX: 20,
+            segmentsY: 20,
+            center: [cx, 1.1, cz - 0.22],
+          });
+          const pinned: number[] = [];
+          for (let ix = 0; ix <= 20; ix++) pinned.push(ix);
+          w.addCloth({
+            positions: cape.positions,
+            triangles: cape.triangles,
+            pinnedVertices: pinned,
+            material: Nedo.ClothPresets.cotton,
+          });
+        }
+        w.step(10);
+        await w.device!.queue.onSubmittedWorkDone();
+        const t0 = performance.now();
+        for (let f = 0; f < 10; f++) w.step(5);
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+        const diag = await w.readDiagnostics();
+        rows.push({
+          scene: 'Multi-Character Cloth (8 capes, 97 colliders)',
+          precision: prec,
+          bodies: diag.bodyCount,
+          colliders: diag.colliderCount,
+          verts: diag.vertexCount,
+          msPerSubstep: Number((totalMs / 50).toFixed(3)),
+          effectiveFps60Hz: Number((1000 / ((totalMs / 50) * 5)).toFixed(1)),
+          activeVt: diag.activeVtPairs,
+          activeEe: diag.activeEePairs,
+          invertedTets: diag.invertedTetCount,
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      }
+
+      // 4. Mixed-Scale World: 1 large coarse curtain (0.25m tris) + 8 fine soft bodies (0.04m tets)
+      {
+        const w = await Nedo.createWorld({
+          precision: prec,
+          fixedDt: 1 / 300,
+          solverIterations: 5,
+          contact: { dat: true, selfContact: true, refreshMode: 'substep', queryRadius: 0.015 },
+        });
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        const curtain = Nedo.createClothGrid({
+          width: 3.0,
+          height: 2.5,
+          segmentsX: 10,
+          segmentsY: 10,
+          center: [-4.0, 2.0, 0],
+        });
+        const topPins: number[] = [];
+        for (let ix = 0; ix <= 10; ix++) topPins.push(ix);
+        w.addCloth({
+          positions: curtain.positions,
+          triangles: curtain.triangles,
+          pinnedVertices: topPins,
+          material: Nedo.ClothPresets.canvas,
+        });
+        for (let i = 0; i < 8; i++) {
+          const sx = (i % 4) * 0.6;
+          const sz = Math.floor(i / 4) * 0.6;
+          const s = Nedo.createTetBox({ size: [0.16, 0.16, 0.16], cells: [4, 4, 4], center: [sx, 0.25, sz] });
+          w.addSoftBody({
+            positions: s.positions,
+            tetrahedra: s.tetrahedra,
+            material: Nedo.SoftBodyPresets.jelly,
+          });
+        }
+        w.step(10);
+        await w.device!.queue.onSubmittedWorkDone();
+        const t0 = performance.now();
+        for (let f = 0; f < 10; f++) w.step(5);
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+        const diag = await w.readDiagnostics();
+        rows.push({
+          scene: 'Mixed-Scale World (1 coarse curtain + 8 fine soft bodies)',
+          precision: prec,
+          bodies: diag.bodyCount,
+          colliders: diag.colliderCount,
+          verts: diag.vertexCount,
+          msPerSubstep: Number((totalMs / 50).toFixed(3)),
+          effectiveFps60Hz: Number((1000 / ((totalMs / 50) * 5)).toFixed(1)),
+          activeVt: diag.activeVtPairs,
+          activeEe: diag.activeEePairs,
+          invertedTets: diag.invertedTetCount,
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      }
+
+      // 5. Render + Sim Contention: 12 embedded soft bodies + 4 cloths on Three.js WebGPURenderer (PBR + shadows)
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      canvas.width = 1280;
+      canvas.height = 800;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      renderer.setSize(1280, 800, false);
+      renderer.shadowMap.enabled = true;
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(45, 1280 / 800, 0.1, 100);
+      camera.position.set(0, 2.5, 5.5);
+      camera.lookAt(0, 0.5, 0);
+      const dirLight = new THREE.DirectionalLight(0xffffff, 2.5);
+      dirLight.position.set(4, 8, 4);
+      dirLight.castShadow = true;
+      scene.add(dirLight, new THREE.AmbientLight(0xffffff, 0.4));
+
+      const wRen = await Nedo.createWorld({
+        device: dev,
+        precision: prec,
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: { dat: true, selfContact: true, refreshMode: 'substep', queryRadius: 0.015 },
+      });
+      await wRen.warmPipelines(['tet', 'cloth', 'selfContact', 'skinning']);
+      wRen.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+      const bindings: ReturnType<typeof NedoThree.createThreeBinding>[] = [];
+      const softMat = new THREE.MeshStandardMaterial({ color: 0x34d399, roughness: 0.25 });
+      const clothMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.6, side: THREE.DoubleSide });
+
+      for (let i = 0; i < 12; i++) {
+        const cx = ((i % 4) - 1.5) * 1.1;
+        const cz = (Math.floor(i / 4) - 1) * 1.1;
+        const cage = Nedo.createTetSphere({ radius: 0.14, resolution: 4, center: [cx, 0.35, cz] });
+        const body = wRen.addSoftBody({
+          positions: cage.positions,
+          tetrahedra: cage.tetrahedra,
+          selfContact: false,
+          material: Nedo.SoftBodyPresets.jelly,
+        });
+        const visGeom = new THREE.SphereGeometry(0.135, 32, 24);
+        visGeom.translate(cx, 0.35, cz);
+        const emb = Nedo.computeBarycentricEmbedding(
+          new Float32Array(visGeom.getAttribute('position').array),
+          cage.positions,
+          cage.tetrahedra,
+        );
+        const mesh = new THREE.Mesh(visGeom, softMat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        scene.add(mesh);
+        bindings.push(NedoThree.createThreeBinding({ renderer, world: wRen, body, mesh, embedding: emb, normalMode: 'cofactor' }));
+      }
+      for (let i = 0; i < 4; i++) {
+        const cx = (i - 1.5) * 1.2;
+        const g = Nedo.createClothGrid({ width: 0.55, height: 0.55, segmentsX: 16, segmentsY: 16, center: [cx, 0.9, -1.8] });
+        const body = wRen.addCloth({
+          positions: g.positions,
+          triangles: g.triangles,
+          pinnedVertices: [0, 16],
+          material: Nedo.ClothPresets.cotton,
+        });
+        const mesh = new THREE.Mesh(NedoThree.createGeometryFromCloth(g.positions, g.triangles, g.uvs), clothMat);
+        mesh.castShadow = true;
+        scene.add(mesh);
+        bindings.push(NedoThree.createThreeBinding({ renderer, world: wRen, body, mesh }));
+      }
+
+      // Warmup 5 rendered frames
+      for (let f = 0; f < 5; f++) {
+        wRen.step(5);
+        for (const b of bindings) b.update();
+        renderer.render(scene, camera);
+      }
+      await dev.queue.onSubmittedWorkDone();
+
+      const frameTimes: number[] = [];
+      for (let f = 0; f < 20; f++) {
+        const tf0 = performance.now();
+        wRen.step(5);
+        for (const b of bindings) b.update();
+        renderer.render(scene, camera);
+        await dev.queue.onSubmittedWorkDone();
+        frameTimes.push(performance.now() - tf0);
+      }
+      frameTimes.sort((a, b) => a - b);
+      const renderP50 = frameTimes[Math.floor(frameTimes.length * 0.5)];
+      const renderP95 = frameTimes[Math.floor(frameTimes.length * 0.95)];
+      const renStats = wRen.getStats();
+
+      for (const b of bindings) b.dispose();
+      wRen.dispose();
+      renderer.dispose();
+
+      return {
+        adapter: caps.adapterInfo,
+        precision: prec,
+        rows,
+        renderContention: {
+          bodies: renStats.bodyCount,
+          simVerts: renStats.vertexCount,
+          bindings: bindings.length,
+          frameP50Ms: Number(renderP50.toFixed(2)),
+          frameP95Ms: Number(renderP95.toFixed(2)),
+        },
+      };
+    });
+
+    console.log('\n=== NEDO-WEB-SIM REALISTIC DOWNSTREAM BENCHMARKS ===');
+    console.log(JSON.stringify(report, null, 2));
+
+    for (const r of report.rows) {
+      expect(r.nanDetected, `${r.scene} nanDetected`).toBe(false);
+      expect(r.invertedTets, `${r.scene} invertedTets`).toBe(0);
+      expect(r.msPerSubstep, `${r.scene} msPerSubstep`).toBeGreaterThan(0);
+    }
+    expect(report.renderContention.frameP50Ms).toBeGreaterThan(0);
+  });
 });

@@ -6,6 +6,25 @@ The project is engineered autonomously with strict correctness, numerical verifi
 
 ---
 
+## Design Philosophy & Downstream Reality
+
+`nedo-web-sim` is a **general-purpose real-time physics engine library** built to run inside real downstream applications (interactive Three.js scenes, web games, product configurators, robotics/avatar experiences) — not a narrow benchmark harness for isolated hero demos.
+
+1. **Optimize for Real Downstream Workloads, Never Overfit to Synthetic Hero Cases**
+   - Avoid architectural shortcuts that only hold for compact tabletop scenes (1–4 bodies, `<= 8` solver groups, small collider counts, static topology, physics owning 100% of the GPU).
+   - Design data structures, broadphases, reductions, and lifecycles to scale smoothly across **many simultaneous heterogeneous instances** (cloths, soft bodies, rigid bodies), **spatial separation**, **mixed active/sleeping/distant states**, **dynamic enable/disable/pooling**, and **shared GPU frame budgets alongside heavy 3D rendering**.
+   - Avoid brittle magic thresholds (`numGroups <= 8`, all-or-nothing world sleep, single global hash cell size poisoned by one large triangle, or brute-force $O(V \times C)$ loops) when a clean, general GPU primitive removes the cliff for all inputs.
+
+2. **Upstream Provenance as a Stable Frame of Reference, Not a Straitjacket**
+   - Upstream `zhojyu/nedo` and `newton-physics/newton-neural#8` define the mathematical formulation, pretrained model contracts, and numerical parity oracle — they are our stable anchor for physical correctness.
+   - Where downstream web/game realities demand architectural extensions (multi-body broadphase/culling, per-body active masking & sleep, aligned group packing, rebuild-free body pooling, render-aware export & Three.js sync batching, simulation LOD/budgeting), build them cleanly on top of the exact solver contract: optimizations must either remain numerically faithful to the reference or be explicitly opt-in.
+
+3. **Test-First Engineering (TDD) Grounded in Real Contracts**
+   - For new capabilities, scaling fixes, and architectural upgrades, write the failing behavioral tests and realistic benchmarks **before** implementing the feature or kernel changes.
+   - Tests and benchmarks must reflect real downstream usage patterns (multi-instance scenes, mixed active/sleeping bodies, many local colliders, mixed-scale meshes, render+sim GPU contention) alongside unit/parity invariants, keeping implementation focused on outcomes that matter rather than speculative micro-tweaks.
+
+---
+
 ## 1. Core Engineering Invariants
 
 1. **Zero Fabrication / Honest Engineering**
