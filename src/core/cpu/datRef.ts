@@ -686,6 +686,7 @@ export function datProjectCpu(
   budgetRadius: number,
   colliderClip?: (vid: number, cx: number, cy: number, cz: number, dx: number, dy: number, dz: number) => number,
   tetGuard?: CpuTetDatGuard | null,
+  surfaceColliderClip?: (fractions: Float32Array, current: Float32Array, disp: Float32Array) => void,
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -701,6 +702,10 @@ export function datProjectCpu(
       tMin = colliderClip(i, current[o], current[o + 1], current[o + 2], dx, dy, dz);
     }
     fractions[i] = tMin;
+  }
+
+  if (surfaceColliderClip) {
+    surfaceColliderClip(fractions, current, disp);
   }
 
   if (tetGuard && tetGuard.tets.length > 0) {

@@ -1,7 +1,7 @@
 // GPU per-body AABB reduction (1 workgroup of 128 threads per body).
-// Computes tight world AABB covering posMass (and posMass + velCurr * dt for active bodies)
-// and packs live body state flags + collisionFilter into bodyAabbs[b*2+0..1].w.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// Computes tight world AABB covering posMass (plus posMass + velCurr * dt and driven pinTargets
+// for active bodies) and packs live body state flags + collisionFilter into bodyAabbs[b*2+0..1].w.
+// Storage buffers: 7 (<= 8 WebGPU baseline limit).
 
 struct BroadphaseParams {
   numBodies: u32,
@@ -25,6 +25,7 @@ const META_ALLOW_SELF: u32 = 4u;
 @group(0) @binding(4) var<storage, read> candPin: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> bodyAabbs: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> refreshFlag: array<u32>; // [1]=anyNeedsHash reset each substep
+@group(0) @binding(7) var<storage, read> pinTargets: array<vec4<f32>>;
 
 var<workgroup> smMin: array<vec3<f32>, 128>;
 var<workgroup> smMax: array<vec3<f32>, 128>;
@@ -56,7 +57,8 @@ fn reduce_body_aabbs(
         lo = min(lo, p);
         hi = max(hi, p);
         if (!isInactive) {
-          let pNext = p + velCurr[gv].xyz * dt;
+          let vFlags = bitcast<u32>(candPin[gv].w);
+          let pNext = select(p + velCurr[gv].xyz * dt, pinTargets[gv].xyz, (vFlags & 1u) != 0u);
           lo = min(lo, pNext);
           hi = max(hi, pNext);
         }

@@ -242,9 +242,11 @@ export interface ContactOptions {
   bodyContactStiffness?: number;
   /**
    * Evaluate exact surface-triangle / edge analytic SDF contacts and DAT truncation against
-   * non-plane analytic colliders (`capsule`, `sphere`, `box`, `cylinder`) in addition to vertex contacts.
+   * non-plane analytic colliders (`capsule`, `sphere`, `box`, `cylinder`) in addition to vertex contacts
+   * across both `'webgpu'` and `'cpu-ref'` backends (`< 1e-4` parity).
    * Prevents thin bars, rods, pegs, and small spheres from skewering through the interior of coarse
-   * cloth or tetrahedral surface triangles. Skips infinite planes (convexity guarantees vertex optimality).
+   * cloth or tetrahedral surface triangles, using smooth C¹ vertex-collar weighting and exempting
+   * pinned vertices so driven pin targets remain exact. Skips infinite planes (convexity guarantees vertex optimality).
    * Default: `false` (upstream vertex-only parity baseline).
    */
   analyticSurfaceContact?: boolean;
@@ -1071,7 +1073,9 @@ export interface World {
   readonly fixedDt: number;
   readonly isDisposed: boolean;
 
+  /** Adds a cloth body (up to 4,096 deformable bodies per World instance). */
   addCloth(desc: ClothDescriptor): ClothBody;
+  /** Adds a tetrahedral soft body (up to 4,096 deformable bodies per World instance). */
   addSoftBody(desc: SoftBodyDescriptor): SoftBody;
   addRigidBody(desc: RigidBodyDescriptor): RigidBody;
   addJoint(desc: JointDescriptor): JointHandle;
@@ -1109,7 +1113,7 @@ export interface World {
 
   /**
    * Pre-compile optional WebGPU compute pipeline groups asynchronously in parallel
-   * (`'cloth'`, `'tet'`, `'selfContact'`, `'trimesh'`, `'skinning'`, or `'all'`).
+   * (`'cloth'`, `'tet'`, `'selfContact'`, `'trimesh'`, `'skinning'`, `'telemetry'`, `'analyticSurface'`, `'rigid'`, or `'all'`).
    * Safe no-op on `cpu-ref` backend.
    */
   warmPipelines(groups?: PipelineGroupName[] | 'all'): Promise<void>;
@@ -1119,6 +1123,7 @@ export interface World {
    * Async compact GPU (or sync CPU) per-body telemetry reduction (~80 bytes/body):
    * center of mass, mass-weighted velocity, kinetic energy, max speed, world AABB,
    * active collider contact vertex count, grounded mass fraction, and total contact load.
+   * Disabled bodies (`enabled: false`) report zero dynamic velocity, kinetic energy, and contact load.
    */
   readTelemetry(): Promise<BodyTelemetry[]>;
   /** Immediately wake all sleeping bodies/groups. */

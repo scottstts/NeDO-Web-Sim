@@ -127,6 +127,7 @@ export interface CpuStepConfig {
   initialization: 'adaptive' | 'inertial' | 'gravity';
   bodyContactRadius: number;
   bodyContactStiffness: number;
+  analyticSurfaceContact?: boolean;
   frictionEps: number;
   tetInversionGuard?: boolean;
   tetMinJacobian?: number;
@@ -159,6 +160,224 @@ function quatRotate(
     vy + qw * ty + (qz * tx - qx * tz),
     vz + qw * tz + (qx * ty - qy * tx),
   ];
+}
+
+interface TriClosestCpu {
+  px: number; py: number; pz: number;
+  bu: number; bv: number; bw: number;
+}
+
+function triangleClosestPointCpu(
+  ax: number, ay: number, az: number,
+  bx: number, by: number, bz: number,
+  cx: number, cy: number, cz: number,
+  px: number, py: number, pz: number,
+): TriClosestCpu {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const nx = aby * acz - abz * acy;
+  const ny = abz * acx - abx * acz;
+  const nz = abx * acy - aby * acx;
+  const areaSq = nx * nx + ny * ny + nz * nz;
+  if (areaSq > 1e-14) {
+    const pax = px - ax, pay = py - ay, paz = pz - az;
+    const c1x = pay * acz - paz * acy;
+    const c1y = paz * acx - pax * acz;
+    const c1z = pax * acy - pay * acx;
+    const v = (c1x * nx + c1y * ny + c1z * nz) / areaSq;
+    const c2x = aby * paz - abz * pay;
+    const c2y = abz * pax - abx * paz;
+    const c2z = abx * pay - aby * pax;
+    const w = (c2x * nx + c2y * ny + c2z * nz) / areaSq;
+    const u = 1.0 - v - w;
+    if (u >= 0 && v >= 0 && w >= 0) {
+      return {
+        px: ax + v * abx + w * acx,
+        py: ay + v * aby + w * acy,
+        pz: az + v * abz + w * acz,
+        bu: u, bv: v, bw: w,
+      };
+    }
+  }
+  let bestPx = ax, bestPy = ay, bestPz = az;
+  let bestU = 1, bestV = 0, bestW = 0;
+  let bestD2 = (px - ax) ** 2 + (py - ay) ** 2 + (pz - az) ** 2;
+
+  const checkEdge = (
+    ex0: number, ey0: number, ez0: number,
+    edx: number, edy: number, edz: number,
+    baryMode: 0 | 1 | 2,
+  ) => {
+    const l2 = edx * edx + edy * edy + edz * edz;
+    if (l2 > 1e-14) {
+      const t = Math.max(0, Math.min(1, ((px - ex0) * edx + (py - ey0) * edy + (pz - ez0) * edz) / l2));
+      const qx = ex0 + t * edx, qy = ey0 + t * edy, qz = ez0 + t * edz;
+      const d2 = (px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestPx = qx; bestPy = qy; bestPz = qz;
+        if (baryMode === 0) { bestU = 1 - t; bestV = t; bestW = 0; }
+        else if (baryMode === 1) { bestU = 0; bestV = 1 - t; bestW = t; }
+        else { bestU = t; bestV = 0; bestW = 1 - t; }
+      }
+    }
+  };
+  checkEdge(ax, ay, az, abx, aby, abz, 0);
+  checkEdge(bx, by, bz, cx - bx, cy - by, cz - bz, 1);
+  checkEdge(cx, cy, cz, ax - cx, ay - cy, az - cz, 2);
+  return { px: bestPx, py: bestPy, pz: bestPz, bu: bestU, bv: bestV, bw: bestW };
+}
+
+function segSegParamsCpu(
+  p1x: number, p1y: number, p1z: number,
+  q1x: number, q1y: number, q1z: number,
+  p2x: number, p2y: number, p2z: number,
+  q2x: number, q2y: number, q2z: number,
+): [number, number] {
+  const d1x = q1x - p1x, d1y = q1y - p1y, d1z = q1z - p1z;
+  const d2x = q2x - p2x, d2y = q2y - p2y, d2z = q2z - p2z;
+  const rx = p1x - p2x, ry = p1y - p2y, rz = p1z - p2z;
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+  let s = 0, t = 0;
+  if (a <= 1e-12 && e <= 1e-12) return [0, 0];
+  if (a <= 1e-12) {
+    t = Math.max(0, Math.min(1, f / e));
+  } else {
+    const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e <= 1e-12) {
+      s = Math.max(0, Math.min(1, -c / a));
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const nx = d1y * d2z - d1z * d2y;
+      const ny = d1z * d2x - d1x * d2z;
+      const nz = d1x * d2y - d1y * d2x;
+      const denom = nx * nx + ny * ny + nz * nz;
+      if (denom > 1e-8 * a * e) {
+        const crx = d2y * rz - d2z * ry;
+        const cry = d2z * rx - d2x * rz;
+        const crz = d2x * ry - d2y * rx;
+        s = Math.max(0, Math.min(1, (nx * crx + ny * cry + nz * crz) / denom));
+        t = (b * s + f) / e;
+        if (t < 0) {
+          t = 0;
+          s = Math.max(0, Math.min(1, -c / a));
+        } else if (t > 1) {
+          t = 1;
+          s = Math.max(0, Math.min(1, (b - c) / a));
+        }
+      } else {
+        const sLo = Math.max(0, Math.min(1, -c / a));
+        const sHi = Math.max(0, Math.min(1, (b - c) / a));
+        s = 0.5 * (sLo + sHi);
+        t = Math.max(0, Math.min(1, (b * s + f) / e));
+      }
+    }
+  }
+  return [s, t];
+}
+
+interface TriSegCpu {
+  bu: number; bv: number; bw: number;
+  tpx: number; tpy: number; tpz: number;
+  spx: number; spy: number; spz: number;
+  segT: number;
+  distSq: number;
+}
+
+function closestTriSegmentCpu(
+  ax: number, ay: number, az: number,
+  bx: number, by: number, bz: number,
+  cx: number, cy: number, cz: number,
+  s0x: number, s0y: number, s0z: number,
+  s1x: number, s1y: number, s1z: number,
+): TriSegCpu {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const nx = aby * acz - abz * acy;
+  const ny = abz * acx - abx * acz;
+  const nz = abx * acy - aby * acx;
+  const areaSq = nx * nx + ny * ny + nz * nz;
+  const sdx = s1x - s0x, sdy = s1y - s0y, sdz = s1z - s0z;
+  if (areaSq > 1e-14) {
+    const denom = nx * sdx + ny * sdy + nz * sdz;
+    if (Math.abs(denom) > 1e-10) {
+      const tHit = (nx * (ax - s0x) + ny * (ay - s0y) + nz * (az - s0z)) / denom;
+      if (tHit >= 0 && tHit <= 1) {
+        const hx = s0x + tHit * sdx, hy = s0y + tHit * sdy, hz = s0z + tHit * sdz;
+        const hax = hx - ax, hay = hy - ay, haz = hz - az;
+        const v = ((hay * acz - haz * acy) * nx + (haz * acx - hax * acz) * ny + (hax * acy - hay * acx) * nz) / areaSq;
+        const w = ((aby * haz - abz * hay) * nx + (abz * hax - abx * haz) * ny + (abx * hay - aby * hax) * nz) / areaSq;
+        const u = 1 - v - w;
+        if (u >= 0 && v >= 0 && w >= 0) {
+          return { bu: u, bv: v, bw: w, tpx: hx, tpy: hy, tpz: hz, spx: hx, spy: hy, spz: hz, segT: tHit, distSq: 0 };
+        }
+      }
+    }
+  }
+  const cands: TriSegCpu[] = [];
+  const c0 = triangleClosestPointCpu(ax, ay, az, bx, by, bz, cx, cy, cz, s0x, s0y, s0z);
+  cands.push({
+    bu: c0.bu, bv: c0.bv, bw: c0.bw,
+    tpx: c0.px, tpy: c0.py, tpz: c0.pz,
+    spx: s0x, spy: s0y, spz: s0z,
+    segT: 0,
+    distSq: (c0.px - s0x) ** 2 + (c0.py - s0y) ** 2 + (c0.pz - s0z) ** 2,
+  });
+  const c1 = triangleClosestPointCpu(ax, ay, az, bx, by, bz, cx, cy, cz, s1x, s1y, s1z);
+  cands.push({
+    bu: c1.bu, bv: c1.bv, bw: c1.bw,
+    tpx: c1.px, tpy: c1.py, tpz: c1.pz,
+    spx: s1x, spy: s1y, spz: s1z,
+    segT: 1,
+    distSq: (c1.px - s1x) ** 2 + (c1.py - s1y) ** 2 + (c1.pz - s1z) ** 2,
+  });
+  const pushSegEdge = (
+    e0x: number, e0y: number, e0z: number,
+    e1x: number, e1y: number, e1z: number,
+    mode: 0 | 1 | 2,
+  ) => {
+    const [s, t] = segSegParamsCpu(e0x, e0y, e0z, e1x, e1y, e1z, s0x, s0y, s0z, s1x, s1y, s1z);
+    const tpx = e0x + s * (e1x - e0x), tpy = e0y + s * (e1y - e0y), tpz = e0z + s * (e1z - e0z);
+    const spx = s0x + t * sdx, spy = s0y + t * sdy, spz = s0z + t * sdz;
+    cands.push({
+      bu: mode === 0 ? 1 - s : mode === 1 ? 0 : s,
+      bv: mode === 0 ? s : mode === 1 ? 1 - s : 0,
+      bw: mode === 0 ? 0 : mode === 1 ? s : 1 - s,
+      tpx, tpy, tpz, spx, spy, spz, segT: t,
+      distSq: (tpx - spx) ** 2 + (tpy - spy) ** 2 + (tpz - spz) ** 2,
+    });
+  };
+  pushSegEdge(ax, ay, az, bx, by, bz, 0);
+  pushSegEdge(bx, by, bz, cx, cy, cz, 1);
+  pushSegEdge(cx, cy, cz, ax, ay, az, 2);
+
+  let minD2 = cands[0].distSq;
+  for (let k = 1; k < 5; k++) if (cands[k].distSq < minD2) minD2 = cands[k].distSq;
+  const band = 1e-4 * Math.max(minD2, 1e-4);
+  let wSum = 0;
+  let bu = 0, bv = 0, bw = 0, tpx = 0, tpy = 0, tpz = 0, spx = 0, spy = 0, spz = 0, segT = 0;
+  for (let k = 0; k < 5; k++) {
+    const diff = cands[k].distSq - minD2;
+    if (diff < band) {
+      const w = 1.0 - diff / band;
+      wSum += w;
+      bu += w * cands[k].bu; bv += w * cands[k].bv; bw += w * cands[k].bw;
+      tpx += w * cands[k].tpx; tpy += w * cands[k].tpy; tpz += w * cands[k].tpz;
+      spx += w * cands[k].spx; spy += w * cands[k].spy; spz += w * cands[k].spz;
+      segT += w * cands[k].segT;
+    }
+  }
+  const invW = 1.0 / Math.max(wSum, 1e-12);
+  bu *= invW; bv *= invW; bw *= invW;
+  tpx *= invW; tpy *= invW; tpz *= invW;
+  spx *= invW; spy *= invW; spz *= invW;
+  segT *= invW;
+  return {
+    bu, bv, bw, tpx, tpy, tpz, spx, spy, spz, segT,
+    distSq: (tpx - spx) ** 2 + (tpy - spy) ** 2 + (tpz - spz) ** 2,
+  };
 }
 
 export function evalAnalyticColliderSDF(
@@ -438,6 +657,100 @@ export function stepCpuReference(
     return tMin;
   };
 
+  const doAnalyticSurface =
+    Boolean(cfg.analyticSurfaceContact) &&
+    state.surfFaces !== undefined &&
+    state.surfFaces.length > 0 &&
+    state.colliders.some((c) => c.enabled && c.type !== 'plane');
+
+  const surfaceColliderClip = doAnalyticSurface
+      ? (fractions: Float32Array, current: Float32Array, disp: Float32Array): void => {
+          const sf: Uint32Array = state.surfFaces!;
+        const numFaces = sf.length / 4;
+        const minGap = 1e-5;
+        for (let f = 0; f < numFaces; f++) {
+          const t0 = sf[f * 4], t1 = sf[f * 4 + 1], t2 = sf[f * 4 + 2];
+          if ((state.inactive && state.inactive[t0] !== 0) || (state.disabled && state.disabled[t0] !== 0)) {
+            continue;
+          }
+          const d0x = disp[t0 * 3], d0y = disp[t0 * 3 + 1], d0z = disp[t0 * 3 + 2];
+          const d1x = disp[t1 * 3], d1y = disp[t1 * 3 + 1], d1z = disp[t1 * 3 + 2];
+          const d2x = disp[t2 * 3], d2y = disp[t2 * 3 + 1], d2z = disp[t2 * 3 + 2];
+          if (d0x * d0x + d0y * d0y + d0z * d0z + d1x * d1x + d1y * d1y + d1z * d1z + d2x * d2x + d2y * d2y + d2z * d2z <= 0) {
+            continue;
+          }
+          const p0x = current[t0 * 3], p0y = current[t0 * 3 + 1], p0z = current[t0 * 3 + 2];
+          const p1x = current[t1 * 3], p1y = current[t1 * 3 + 1], p1z = current[t1 * 3 + 2];
+          const p2x = current[t2 * 3], p2y = current[t2 * 3 + 1], p2z = current[t2 * 3 + 2];
+          let tMin = 1.0;
+
+          for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+            const col = state.colliders[cIdx];
+            if (!col.enabled || col.type === 'plane' || !colliderFilterMatches(t0, col)) continue;
+            let gap = 1e9;
+            let nx = 0, ny = 1, nz = 0;
+            let bu = 1 / 3, bv = 1 / 3, bw = 1 / 3;
+            if (col.type === 'capsule') {
+              const res = closestTriSegmentCpu(
+                p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+                col.p0[0], col.p0[1], col.p0[2], col.p1[0], col.p1[1], col.p1[2],
+              );
+              const d = Math.sqrt(Math.max(res.distSq, 0));
+              gap = d - col.radius;
+              bu = res.bu; bv = res.bv; bw = res.bw;
+              if (d > 1e-6) {
+                nx = (res.tpx - res.spx) / d;
+                ny = (res.tpy - res.spy) / d;
+                nz = (res.tpz - res.spz) / d;
+              }
+            } else if (col.type === 'sphere') {
+              const cl = triangleClosestPointCpu(
+                p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+                col.p0[0], col.p0[1], col.p0[2],
+              );
+              const sx = cl.px - col.p0[0], sy = cl.py - col.p0[1], sz = cl.pz - col.p0[2];
+              const d = Math.hypot(sx, sy, sz);
+              gap = d - col.radius;
+              bu = cl.bu; bv = cl.bv; bw = cl.bw;
+              if (d > 1e-6) { nx = sx / d; ny = sy / d; nz = sz / d; }
+            } else {
+              const pts: Array<[number, number, number, number, number, number]> = [
+                [0.5 * (p0x + p1x), 0.5 * (p0y + p1y), 0.5 * (p0z + p1z), 0.5, 0.5, 0],
+                [0.5 * (p1x + p2x), 0.5 * (p1y + p2y), 0.5 * (p1z + p2z), 0, 0.5, 0.5],
+                [0.5 * (p2x + p0x), 0.5 * (p2y + p0y), 0.5 * (p2z + p0z), 0.5, 0, 0.5],
+                [(p0x + p1x + p2x) / 3, (p0y + p1y + p2y) / 3, (p0z + p1z + p2z) / 3, 1 / 3, 1 / 3, 1 / 3],
+              ];
+              for (let s = 0; s < 4; s++) {
+                const pt = pts[s];
+                const smp = evalAnalyticColliderSDF(col, pt[0], pt[1], pt[2]);
+                if (smp.gap < gap) {
+                  gap = smp.gap;
+                  nx = smp.nx; ny = smp.ny; nz = smp.nz;
+                  bu = pt[3]; bv = pt[4]; bw = pt[5];
+                }
+              }
+            }
+            const s0 = gap - minGap;
+            const dpx = bu * d0x + bv * d1x + bw * d2x;
+            const dpy = bu * d0y + bv * d1y + bw * d2y;
+            const dpz = bu * d0z + bv * d1z + bw * d2z;
+            const dn = nx * dpx + ny * dpy + nz * dpz;
+            if (s0 <= 0) {
+              if (dn < 0) tMin = 0.0;
+            } else if (s0 + dn < 0) {
+              const t = Math.max(0, Math.min(1, (s0 / -dn) * datGamma));
+              if (t < tMin) tMin = t;
+            }
+          }
+          if (tMin < 1.0) {
+            if (!state.pinned[t0] && tMin < fractions[t0]) fractions[t0] = tMin;
+            if (!state.pinned[t1] && tMin < fractions[t1]) fractions[t1] = tMin;
+            if (!state.pinned[t2] && tMin < fractions[t2]) fractions[t2] = tMin;
+          }
+        }
+      }
+    : undefined;
+
   // 1. Predict inertial & adaptive initial candidate
   const inertial = new Float32Array(N * 3);
   const target = new Float32Array(N * 3);
@@ -513,6 +826,7 @@ export function stepCpuReference(
         budgetR,
         colliderClip,
         tetGuard,
+        surfaceColliderClip,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
@@ -573,6 +887,157 @@ export function stepCpuReference(
       grad[o] = totalX;
       grad[o + 1] = totalY;
       grad[o + 2] = totalZ;
+    }
+
+    // Optional surface-triangle analytic SDF contact for non-plane colliders (mirrors energyAnalyticSurface.wgsl)
+    if (doAnalyticSurface && cfg.bodyContactStiffness > 0) {
+      const sf: Uint32Array = state.surfFaces!;
+      const numSurfFaces = sf.length / 4;
+      const k = cfg.bodyContactStiffness;
+      for (let f = 0; f < numSurfFaces; f++) {
+        const t0 = sf[f * 4], t1 = sf[f * 4 + 1], t2 = sf[f * 4 + 2];
+        if ((inactive && inactive[t0] !== 0) || (disabled && disabled[t0] !== 0)) continue;
+        const p0x = candidate[t0 * 3], p0y = candidate[t0 * 3 + 1], p0z = candidate[t0 * 3 + 2];
+        const p1x = candidate[t1 * 3], p1y = candidate[t1 * 3 + 1], p1z = candidate[t1 * 3 + 2];
+        const p2x = candidate[t2 * 3], p2y = candidate[t2 * 3 + 1], p2z = candidate[t2 * 3 + 2];
+        const prev0x = state.positions[t0 * 3], prev0y = state.positions[t0 * 3 + 1], prev0z = state.positions[t0 * 3 + 2];
+        const prev1x = state.positions[t1 * 3], prev1y = state.positions[t1 * 3 + 1], prev1z = state.positions[t1 * 3 + 2];
+        const prev2x = state.positions[t2 * 3], prev2y = state.positions[t2 * 3 + 1], prev2z = state.positions[t2 * 3 + 2];
+
+        const r = state.contactRadii[t0] > 0 ? state.contactRadii[t0] : cfg.bodyContactRadius;
+        const vFric = state.frictionCoefs[t0];
+
+        const e1x = p1x - p0x, e1y = p1y - p0y, e1z = p1z - p0z;
+        const e2x = p2x - p0x, e2y = p2y - p0y, e2z = p2z - p0z;
+        const rfnx = e1y * e2z - e1z * e2y;
+        const rfny = e1z * e2x - e1x * e2z;
+        const rfnz = e1x * e2y - e1y * e2x;
+        const fnLen = Math.hypot(rfnx, rfny, rfnz);
+        const invFnx = fnLen > 1e-8 ? -rfnx / fnLen : 0;
+        const invFny = fnLen > 1e-8 ? -rfny / fnLen : 1;
+        const invFnz = fnLen > 1e-8 ? -rfnz / fnLen : 0;
+
+        for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+          const col = state.colliders[cIdx];
+          if (!col.enabled || col.type === 'plane' || !colliderFilterMatches(t0, col)) continue;
+          let hit = false;
+          let weight = 1.0;
+          let bu = 1 / 3, bv = 1 / 3, bw = 1 / 3;
+          let gap = 1e9;
+          let nx = 0, ny = 1, nz = 0;
+          let dispX = 0, dispY = 0, dispZ = 0;
+
+          if (col.type === 'capsule') {
+            const res = closestTriSegmentCpu(
+              p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+              col.p0[0], col.p0[1], col.p0[2], col.p1[0], col.p1[1], col.p1[2],
+            );
+            const d = Math.sqrt(Math.max(res.distSq, 0));
+            gap = d - col.radius;
+            const maxBary = Math.max(res.bu, res.bv, res.bw);
+            if (gap < r && maxBary < 0.99) {
+              const u = Math.max(0, Math.min(1, (0.99 - maxBary) / 0.09));
+              weight = u * u * (3 - 2 * u);
+              hit = weight > 0;
+              bu = res.bu; bv = res.bv; bw = res.bw;
+              if (d > 1e-6) {
+                nx = (res.tpx - res.spx) / d;
+                ny = (res.tpy - res.spy) / d;
+                nz = (res.tpz - res.spz) / d;
+              } else {
+                nx = invFnx; ny = invFny; nz = invFnz;
+              }
+              const rad = col.radius;
+              const radLocal = quatRotate(quatConj(col.quat), nx * rad, ny * rad, nz * rad);
+              const prevCx = col.prevP0[0] + res.segT * (col.prevP1[0] - col.prevP0[0]);
+              const prevCy = col.prevP0[1] + res.segT * (col.prevP1[1] - col.prevP0[1]);
+              const prevCz = col.prevP0[2] + res.segT * (col.prevP1[2] - col.prevP0[2]);
+              const prevRad = quatRotate(col.prevQuat, radLocal[0], radLocal[1], radLocal[2]);
+              dispX = (res.spx + nx * rad) - (prevCx + prevRad[0]);
+              dispY = (res.spy + ny * rad) - (prevCy + prevRad[1]);
+              dispZ = (res.spz + nz * rad) - (prevCz + prevRad[2]);
+            }
+          } else if (col.type === 'sphere') {
+            const cl = triangleClosestPointCpu(
+              p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z,
+              col.p0[0], col.p0[1], col.p0[2],
+            );
+            const sx = cl.px - col.p0[0], sy = cl.py - col.p0[1], sz = cl.pz - col.p0[2];
+            const d = Math.hypot(sx, sy, sz);
+            gap = d - col.radius;
+            const maxBary = Math.max(cl.bu, cl.bv, cl.bw);
+            if (gap < r && maxBary < 0.99) {
+              const u = Math.max(0, Math.min(1, (0.99 - maxBary) / 0.09));
+              weight = u * u * (3 - 2 * u);
+              hit = weight > 0;
+              bu = cl.bu; bv = cl.bv; bw = cl.bw;
+              if (d > 1e-6) { nx = sx / d; ny = sy / d; nz = sz / d; }
+              else { nx = invFnx; ny = invFny; nz = invFnz; }
+              const rad = col.radius;
+              const surfLocal = quatRotate(quatConj(col.quat), nx * rad, ny * rad, nz * rad);
+              const prevRad = quatRotate(col.prevQuat, surfLocal[0], surfLocal[1], surfLocal[2]);
+              dispX = (col.p0[0] + nx * rad) - (col.prevP0[0] + prevRad[0]);
+              dispY = (col.p0[1] + ny * rad) - (col.prevP0[1] + prevRad[1]);
+              dispZ = (col.p0[2] + nz * rad) - (col.prevP0[2] + prevRad[2]);
+            }
+          } else {
+            const gV0 = evalAnalyticColliderSDF(col, p0x, p0y, p0z).gap;
+            const gV1 = evalAnalyticColliderSDF(col, p1x, p1y, p1z).gap;
+            const gV2 = evalAnalyticColliderSDF(col, p2x, p2y, p2z).gap;
+            const minVertGap = Math.min(gV0, gV1, gV2);
+            const pts: Array<[number, number, number, number, number, number]> = [
+              [0.5 * (p0x + p1x), 0.5 * (p0y + p1y), 0.5 * (p0z + p1z), 0.5, 0.5, 0],
+              [0.5 * (p1x + p2x), 0.5 * (p1y + p2y), 0.5 * (p1z + p2z), 0, 0.5, 0.5],
+              [0.5 * (p2x + p0x), 0.5 * (p2y + p0y), 0.5 * (p2z + p0z), 0.5, 0, 0.5],
+              [(p0x + p1x + p2x) / 3, (p0y + p1y + p2y) / 3, (p0z + p1z + p2z) / 3, 1 / 3, 1 / 3, 1 / 3],
+            ];
+            for (let s = 0; s < 4; s++) {
+              const pt = pts[s];
+              const smp = evalAnalyticColliderSDF(col, pt[0], pt[1], pt[2]);
+              if (smp.gap < gap) {
+                gap = smp.gap;
+                nx = smp.nx; ny = smp.ny; nz = smp.nz;
+                dispX = smp.dispX; dispY = smp.dispY; dispZ = smp.dispZ;
+                bu = pt[3]; bv = pt[4]; bw = pt[5];
+              }
+            }
+            if (gap < r && gap < minVertGap - 5e-5) {
+              const u = Math.max(0, Math.min(1, ((minVertGap - gap) - 5e-5) / 2e-4));
+              weight = u * u * (3 - 2 * u);
+              hit = weight > 0;
+            }
+          }
+
+          if (hit) {
+            const pen = r - gap;
+            const load = (0.5 * k * weight) * (pen / r) * pen;
+            let fx = -load * nx;
+            let fy = -load * ny;
+            let fz = -load * nz;
+            const muF = Math.min(vFric, col.friction);
+            if (muF > 0) {
+              const curX = bu * p0x + bv * p1x + bw * p2x;
+              const curY = bu * p0y + bv * p1y + bw * p2y;
+              const curZ = bu * p0z + bv * p1z + bw * p2z;
+              const prevX = bu * prev0x + bv * prev1x + bw * prev2x;
+              const prevY = bu * prev0y + bv * prev1y + bw * prev2y;
+              const prevZ = bu * prev0z + bv * prev1z + bw * prev2z;
+              const fr = evalFrictionWork(
+                (curX - prevX) - dispX,
+                (curY - prevY) - dispY,
+                (curZ - prevZ) - dispZ,
+                nx, ny, nz,
+                muF * load,
+                frictionSmooth,
+              );
+              fx += fr.gx; fy += fr.gy; fz += fr.gz;
+            }
+            grad[t0 * 3] += bu * fx; grad[t0 * 3 + 1] += bu * fy; grad[t0 * 3 + 2] += bu * fz;
+            grad[t1 * 3] += bv * fx; grad[t1 * 3 + 1] += bv * fy; grad[t1 * 3 + 2] += bv * fz;
+            grad[t2 * 3] += bw * fx; grad[t2 * 3 + 1] += bw * fy; grad[t2 * 3 + 2] += bw * fz;
+          }
+        }
+      }
     }
 
     // Cloth stretching
@@ -754,6 +1219,7 @@ export function stepCpuReference(
         budgetR,
         colliderClip,
         tetGuard,
+        surfaceColliderClip,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);

@@ -36,7 +36,8 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let refP = refPos[i].xyz;
   let offset = point - refP;
-  let radius = params.budgetRadius;
+  let hashActive = atomicLoad(&refreshFlag[1]) != 0u;
+  let radius = select(0.0, params.budgetRadius, hashActive);
   let a = dot(direction, direction);
   let b = 2.0 * dot(offset, direction);
   let c = dot(offset, offset) - radius * radius;

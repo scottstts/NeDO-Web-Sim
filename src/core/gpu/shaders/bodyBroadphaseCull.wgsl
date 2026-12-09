@@ -124,6 +124,7 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // 1. Inter-body AABB overlap check (mask-aware) for spatial-hash skipping & sleep auto-wake
   var overlapsOther = false;
+  var overlapsInactive = false;
   var shouldWake = false;
   let nB = params.numBodies;
   for (var o = 0u; o < nB; o = o + 1u) {
@@ -139,15 +140,79 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
         o1.y >= bLo.y && o0.y <= bHi.y &&
         o1.z >= bLo.z && o0.z <= bHi.z) {
       overlapsOther = true;
-      if (isInactive && params.sleepingEnabled != 0u && ((oMeta & META_INACTIVE) == 0u)) {
-        shouldWake = true;
+      if ((oMeta & META_INACTIVE) == 0u) {
+        if (isInactive && params.sleepingEnabled != 0u) {
+          shouldWake = true;
+        }
+      } else {
+        overlapsInactive = true;
       }
+    }
+  }
+
+  // Also check if a moving kinematic analytic collider swept into a sleeping body
+  let nCol = params.numColliders;
+  if (isInactive && !shouldWake && params.sleepingEnabled != 0u) {
+    for (var cIdx = 0u; cIdx < nCol; cIdx = cIdx + 1u) {
+      let col = colliders[cIdx];
+      if (col.info.y < 0.5) { continue; }
+      let cFilter = bitcast<u32>(col.p0.w);
+      if (!filters_match(bFilter, cFilter)) { continue; }
+      let moved = any(col.p0.xyz != col.prevP0.xyz) || any(col.p1.xyz != col.prevP1.xyz) || any(col.quat != col.prevQuat);
+      if (!moved) { continue; }
+      let ctype = u32(col.info.x + 0.5);
+      if (ctype == 0u) {
+        let n = col.p0.xyz;
+        let nearPt = select(bHi, bLo, n >= vec3<f32>(0.0));
+        if (dot(nearPt, n) <= max(col.p1.x, col.prevP1.x)) {
+          shouldWake = true;
+          break;
+        }
+      } else if (collider_swept_aabb_overlaps(col, bLo, bHi)) {
+        shouldWake = true;
+        break;
+      }
+    }
+  }
+
+  // Multi-tier sleeping stack safety (A active -> B sleeping -> C sleeping):
+  // If `b` stays asleep this substep but overlaps an inactive neighbor `o` that is waking up right now
+  // (because `o` overlaps an active body `a`), keep `b` in the spatial hash on this substep so `o`
+  // never misses VT/EE contact or DAT against `b` while undisturbed sleeping piles stay excluded.
+  var neighborWaking = false;
+  if (isInactive && !shouldWake && overlapsInactive && params.sleepingEnabled != 0u) {
+    for (var o = 0u; o < nB; o = o + 1u) {
+      if (o == b) { continue; }
+      let o0 = bodyAabbs[o * 2u + 0u];
+      let oMeta = bitcast<u32>(o0.w);
+      if ((oMeta & META_DISABLED) != 0u || (oMeta & META_INACTIVE) == 0u) { continue; }
+      let o1 = bodyAabbs[o * 2u + 1u];
+      let oFilter = bitcast<u32>(o1.w);
+      if (!filters_match(bFilter, oFilter)) { continue; }
+      if (!(o1.x >= bLo.x && o0.x <= bHi.x && o1.y >= bLo.y && o0.y <= bHi.y && o1.z >= bLo.z && o0.z <= bHi.z)) {
+        continue;
+      }
+      let oLo = o0.xyz - pad;
+      let oHi = o1.xyz + pad;
+      for (var a = 0u; a < nB; a = a + 1u) {
+        if (a == o || a == b) { continue; }
+        let a0v = bodyAabbs[a * 2u + 0u];
+        let aMeta = bitcast<u32>(a0v.w);
+        if ((aMeta & (META_DISABLED | META_INACTIVE)) != 0u) { continue; }
+        let a1v = bodyAabbs[a * 2u + 1u];
+        if (!filters_match(oFilter, bitcast<u32>(a1v.w))) { continue; }
+        if (a1v.x >= oLo.x && a0v.x <= oHi.x && a1v.y >= oLo.y && a0v.y <= oHi.y && a1v.z >= oLo.z && a0v.z <= oHi.z) {
+          neighborWaking = true;
+          break;
+        }
+      }
+      if (neighborWaking) { break; }
     }
   }
 
   let allowSelf = (bMeta & META_ALLOW_SELF) != 0u;
   let activeNow = (!isInactive) || shouldWake;
-  let needsHash = activeNow && (allowSelf || overlapsOther);
+  let needsHash = (activeNow && (allowSelf || overlapsOther)) || neighborWaking;
   let newNeedsU32 = select(0u, 1u, needsHash);
   let prevNeedsU32 = hashOffsets[metaIdx + 1u];
   hashOffsets[metaIdx + 1u] = newNeedsU32;
@@ -169,7 +234,6 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   var count = 0u;
-  let nCol = params.numColliders;
   for (var cIdx = 0u; cIdx < nCol; cIdx = cIdx + 1u) {
     let col = colliders[cIdx];
     if (col.info.y < 0.5) { continue; }

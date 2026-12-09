@@ -388,6 +388,8 @@ export class GpuSolverBackend {
   private weightsFp32Buf: GPUBuffer;
   private res: TopologyResources | null = null;
   private hasInitialSnapshot = false;
+  private hasValidBodyAabbs = false;
+  private topologyEpoch = 0;
   private triMeshes: GpuTriMeshColliderResource[] = [];
   private rigid: RigidGpuPipeline | null = null;
   private standaloneColliders: GPUBuffer | null = null;
@@ -419,9 +421,14 @@ export class GpuSolverBackend {
   private sleepPollBuf: GPUBuffer | null = null;
   private sleepPollSize = 0;
   private sleepPollInFlight = false;
+  private sleepSpeedsScratch = new Float32Array(0);
+  private sleepWokeScratch = new Uint8Array(0);
   private bodyAabbsStagingBuf: GPUBuffer | null = null;
   private bodyAabbsStagingSize = 0;
   private bodyAabbsPollInFlight = false;
+  private bodyAabbsOutScratch = new Float32Array(0);
+  private bodyAabbsValidScratch = new Uint8Array(0);
+  private readonly bodyAabbsMetaScratch = { numBodies: 0, bodyIds: [] as number[], topologyEpoch: 0 };
 
   private disposed = false;
 
@@ -663,6 +670,8 @@ export class GpuSolverBackend {
     survivingGroups?: SurvivingGroupCopy[],
   ): void {
     this.stepUniformsSynced = false;
+    this.hasValidBodyAabbs = false;
+    this.topologyEpoch = (this.topologyEpoch + 1) >>> 0;
     const oldRes = this.res;
     const maxCap = this.getMaxPairCapacity();
     vtCap = Math.max(1, Math.min(vtCap, maxCap));
@@ -965,7 +974,7 @@ export class GpuSolverBackend {
     const bgExport = bgL(c.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
     const bgExportForce = bgL(c.bglExport, [uExportForce, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
     const bgVertexPatch = bgL(c.bglVertexPatch, [uVertexPatch, vertexPatchOps, posMass, velCurr, candPin, pinTargets]);
-    const bgReduceBodyAabbs = bg(c.pReduceBodyAabbs, [uBroadphase, bodyRanges, posMass, velCurr, candPin, bodyAabbs, refreshFlag]);
+    const bgReduceBodyAabbs = bg(c.pReduceBodyAabbs, [uBroadphase, bodyRanges, posMass, velCurr, candPin, bodyAabbs, refreshFlag, pinTargets]);
     const bgCullBodyBroadphase = bg(c.pCullBodyBroadphase, [uBroadphase, bodyAabbs, analyticColliders, bodyCull, hashOffsets, refreshFlag, wakeSticky]);
     const bgApplyBroadphaseWake = bg(c.pApplyBroadphaseWake, [uBroadphase, wakeSticky, candPin]);
     const bgWakeNeighbors = bg(c.pWakeNeighbors, [uBroadphase, bodyAabbs, wakeSticky]);
@@ -2012,7 +2021,11 @@ export class GpuSolverBackend {
       const ap = this.ensureAnalyticSurfaceBound(r);
       pass.setPipeline(ap.pDatAnalyticSurface);
       pass.setBindGroup(0, r.bgDatAnalyticSurface!);
-      pass.dispatchWorkgroups(Math.ceil(r.numSurfFaces / 64));
+      if (conditionalOnPrevRefresh) {
+        pass.dispatchWorkgroupsIndirect(r.indirectArgs, 6 * 4);
+      } else {
+        pass.dispatchWorkgroups(Math.ceil(r.numSurfFaces / 64));
+      }
     }
 
     if (this.rigid && this.rigid.shapeCount > 0) {
@@ -2157,6 +2170,7 @@ export class GpuSolverBackend {
 
       // Per-body GPU AABB broadphase: collider culling, spatial-hash participation & sleep auto-wake
       if (res.numBodies > 0) {
+        this.hasValidBodyAabbs = true;
         pass.setPipeline(c.pReduceBodyAabbs);
         pass.setBindGroup(0, res.bgReduceBodyAabbs);
         pass.dispatchWorkgroups(res.numBodies);
@@ -2404,8 +2418,18 @@ export class GpuSolverBackend {
    * Non-blocking single-in-flight copy of GPU per-body tight world AABBs (`bodyAabbs`, 32 B/body).
    * Call `finishBodyAabbsPollAsync()` right after submitting `encoder`.
    */
-  encodeBodyAabbsCopyIfIdle(encoder: GPUCommandEncoder): { numBodies: number; bodyIds: number[] } | null {
-    if (this.disposed || this.bodyAabbsPollInFlight || !this.res || this.res.numBodies <= 0) return null;
+  encodeBodyAabbsCopyIfIdle(
+    encoder: GPUCommandEncoder,
+  ): { numBodies: number; bodyIds: number[]; topologyEpoch: number } | null {
+    if (
+      this.disposed ||
+      this.bodyAabbsPollInFlight ||
+      !this.hasValidBodyAabbs ||
+      !this.res ||
+      this.res.numBodies <= 0
+    ) {
+      return null;
+    }
     const r = this.res;
     const totalBytes = r.numBodies * 32;
     const needed = alignBufferSize(totalBytes);
@@ -2420,19 +2444,25 @@ export class GpuSolverBackend {
     }
     this.bodyAabbsPollInFlight = true;
     encoder.copyBufferToBuffer(r.bodyAabbs, 0, this.bodyAabbsStagingBuf, 0, totalBytes);
-    return { numBodies: r.numBodies, bodyIds: r.bodyIds };
+    this.bodyAabbsMetaScratch.numBodies = r.numBodies;
+    this.bodyAabbsMetaScratch.bodyIds = r.bodyIds;
+    this.bodyAabbsMetaScratch.topologyEpoch = this.topologyEpoch;
+    return this.bodyAabbsMetaScratch;
   }
 
   finishBodyAabbsPollAsync(
-    meta: { numBodies: number; bodyIds: number[] },
-    onResult: (bodyIds: number[], aabbs: Float32Array) => void,
+    meta: { numBodies: number; bodyIds: number[]; topologyEpoch: number },
+    onResult: (bodyIds: number[], aabbs: Float32Array, validMask: Uint8Array, numBodies: number) => void,
   ): void {
     const staging = this.bodyAabbsStagingBuf;
     if (!staging) {
       this.bodyAabbsPollInFlight = false;
       return;
     }
-    const totalBytes = meta.numBodies * 32;
+    const numBodies = meta.numBodies;
+    const bodyIds = meta.bodyIds;
+    const pollTopoEpoch = meta.topologyEpoch;
+    const totalBytes = numBodies * 32;
     staging
       .mapAsync(GPUMapMode.READ, 0, totalBytes)
       .then(() => {
@@ -2443,12 +2473,27 @@ export class GpuSolverBackend {
           this.bodyAabbsPollInFlight = false;
           return;
         }
-        const f32 = new Float32Array(staging.getMappedRange(0, totalBytes));
-        // Compact 6-float [minX, minY, minZ, maxX, maxY, maxZ] per body
-        const out = new Float32Array(meta.numBodies * 6);
-        for (let b = 0; b < meta.numBodies; b++) {
+        if (this.topologyEpoch !== pollTopoEpoch) {
+          staging.unmap();
+          this.bodyAabbsPollInFlight = false;
+          return;
+        }
+        const raw = staging.getMappedRange(0, totalBytes);
+        const f32 = new Float32Array(raw);
+        const u32 = new Uint32Array(raw);
+        if (this.bodyAabbsOutScratch.length < numBodies * 6) {
+          this.bodyAabbsOutScratch = new Float32Array(Math.max(numBodies * 6, 64 * 6));
+        }
+        if (this.bodyAabbsValidScratch.length < numBodies) {
+          this.bodyAabbsValidScratch = new Uint8Array(Math.max(numBodies, 64));
+        }
+        const out = this.bodyAabbsOutScratch;
+        const valid = this.bodyAabbsValidScratch;
+        for (let b = 0; b < numBodies; b++) {
           const s = b * 8;
           const d = b * 6;
+          const bMeta = u32[s + 3];
+          valid[b] = (bMeta & 1) === 0 ? 1 : 0; // META_DISABLED == 1
           out[d] = f32[s];
           out[d + 1] = f32[s + 1];
           out[d + 2] = f32[s + 2];
@@ -2458,7 +2503,7 @@ export class GpuSolverBackend {
         }
         staging.unmap();
         this.bodyAabbsPollInFlight = false;
-        onResult(meta.bodyIds, out);
+        onResult(bodyIds, out, valid, numBodies);
       })
       .catch(() => {
         this.bodyAabbsPollInFlight = false;
@@ -2562,7 +2607,7 @@ export class GpuSolverBackend {
       r.bgTelemetry = this.device.createBindGroup({
         layout: tp.pBodyTelemetry.getBindGroupLayout(0),
         entries: [
-          r.uTelemetry, r.bodyRanges, r.posMass, r.velCurr, r.vertProps, r.analyticColliders, r.telemetryOut, r.wakeSticky,
+          r.uTelemetry, r.bodyRanges, r.posMass, r.velCurr, r.vertProps, r.analyticColliders, r.telemetryOut, r.wakeSticky, r.candPin,
         ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
     }
@@ -2692,6 +2737,7 @@ export class GpuSolverBackend {
       });
     }
     const staging = this.sleepPollBuf;
+    const pollTopoEpoch = this.topologyEpoch;
     this.sleepPollInFlight = true;
 
     const enc = dev.createCommandEncoder({ label: 'nedo-sleep-poll' });
@@ -2709,9 +2755,18 @@ export class GpuSolverBackend {
           this.sleepPollInFlight = false;
           return;
         }
+        if (this.topologyEpoch !== pollTopoEpoch) {
+          staging.unmap();
+          this.sleepPollInFlight = false;
+          return;
+        }
         const f32 = new Float32Array(staging.getMappedRange(0, totalBytes));
-        const speeds = new Float32Array(numBodies);
-        const wokeFlags = new Uint8Array(numBodies);
+        if (this.sleepSpeedsScratch.length < numBodies) {
+          this.sleepSpeedsScratch = new Float32Array(Math.max(numBodies, 64));
+          this.sleepWokeScratch = new Uint8Array(Math.max(numBodies, 64));
+        }
+        const speeds = this.sleepSpeedsScratch.subarray(0, numBodies);
+        const wokeFlags = this.sleepWokeScratch.subarray(0, numBodies);
         for (let b = 0; b < numBodies; b++) {
           speeds[b] = f32[b * 20 + 11];
           wokeFlags[b] = f32[b * 20 + 18] > 0.5 ? 1 : 0;
@@ -2834,6 +2889,8 @@ export class GpuSolverBackend {
     }
     this.res = null;
     this.hasInitialSnapshot = false;
+    this.hasValidBodyAabbs = false;
+    this.topologyEpoch = (this.topologyEpoch + 1) >>> 0;
   }
 
   dispose(): void {

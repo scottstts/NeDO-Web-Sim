@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 The Newton Developers
+// SPDX-License-Identifier: Apache-2.0
 // Surface-triangle analytic collider anti-tunneling DAT truncation for non-plane colliders.
 // Truncates displacements of triangle vertices whenever an edge or face interior approaches
 // a capsule, sphere, box, or cylinder collider, preventing fast orbs or cloth from skewering
@@ -114,17 +116,23 @@ fn seg_seg_params(p1: vec3<f32>, q1: vec3<f32>, p2: vec3<f32>, q2: vec3<f32>) ->
       s = clamp(-c / a, 0.0, 1.0);
     } else {
       let b = dot(d1, d2);
-      let denom = a * e - b * b;
-      if (denom > 1e-12) {
-        s = clamp((b * f - c * e) / denom, 0.0, 1.0);
-      }
-      t = (b * s + f) / e;
-      if (t < 0.0) {
-        t = 0.0;
-        s = clamp(-c / a, 0.0, 1.0);
-      } else if (t > 1.0) {
-        t = 1.0;
-        s = clamp((b - c) / a, 0.0, 1.0);
+      let n = cross(d1, d2);
+      let denom = dot(n, n);
+      if (denom > 1e-8 * a * e) {
+        s = clamp(dot(n, cross(d2, r)) / denom, 0.0, 1.0);
+        t = (b * s + f) / e;
+        if (t < 0.0) {
+          t = 0.0;
+          s = clamp(-c / a, 0.0, 1.0);
+        } else if (t > 1.0) {
+          t = 1.0;
+          s = clamp((b - c) / a, 0.0, 1.0);
+        }
+      } else {
+        let sLo = clamp(-c / a, 0.0, 1.0);
+        let sHi = clamp((b - c) / a, 0.0, 1.0);
+        s = 0.5 * (sLo + sHi);
+        t = clamp((b * s + f) / e, 0.0, 1.0);
       }
     }
   }
@@ -139,34 +147,85 @@ struct TriSegResult {
 }
 
 fn closest_tri_segment(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, s0: vec3<f32>, s1: vec3<f32>) -> TriSegResult {
+  let ab = b - a;
+  let ac = c - a;
+  let n = cross(ab, ac);
+  let areaSq = dot(n, n);
   let sd = s1 - s0;
+  if (areaSq > 1e-14) {
+    let denom = dot(n, sd);
+    if (abs(denom) > 1e-10) {
+      let tHit = dot(n, a - s0) / denom;
+      if (tHit >= 0.0 && tHit <= 1.0) {
+        let hit = s0 + tHit * sd;
+        let v = dot(cross(hit - a, ac), n) / areaSq;
+        let w = dot(cross(ab, hit - a), n) / areaSq;
+        let u = 1.0 - v - w;
+        if (u >= 0.0 && v >= 0.0 && w >= 0.0) {
+          return TriSegResult(vec3<f32>(u, v, w), hit, hit, 0.0);
+        }
+      }
+    }
+  }
+  var candBary: array<vec3<f32>, 5>;
+  var candTp: array<vec3<f32>, 5>;
+  var candSp: array<vec3<f32>, 5>;
+  var candD2: array<f32, 5>;
+
   let c0 = triangle_closest_point(a, b, c, s0);
-  var best = TriSegResult(c0.bary, c0.point, s0, dot(c0.point - s0, c0.point - s0));
+  candBary[0] = c0.bary; candTp[0] = c0.point; candSp[0] = s0;
+  candD2[0] = dot(c0.point - s0, c0.point - s0);
+
   let c1 = triangle_closest_point(a, b, c, s1);
-  let d1 = dot(c1.point - s1, c1.point - s1);
-  if (d1 < best.distSq) { best = TriSegResult(c1.bary, c1.point, s1, d1); }
+  candBary[1] = c1.bary; candTp[1] = c1.point; candSp[1] = s1;
+  candD2[1] = dot(c1.point - s1, c1.point - s1);
+
   {
     let st = seg_seg_params(a, b, s0, s1);
-    let tp = a + st.x * (b - a);
+    let tp = a + st.x * ab;
     let sp = s0 + st.y * sd;
-    let d2 = dot(tp - sp, tp - sp);
-    if (d2 < best.distSq) { best = TriSegResult(vec3<f32>(1.0 - st.x, st.x, 0.0), tp, sp, d2); }
+    candBary[2] = vec3<f32>(1.0 - st.x, st.x, 0.0); candTp[2] = tp; candSp[2] = sp;
+    candD2[2] = dot(tp - sp, tp - sp);
   }
   {
     let st = seg_seg_params(b, c, s0, s1);
     let tp = b + st.x * (c - b);
     let sp = s0 + st.y * sd;
-    let d2 = dot(tp - sp, tp - sp);
-    if (d2 < best.distSq) { best = TriSegResult(vec3<f32>(0.0, 1.0 - st.x, st.x), tp, sp, d2); }
+    candBary[3] = vec3<f32>(0.0, 1.0 - st.x, st.x); candTp[3] = tp; candSp[3] = sp;
+    candD2[3] = dot(tp - sp, tp - sp);
   }
   {
     let st = seg_seg_params(c, a, s0, s1);
     let tp = c + st.x * (a - c);
     let sp = s0 + st.y * sd;
-    let d2 = dot(tp - sp, tp - sp);
-    if (d2 < best.distSq) { best = TriSegResult(vec3<f32>(st.x, 0.0, 1.0 - st.x), tp, sp, d2); }
+    candBary[4] = vec3<f32>(st.x, 0.0, 1.0 - st.x); candTp[4] = tp; candSp[4] = sp;
+    candD2[4] = dot(tp - sp, tp - sp);
   }
-  return best;
+
+  var minD2 = candD2[0];
+  for (var k = 1u; k < 5u; k = k + 1u) {
+    minD2 = min(minD2, candD2[k]);
+  }
+  let band = 1e-4 * max(minD2, 1e-4);
+  var wSum = 0.0;
+  var outBary = vec3<f32>(0.0);
+  var outTp = vec3<f32>(0.0);
+  var outSp = vec3<f32>(0.0);
+  for (var k = 0u; k < 5u; k = k + 1u) {
+    let diff = candD2[k] - minD2;
+    if (diff < band) {
+      let w = 1.0 - diff / band;
+      wSum = wSum + w;
+      outBary = outBary + w * candBary[k];
+      outTp = outTp + w * candTp[k];
+      outSp = outSp + w * candSp[k];
+    }
+  }
+  let invW = 1.0 / max(wSum, 1e-12);
+  outBary = outBary * invW;
+  outTp = outTp * invW;
+  outSp = outSp * invW;
+  return TriSegResult(outBary, outTp, outSp, dot(outTp - outSp, outTp - outSp));
 }
 
 fn eval_box_or_cyl_gap_normal(c: AnalyticCollider, p: vec3<f32>, ctype: u32) -> vec4<f32> {
@@ -305,7 +364,11 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s0 = gap - minGap;
     let dp = bary.x * d0 + bary.y * d1 + bary.z * d2;
     let dn = dot(normal, dp);
-    if (s0 > 0.0 && s0 + dn < 0.0) {
+    if (s0 <= 0.0) {
+      if (dn < 0.0) {
+        tMin = 0.0;
+      }
+    } else if (s0 + dn < 0.0) {
       let t = clamp((s0 / (-dn)) * params.gamma, 0.0, 1.0);
       tMin = min(tMin, t);
     }
@@ -313,8 +376,14 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (tMin < 1.0) {
     let bits = bitcast<u32>(tMin);
-    atomicMin(&fractionsU32[t0], bits);
-    atomicMin(&fractionsU32[t1], bits);
-    atomicMin(&fractionsU32[t2], bits);
+    if ((flags0 & 1u) == 0u) {
+      atomicMin(&fractionsU32[t0], bits);
+    }
+    if ((bitcast<u32>(candPin[t1].w) & 1u) == 0u) {
+      atomicMin(&fractionsU32[t1], bits);
+    }
+    if ((bitcast<u32>(candPin[t2].w) & 1u) == 0u) {
+      atomicMin(&fractionsU32[t2], bits);
+    }
   }
 }

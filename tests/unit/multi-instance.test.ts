@@ -4,6 +4,7 @@ import {
   SoftBodyPresets,
   createClothGrid,
   createTetBox,
+  createTetSphere,
   createWorld,
 } from '../../src/index.ts';
 
@@ -415,6 +416,135 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
       if (pDrop[i]! < minYDrop) minYDrop = pDrop[i]!;
     }
     expect(minYDrop).toBeGreaterThan(maxYSleep - 0.03);
+
+    world.dispose();
+  });
+
+  it('prevents thin capsule bars from skewering coarse soft-body triangles on cpu-ref when analyticSurfaceContact is enabled', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 240,
+      solverIterations: 5,
+      contact: {
+        dat: true,
+        tetInversionGuard: true,
+        selfContact: false,
+        bodyContactRadius: 0.004,
+        bodyContactStiffness: 1600,
+        analyticSurfaceContact: true,
+      },
+    });
+
+    const pegTopY = 0.25;
+    const pegR = 0.012;
+    world.addCollider({
+      type: 'capsule',
+      a: [0, 0.05, 0],
+      b: [0, pegTopY, 0],
+      radius: pegR,
+      friction: 0.25,
+    });
+
+    const sphere = createTetSphere({ radius: 0.058, resolution: 2, center: [0.004, pegTopY + 0.085, 0.004] });
+    const orb = world.addSoftBody({
+      positions: sphere.positions,
+      tetrahedra: sphere.tetrahedra,
+      selfContact: false,
+      material: {
+        ...SoftBodyPresets.rubber,
+        density: 380,
+        youngModulus: 60_000,
+        poissonRatio: 0.41,
+        dampingRate: 0.35,
+        strainDamping: 0.002,
+      },
+    });
+
+    let minComDistToPeg = Infinity;
+    for (let k = 0; k < 8; k++) {
+      world.step(12);
+      const pos = await orb.readPositions();
+      let avgX = 0, avgY = 0, avgZ = 0;
+      const nV = pos.length / 3;
+      for (let i = 0; i < nV; i++) {
+        avgX += pos[i * 3]!;
+        avgY += pos[i * 3 + 1]!;
+        avgZ += pos[i * 3 + 2]!;
+      }
+      avgX /= nV; avgY /= nV; avgZ /= nV;
+      const clY = Math.max(0.05, Math.min(pegTopY, avgY));
+      const d = Math.hypot(avgX, avgY - clY, avgZ);
+      if (d < minComDistToPeg) minComDistToPeg = d;
+    }
+
+    expect(minComDistToPeg).toBeGreaterThan(0.045);
+    world.dispose();
+  });
+
+  it('zeros velocity and contact telemetry on disabled bodies and keeps stitched groups sleep-coupled', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 200,
+      solverIterations: 4,
+      sleeping: {
+        enabled: true,
+        speedThreshold: 0.08,
+        quietTime: 0.03,
+      },
+      contact: {
+        dat: true,
+        selfContact: false,
+        bodyContactRadius: 0.01,
+        bodyContactStiffness: 1200,
+      },
+    });
+
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8 });
+
+    // 1. Moving body touching ground -> setEnabled(false) must report zero dynamic/contact telemetry
+    const boxM = createTetBox({ size: [0.12, 0.12, 0.12], cells: [1, 1, 1], center: [2.0, 0.062, 0] });
+    const pooled = world.addSoftBody({
+      positions: boxM.positions,
+      tetrahedra: boxM.tetrahedra,
+      material: SoftBodyPresets.rubber,
+    });
+    pooled.applyImpulse([0, -0.5, 0]);
+    world.step(3);
+    pooled.setEnabled(false);
+
+    const telDisabled = (await world.readTelemetry()).find((t) => t.bodyId === pooled.id)!;
+    expect(telDisabled.maxSpeed).toBe(0);
+    expect(telDisabled.kineticEnergy).toBe(0);
+    expect(telDisabled.contactVertexCount).toBe(0);
+    expect(telDisabled.totalContactLoad).toBe(0);
+
+    // 2. Stitched pair in separate solverGroups: resting panelA stitched to falling panelB must stay awake
+    const gA = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.005, 0] });
+    const gB = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0.22, 0.35, 0] });
+    const panelA = world.addCloth({
+      positions: gA.positions,
+      triangles: gA.triangles,
+      material: { ...ClothPresets.cotton, dampingRate: 30.0 },
+    });
+    const panelB = world.addCloth({
+      positions: gB.positions,
+      triangles: gB.triangles,
+      material: { ...ClothPresets.cotton, dampingRate: 0.1 },
+    });
+    world.addStitch({
+      bodyA: panelA,
+      vertexA: 2,
+      bodyB: panelB,
+      edgeVertexB0: 0,
+      edgeVertexB1: 3,
+      ratio: 0.5,
+      stiffness: 800,
+    });
+
+    // Step 12 substeps (> quietTime = 0.03s = 6 substeps): panelB is falling fast so panelA must NOT sleep
+    world.step(12);
+    expect(panelB.isSleeping).toBe(false);
+    expect(panelA.isSleeping).toBe(false);
 
     world.dispose();
   });

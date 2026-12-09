@@ -3,7 +3,7 @@
 // Computes: center of mass, total mass, mass-weighted mean velocity, kinetic energy,
 // max vertex speed, world-space AABB, active collider contact vertex count, grounded mass,
 // and total analytic collider contact normal load.
-// Storage buffers: 7 (<= 8 WebGPU baseline limit).
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct TelemetryParams {
   numBodies: u32,
@@ -37,6 +37,7 @@ struct AnalyticCollider {
 @group(0) @binding(5) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(6) var<storage, read_write> outTelemetry: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> wakeSticky: array<u32>;
+@group(0) @binding(8) var<storage, read> candPin: array<vec4<f32>>;
 
 var<workgroup> smComM: array<vec4<f32>, 128>;
 var<workgroup> smVelKe: array<vec4<f32>, 128>;
@@ -105,44 +106,49 @@ fn reduce_body_telemetry(
   var contactCnt = 0.0;
   var groundedM = 0.0;
 
+  let isDisabled = (vCnt == 0u) || ((bitcast<u32>(candPin[vOff].w) & 0x20000000u) != 0u);
+
   for (var i = lane; i < vCnt; i = i + 128u) {
     let gv = vOff + i;
     let pm = posMass[gv];
     let p = pm.xyz;
     let m = pm.w;
-    let v = velCurr[gv].xyz;
-    let spd2 = dot(v, v);
-    let spd = sqrt(spd2);
 
     com = com + m * p;
     massSum = massSum + m;
-    mom = mom + m * v;
-    ke = ke + 0.5 * m * spd2;
     lo = min(lo, p);
     hi = max(hi, p);
-    maxSpd = max(maxSpd, spd);
 
-    if (params.numColliders > 0u && params.bodyContactStiffness > 0.0) {
-      let bFilter = range.w;
-      let bGroup = bFilter & 0xffffu;
-      let bMask = bFilter >> 16u;
-      let r = select(params.bodyContactRadius, vertProps[gv].w, vertProps[gv].w > 0.0);
-      var vInContact = false;
-      for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
-        let col = colliders[cIdx];
-        if (col.info.y < 0.5) { continue; }
-        let cFilter = bitcast<u32>(col.p0.w);
-        if (((bGroup & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & bMask) == 0u)) { continue; }
-        let gap = eval_sdf_gap(col, p);
-        let pen = max(r - gap, 0.0);
-        if (pen > 0.0) {
-          vInContact = true;
-          loadSum = loadSum + params.bodyContactStiffness * (pen / r) * pen;
+    if (!isDisabled) {
+      let v = velCurr[gv].xyz;
+      let spd2 = dot(v, v);
+      let spd = sqrt(spd2);
+      mom = mom + m * v;
+      ke = ke + 0.5 * m * spd2;
+      maxSpd = max(maxSpd, spd);
+
+      if (params.numColliders > 0u && params.bodyContactStiffness > 0.0) {
+        let bFilter = range.w;
+        let bGroup = bFilter & 0xffffu;
+        let bMask = bFilter >> 16u;
+        let r = select(params.bodyContactRadius, vertProps[gv].w, vertProps[gv].w > 0.0);
+        var vInContact = false;
+        for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
+          let col = colliders[cIdx];
+          if (col.info.y < 0.5) { continue; }
+          let cFilter = bitcast<u32>(col.p0.w);
+          if (((bGroup & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & bMask) == 0u)) { continue; }
+          let gap = eval_sdf_gap(col, p);
+          let pen = max(r - gap, 0.0);
+          if (pen > 0.0) {
+            vInContact = true;
+            loadSum = loadSum + params.bodyContactStiffness * (pen / r) * pen;
+          }
         }
-      }
-      if (vInContact) {
-        contactCnt = contactCnt + 1.0;
-        groundedM = groundedM + m;
+        if (vInContact) {
+          contactCnt = contactCnt + 1.0;
+          groundedM = groundedM + m;
+        }
       }
     }
   }

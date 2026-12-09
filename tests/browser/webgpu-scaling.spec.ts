@@ -1167,4 +1167,246 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     // Sphere center (r=0.058) must stay strictly outside the peg tip (r=0.012); never skewered!
     expect(res.minComDistToPeg, 'coarse orb must not be skewered by thin peg tip').toBeGreaterThan(0.045);
   });
+
+  test('preserves sNaN-pattern collisionMask bits, pinned targets under analyticSurfaceContact (+ CPU parity), stale-export readPositions, disabled telemetry, and 0-substep AABB guard', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE, THREE_GPU } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Signaling-NaN collisionMask bit-preservation:
+      //    group = 0x0001, mask = 0xffbf (excludes layer 6 = 0x0040) packs to 0xffbf0001 (IEEE-754 sNaN!).
+      //    A cloth on layer 0x0040 must NOT collide with the sphere.
+      const maskWorld = await Nedo.createWorld({
+        fixedDt: 1 / 240,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: false, bodyContactRadius: 0.006, bodyContactStiffness: 1500 },
+      });
+      maskWorld.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      maskWorld.addCollider({
+        type: 'sphere',
+        center: [0, 0.22, 0],
+        radius: 0.14,
+        collisionGroup: 0x0001,
+        collisionMask: 0xffbf, // excludes 0x0040!
+      });
+      const gLayer6 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.40, 0] });
+      const clothLayer6 = maskWorld.addCloth({
+        positions: gLayer6.positions,
+        triangles: gLayer6.triangles,
+        material: Nedo.ClothPresets.cotton,
+        collisionGroup: 0x0040,
+        collisionMask: 0xffff,
+      });
+      maskWorld.step(70);
+      const pLayer6 = await clothLayer6.readPositions();
+      const layer6CenterY = pLayer6[4 * 3 + 1]!;
+      maskWorld.dispose();
+
+      // 1b. Separated selfContact:false bodies inside a world with contact.selfContact:true + refreshMode:'dat-exact'
+      //     must fall freely past budgetRadius (0.01275 m) when refreshFlag[1] (anyNeedsHash) is 0.
+      const exactWorld = await Nedo.createWorld({
+        fixedDt: 1 / 240,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: true, refreshMode: 'dat-exact', queryRadius: 0.03 },
+      });
+      exactWorld.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const sepBoxA = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [-1.2, 0.5, 0] });
+      const sepBoxB = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [1, 1, 1], center: [1.2, 0.5, 0] });
+      const sepA = exactWorld.addSoftBody({
+        positions: sepBoxA.positions,
+        tetrahedra: sepBoxA.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+        selfContact: false,
+      });
+      exactWorld.addSoftBody({
+        positions: sepBoxB.positions,
+        tetrahedra: sepBoxB.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+        selfContact: false,
+      });
+      exactWorld.step(40);
+      const pSepA = await sepA.readPositions();
+      const sepADrop = 0.5 - (pSepA[1]! + pSepA[4]! + pSepA[7]! + pSepA[10]! + pSepA[13]! + pSepA[16]! + pSepA[19]! + pSepA[22]!) / 8;
+      exactWorld.dispose();
+
+      // 2. Pinned vertex exact target tracking under analyticSurfaceContact + WebGPU vs CPU parity (< 1e-4)
+      const makeSurfWorld = async (backend: 'webgpu' | 'cpu-ref') => {
+        const w = await Nedo.createWorld({
+          backend,
+          fixedDt: 1 / 240,
+          solverIterations: 5,
+          contact: {
+            dat: true,
+            selfContact: false,
+            bodyContactRadius: 0.005,
+            bodyContactStiffness: 1400,
+            analyticSurfaceContact: true,
+          },
+        });
+        if (w.device) w.device.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+        // Horizontal capsule bar directly beneath cloth and touching its pinned front corners
+        w.addCollider({
+          type: 'capsule',
+          a: [-0.25, 0.18, 0.0],
+          b: [0.25, 0.18, 0.0],
+          radius: 0.025,
+          friction: 0.3,
+        });
+        const cg = Nedo.createClothGrid({ width: 0.24, height: 0.24, segmentsX: 2, segmentsY: 2, center: [0, 0.22, 0] });
+        const cloth = w.addCloth({
+          positions: cg.positions,
+          triangles: cg.triangles,
+          material: Nedo.ClothPresets.canvas,
+          pinnedVertices: [0, 2],
+        });
+        return { w, cloth, cg };
+      };
+
+      const gpuSurf = await makeSurfWorld('webgpu');
+      const cpuSurf = await makeSurfWorld('cpu-ref');
+      // Drive pinned vertices [0, 2] downward right past/along the capsule collider
+      const pinTargets = new Float32Array([
+        -0.12, 0.14, -0.12,
+         0.12, 0.14, -0.12,
+      ]);
+      gpuSurf.cloth.setPinTargets([0, 2], pinTargets);
+      cpuSurf.cloth.setPinTargets([0, 2], pinTargets);
+      gpuSurf.w.step(10);
+      cpuSurf.w.step(10);
+      const pGpuSurf = await gpuSurf.cloth.readPositions();
+      const pCpuSurf = await cpuSurf.cloth.readPositions();
+      const pin0Err = Math.hypot(
+        pGpuSurf[0]! - pinTargets[0]!,
+        pGpuSurf[1]! - pinTargets[1]!,
+        pGpuSurf[2]! - pinTargets[2]!,
+      );
+      let maxSurfParityErr = 0;
+      for (let i = 0; i < pGpuSurf.length; i++) {
+        maxSurfParityErr = Math.max(maxSurfParityErr, Math.abs(pGpuSurf[i]! - pCpuSurf[i]!));
+      }
+      gpuSurf.w.dispose();
+      cpuSurf.w.dispose();
+
+      // 3. Stale-export readPositions + disabled GPU telemetry + 0-substep ThreeSyncGroup AABB guard
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const poolWorld = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 120,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: false, bodyContactRadius: 0.01, bodyContactStiffness: 1200 },
+      });
+      poolWorld.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+      const boxMesh = Nedo.createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [0, 0.072, 0] });
+      const body = poolWorld.addSoftBody({
+        positions: boxMesh.positions,
+        tetrahedra: boxMesh.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+      });
+
+      // Step once with exportRender=true to seed packedPos at y ~ 0.072
+      poolWorld.step(1);
+      // Apply 4.5 N·s upward impulse to 3.02 kg rubber cube (v0 ~ 1.49 m/s) and step 8 substeps with exportRender:false
+      body.applyImpulse([0, 4.5, 0]);
+      const encNoExport = dev.createCommandEncoder();
+      poolWorld.encodeStep(encNoExport, 8, { exportRender: false });
+      dev.queue.submit([encNoExport.finish()]);
+      const posAfterNoExport = await body.readPositions();
+      let meanYNoExport = 0;
+      for (let i = 1; i < posAfterNoExport.length; i += 3) meanYNoExport += posAfterNoExport[i]!;
+      meanYNoExport /= boxMesh.vertexCount;
+
+      // Also test setRenderExportEnabled(false) -> step(6) -> setRenderExportEnabled(true) -> readPositions()
+      body.setRenderExportEnabled(false);
+      poolWorld.step(6);
+      body.setRenderExportEnabled(true);
+      const posAfterReenableExport = await body.readPositions();
+      let meanYReenableExport = 0;
+      for (let i = 1; i < posAfterReenableExport.length; i += 3) meanYReenableExport += posAfterReenableExport[i]!;
+      meanYReenableExport /= boxMesh.vertexCount;
+
+      // Move body onto floor with downward velocity, disable it, and check GPU readTelemetry()
+      body.reset(boxMesh.positions);
+      body.applyImpulse([0, -0.8, 0]);
+      poolWorld.step(2);
+      body.setEnabled(false);
+      poolWorld.step(1); // flush disabled flag + disabled bodyAabb = (0,0,0)
+      const telDisabled = (await poolWorld.readTelemetry()).find((t) => t.bodyId === body.id)!;
+
+      // Bind mesh + ThreeSyncGroup with autoUpdateBounds: true, respawn at Y = 2.2 m, then run 0-substep advanceAndSync!
+      const geom = NedoThree.createGeometryFromTetMesh(boxMesh.positions, boxMesh.tetrahedra);
+      const mesh = new THREE.Mesh(geom, new THREE.MeshBasicMaterial());
+      const binding = NedoThree.createThreeBinding({
+        renderer,
+        world: poolWorld,
+        body,
+        mesh,
+        disableFrustumCulling: false,
+      });
+      const syncGroup = NedoThree.createThreeSyncGroup({
+        renderer,
+        world: poolWorld,
+        bindings: [binding],
+        autoUpdateBounds: true,
+        boundsUpdateInterval: 1,
+      });
+
+      const highPos = new Float32Array(boxMesh.positions.length);
+      for (let i = 0; i < boxMesh.vertexCount; i++) {
+        highPos[i * 3] = boxMesh.positions[i * 3]!;
+        highPos[i * 3 + 1] = boxMesh.positions[i * 3 + 1]! + 2.1;
+        highPos[i * 3 + 2] = boxMesh.positions[i * 3 + 2]!;
+      }
+      body.setEnabled(true);
+      body.reset(highPos);
+      geom.computeBoundingSphere();
+      geom.boundingSphere!.center.set(0, 2.17, 0);
+
+      // Simulate a 0-substep high-refresh frame (dt = 0.0005 < fixedDt = 1/120):
+      // sync() runs BEFORE any substep has recomputed bodyAabbs (which still holds (0,0,0) META_DISABLED!).
+      const zeroSubsteps = syncGroup.advanceAndSync(0.0005);
+      await dev.queue.onSubmittedWorkDone();
+      await new Promise((r) => setTimeout(r, 15));
+      const sphereYAfterZeroSubstep = geom.boundingSphere!.center.y;
+
+      syncGroup.dispose();
+      binding.dispose();
+      poolWorld.dispose();
+      renderer.dispose();
+
+      return {
+        gpuErrors,
+        layer6CenterY,
+        sepADrop,
+        pin0Err,
+        maxSurfParityErr,
+        meanYNoExport,
+        meanYReenableExport,
+        telDisabledMaxSpeed: telDisabled.maxSpeed,
+        telDisabledContactCount: telDisabled.contactVertexCount,
+        zeroSubsteps,
+        sphereYAfterZeroSubstep,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.layer6CenterY, 'sNaN collisionMask 0xffbf must not collide with layer 0x0040').toBeLessThan(0.24);
+    expect(res.sepADrop, 'separated selfContact:false bodies in dat-exact world must not be trapped in budgetRadius').toBeGreaterThan(0.10);
+    expect(res.pin0Err, 'pinned vertices must reach exact pinTarget under analyticSurfaceContact').toBeLessThan(1e-5);
+    expect(res.maxSurfParityErr, 'WebGPU vs CPU parity on analyticSurfaceContact').toBeLessThan(1e-4);
+    expect(res.meanYNoExport, 'readPositions after encodeStep({exportRender:false}) must read fresh posMass').toBeGreaterThan(0.11);
+    expect(res.meanYReenableExport, 'readPositions after setRenderExportEnabled(true) must not read stale packedPos').toBeGreaterThan(0.14);
+    expect(res.telDisabledMaxSpeed, 'disabled body telemetry maxSpeed must be 0').toBe(0);
+    expect(res.telDisabledContactCount, 'disabled body telemetry contactVertexCount must be 0').toBe(0);
+    expect(res.zeroSubsteps).toBe(0);
+    expect(res.sphereYAfterZeroSubstep, '0-substep sync must not overwrite boundingSphere with stale (0,0,0) AABB').toBeGreaterThan(1.5);
+  });
 });

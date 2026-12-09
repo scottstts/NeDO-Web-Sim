@@ -119,6 +119,7 @@ async function main(): Promise<void> {
   let queue: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void)[] = [];
   let prev = performance.now();
+  let lastInteraction = prev;
 
   async function load(id: StudyId, keepCamera: boolean): Promise<void> {
     ready = false;
@@ -165,6 +166,7 @@ async function main(): Promise<void> {
     stampTime.fill(-1);
     resetGovernor();
     prev = performance.now();
+    lastInteraction = prev;
     study = next;
     ready = true;
   }
@@ -232,10 +234,10 @@ async function main(): Promise<void> {
     firmVal.textContent = `${firmEl.value} kPa`;
     study?.grasp?.setFirmness(Number(firmEl.value) * 1000);
   });
-  autoBtn.addEventListener('click', () => setAuto(!(study?.grasp?.auto ?? false)));
-  document.getElementById('impulse-btn')!.addEventListener('click', () => study?.impulse?.());
-  document.getElementById('drop-btn')!.addEventListener('click', () => study?.drop?.());
-  document.getElementById('reset-btn')!.addEventListener('click', () => void setStudy(studyId));
+  autoBtn.addEventListener('click', () => { lastInteraction = performance.now(); setAuto(!(study?.grasp?.auto ?? false)); });
+  document.getElementById('impulse-btn')!.addEventListener('click', () => { lastInteraction = performance.now(); study?.impulse?.(); });
+  document.getElementById('drop-btn')!.addEventListener('click', () => { lastInteraction = performance.now(); study?.drop?.(); });
+  document.getElementById('reset-btn')!.addEventListener('click', () => { lastInteraction = performance.now(); void setStudy(studyId); });
   pauseBtn.addEventListener('click', () => setPaused(!paused));
   for (const b of studyButtons) b.addEventListener('click', () => void setStudy(b.dataset.study ?? 'grasp'));
   function setPaused(p: boolean): void {
@@ -260,11 +262,42 @@ async function main(): Promise<void> {
   const dragPoint = new THREE.Vector3();
   const dragOffset = new THREE.Vector3();
   const camDir = new THREE.Vector3();
+  const pickTmpWorld = new THREE.Vector3();
+  const pickTmpNdc = new THREE.Vector3();
   let dragPointer = -1;
   function aim(ev: PointerEvent): void {
     const rect = canvas.getBoundingClientRect();
     ndc.set(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1);
     raycaster.setFromCamera(ndc, camera);
+  }
+  function pickGrabTarget(ev: PointerEvent, targets: readonly THREE.Object3D[]): THREE.Intersection | null {
+    aim(ev);
+    const hits = raycaster.intersectObjects(targets as THREE.Object3D[], true);
+    if (hits.length > 0) return hits[0];
+    // Thin swinging links (e.g. 42 mm brass rods) can move several pixels during click press;
+    // allow a tight 22 CSS-pixel screen-space pick tolerance while keeping open background free for OrbitControls.
+    const rect = canvas.getBoundingClientRect();
+    let bestD2 = 22 * 22;
+    let bestObj: THREE.Object3D | null = null;
+    const bestPt = new THREE.Vector3();
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      t.getWorldPosition(pickTmpWorld);
+      pickTmpNdc.copy(pickTmpWorld).project(camera);
+      if (pickTmpNdc.z < -1 || pickTmpNdc.z > 1) continue;
+      const sx = rect.left + ((pickTmpNdc.x + 1) / 2) * rect.width;
+      const sy = rect.top + ((1 - pickTmpNdc.y) / 2) * rect.height;
+      const dx = ev.clientX - sx;
+      const dy = ev.clientY - sy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        bestObj = t;
+        bestPt.copy(pickTmpWorld);
+      }
+    }
+    if (!bestObj) return null;
+    return { object: bestObj, point: bestPt, distance: camera.position.distanceTo(bestPt) } as THREE.Intersection;
   }
   function endDrag(): void {
     if (dragPointer < 0) return;
@@ -277,17 +310,16 @@ async function main(): Promise<void> {
   canvas.addEventListener('pointerdown', (ev) => {
     const g = study?.grab;
     if (!g || ev.button !== 0 || dragPointer >= 0 || paused) return;
-    aim(ev);
-    const hits = raycaster.intersectObjects(g.targets as THREE.Object3D[], true);
-    if (hits.length === 0) return;
+    const hit = pickGrabTarget(ev, g.targets);
+    if (!hit) return;
     controls.enabled = false;
     dragPointer = ev.pointerId;
     canvas.setPointerCapture(ev.pointerId);
     canvas.style.cursor = 'grabbing';
     camera.getWorldDirection(camDir);
-    dragPlane.setFromNormalAndCoplanarPoint(camDir, hits[0].point);
-    g.anchor(dragOffset, hits[0]).sub(hits[0].point); // keeps the hold point where it is at the moment of the pick
-    g.begin(hits[0]);
+    dragPlane.setFromNormalAndCoplanarPoint(camDir, hit.point);
+    g.anchor(dragOffset, hit).sub(hit.point); // keeps the hold point where it is at the moment of the pick
+    g.begin(hit);
   }, { capture: true });
   canvas.addEventListener('pointermove', (ev) => {
     const g = study?.grab;
@@ -296,8 +328,7 @@ async function main(): Promise<void> {
       aim(ev);
       if (raycaster.ray.intersectPlane(dragPlane, dragPoint)) g.move(dragPoint.add(dragOffset));
     } else if (dragPointer < 0 && ev.buttons === 0) {
-      aim(ev);
-      canvas.style.cursor = raycaster.intersectObjects(g.targets as THREE.Object3D[], true).length > 0 ? 'grab' : '';
+      canvas.style.cursor = pickGrabTarget(ev, g.targets) !== null ? 'grab' : '';
     }
   });
   canvas.addEventListener('pointerup', (ev) => { if (ev.pointerId === dragPointer) endDrag(); });
@@ -487,7 +518,7 @@ async function main(): Promise<void> {
   let fpsFrames = 0;
   let fpsTime = prev;
   let fps = 0;
-  let lastInteraction = prev;
+  lastInteraction = prev;
   canvas.addEventListener('pointerdown', () => { lastInteraction = performance.now(); });
   canvas.addEventListener('wheel', () => { lastInteraction = performance.now(); }, { passive: true });
 
@@ -573,14 +604,16 @@ async function main(): Promise<void> {
     grabPoint: () => {
       const g = study?.grab;
       if (!g) return null;
+      scene.updateMatrixWorld();
+      camera.updateMatrixWorld();
       const p = g.anchor(new THREE.Vector3()).project(camera);
       const rect = canvas.getBoundingClientRect();
       return { x: rect.left + ((p.x + 1) / 2) * rect.width, y: rect.top + ((1 - p.y) / 2) * rect.height };
     },
     grabbing: () => dragPointer >= 0,
     setAuto,
-    impulse: () => study?.impulse?.(),
-    drop: () => study?.drop?.(),
+    impulse: () => { lastInteraction = performance.now(); study?.impulse?.(); },
+    drop: () => { lastInteraction = performance.now(); study?.drop?.(); },
     setPaused,
     camera,
     controls,
