@@ -115,8 +115,14 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   if (i >= params.numVerts) { return; }
 
-  let cur = candPin[i].xyz;
-  let flags = bitcast<u32>(candPin[i].w);
+  let curVec = candPin[i];
+  let flags = bitcast<u32>(curVec.w);
+  if ((flags & 0x8000u) != 0u) {
+    dispBuf[i] = vec4<f32>(0.0);
+    atomicStore(&fractionsU32[i], bitcast<u32>(1.0));
+    return;
+  }
+  let cur = curVec.xyz;
   let isPinned = (flags & 1u) != 0u;
   let d = proposed[i].xyz - cur;
   dispBuf[i] = vec4<f32>(d, 0.0);

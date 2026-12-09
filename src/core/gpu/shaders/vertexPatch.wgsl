@@ -5,10 +5,10 @@
 // Storage buffers: 5 (<= 8 WebGPU baseline limit).
 
 struct PatchParams {
-  count: u32,       // apply_vertex_patches: numOps; apply_range_impulse: vertCount
-  start: u32,       // apply_range_impulse: global vertOffset
-  skipPinned: u32,  // apply_range_impulse: 1 = skip pinned vertices
-  _pad: u32,
+  count: u32,       // apply_vertex_patches: numOps; apply_range_*: vertCount
+  start: u32,       // apply_range_*: global vertOffset
+  arg2: u32,        // apply_range_impulse: skipPinned; apply_range_flags: clearMask
+  arg3: u32,        // apply_range_flags: setMask
   dv: vec4<f32>,    // apply_range_impulse: velocity delta (xyz)
 }
 
@@ -68,10 +68,20 @@ fn apply_range_impulse(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.count) { return; }
 
   let v = params.start + i;
-  if (params.skipPinned != 0u) {
+  if (params.arg2 != 0u) {
     let flags = bitcast<u32>(candPin[v].w);
     if ((flags & 1u) != 0u) { return; }
   }
   let cur = velCurr[v].xyz;
   velCurr[v] = vec4<f32>(cur + params.dv.xyz, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn apply_range_flags(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.count) { return; }
+
+  let v = params.start + i;
+  let flags = (bitcast<u32>(candPin[v].w) & (~params.arg2)) | params.arg3;
+  candPin[v].w = bitcast<f32>(flags);
 }

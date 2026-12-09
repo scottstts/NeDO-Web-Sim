@@ -95,6 +95,8 @@ export interface PackedWorldData {
   vertProps: Float32Array;     // [N * 4] x=damping, y=friction, z=clothFriction, w=contactRadius (0=world default)
   bodyParams: Float32Array;    // [numBodies * 4] x=strainDamping (Rayleigh beta s)
   bodyRanges: Uint32Array;     // [numBodies * 4] x=vertOffset, y=vertCount, z=bodyId, w=0
+  groupRanges: Uint32Array;    // [numGroups * 4] x=startVert, y=spanVerts, z=0, w=0
+  maxGroupSpan: number;
   // Cloth
   clothFaces: Uint32Array;     // [numClothFaces * 4]
   clothDmInv: Float32Array;    // [numClothFaces * 4]
@@ -184,6 +186,7 @@ interface TopologyResources {
   numSurfEdges: number;
   numBodies: number;
   bodyIds: number[];
+  maxGroupSpan: number;
   vtCap: number;
   eeCap: number;
   // Core state buffers
@@ -209,6 +212,7 @@ interface TopologyResources {
   proposed: GPUBuffer;
   groupStats: GPUBuffer;
   groupState: GPUBuffer;
+  groupRanges: GPUBuffer;
   poolBuckets: GPUBuffer;
   // Graph CSR
   graphRowPtr: GPUBuffer;
@@ -699,6 +703,7 @@ export class GpuSolverBackend {
       initGroupState[g * 4 + 3] = 1.0;
     }
     const groupState = mkData('groupState', initGroupState);
+    const groupRanges = mkData('groupRanges', data.groupRanges.length ? data.groupRanges : new Uint32Array(4));
     const poolBuckets = mkBuf('poolBuckets', G * POOL_BUCKETS * 96 * 4);
 
     // GNN Graph CSR
@@ -912,12 +917,12 @@ export class GpuSolverBackend {
       bgDatTet = bg(tp.pDatTet, [uDatTet, candPin, dispBuf, tets, tetData, fractionsU32]);
     }
     const bgVertexBase = bg(c.pVertexBase, [uVertexBase, posMass, candPin, inertial, extForce, vertProps, analyticColliders, gradBuf]);
-    const bgGatherFace = bgL(c.bglGather, [uGather, v2fRowPtr, v2fColIdx, faceCornerGrad, v2fRowPtr, v2fColIdx, faceCornerGrad, gradBuf]);
-    const bgGatherHinge = bgL(c.bglGather, [uGather, v2hRowPtr, v2hColIdx, hingeCornerGrad, v2hRowPtr, v2hColIdx, hingeCornerGrad, gradBuf]);
-    const bgGatherClothPair = bgL(c.bglGather, [uGather, v2fRowPtr, v2fColIdx, faceCornerGrad, v2hRowPtr, v2hColIdx, hingeCornerGrad, gradBuf]);
-    const bgGatherTet = bgL(c.bglGather, [uGather, v2tRowPtr, v2tColIdx, tetCornerGrad, v2tRowPtr, v2tColIdx, tetCornerGrad, gradBuf]);
+    const bgGatherFace = bgL(c.bglGather, [uGather, v2fRowPtr, v2fColIdx, faceCornerGrad, v2fRowPtr, v2fColIdx, faceCornerGrad, gradBuf, candPin]);
+    const bgGatherHinge = bgL(c.bglGather, [uGather, v2hRowPtr, v2hColIdx, hingeCornerGrad, v2hRowPtr, v2hColIdx, hingeCornerGrad, gradBuf, candPin]);
+    const bgGatherClothPair = bgL(c.bglGather, [uGather, v2fRowPtr, v2fColIdx, faceCornerGrad, v2hRowPtr, v2hColIdx, hingeCornerGrad, gradBuf, candPin]);
+    const bgGatherTet = bgL(c.bglGather, [uGather, v2tRowPtr, v2tColIdx, tetCornerGrad, v2tRowPtr, v2tColIdx, tetCornerGrad, gradBuf, candPin]);
     const bgConstraints = bg(c.pConstraints, [uConstraints, candPin, posMass, springsBuf, stitchesBuf, gradBuf]);
-    const bgNnReduce = bgL(c.bglNnReduce, [uNnReduce, gradBuf, candPin, rawGrad, groupStats, groupState]);
+    const bgNnReduce = bgL(c.bglNnReduce, [uNnReduce, gradBuf, candPin, rawGrad, groupStats, groupState, groupRanges]);
     const bgNnEncode = bg(c.pNnEncode, [uNnStage, rawGrad, histGrad, histUpd, candPin, groupState, this.weightsBuf, h0AndV]);
     const bgNnUpdate = bg(c.pNnUpdate, [uNnStage, h0AndV, graphRowPtr, graphColIdx, candPin, this.weightsBuf, direction, poolBuckets]);
     const bgNnFinish = bg(c.pNnScaleHead, [uNnStage, poolBuckets, groupStats, this.weightsFp32Buf, groupState]);
@@ -941,12 +946,13 @@ export class GpuSolverBackend {
       numSurfEdges: data.numSurfEdges,
       numBodies,
       bodyIds,
+      maxGroupSpan: data.maxGroupSpan,
       vtCap,
       eeCap,
       posMass, velCurr, velPrev, inertial, candPin, pinTargets, extForce, vertProps, bodyParams,
       bodyRanges, telemetryOut, uTelemetry, bgTelemetry: null,
       gradBuf, rawGrad, histGrad, histUpd, h0AndV, direction, proposed,
-      groupStats, groupState, poolBuckets,
+      groupStats, groupState, groupRanges, poolBuckets,
       graphRowPtr, graphColIdx,
       clothFaces, clothDmInv, clothMat, faceCornerGrad, v2fRowPtr, v2fColIdx,
       hinges, hingeMat, hingeCornerGrad, v2hRowPtr, v2hColIdx,
@@ -1217,6 +1223,35 @@ export class GpuSolverBackend {
     pass.setBindGroup(0, r.bgVertexPatch);
     pass.dispatchWorkgroups(Math.ceil(vertCount / 64));
     pass.end();
+  }
+
+  encodeRangeFlags(
+    encoder: GPUCommandEncoder,
+    vertOffset: number,
+    vertCount: number,
+    clearMask: number,
+    setMask: number,
+  ): void {
+    if (!this.res || vertCount <= 0) return;
+    const r = this.res;
+    const u = this._u32Scratch;
+    const f = this._f32Scratch;
+    u[0] = vertCount;
+    u[1] = vertOffset;
+    u[2] = clearMask >>> 0;
+    u[3] = setMask >>> 0;
+    f[4] = 0; f[5] = 0; f[6] = 0; f[7] = 0;
+    this.stageCopy(encoder, r.uVertexPatch, 0, u, 32);
+
+    const pass = encoder.beginComputePass({ label: 'nedo-range-flags' });
+    pass.setPipeline(this.core.pApplyRangeFlags);
+    pass.setBindGroup(0, r.bgVertexPatch);
+    pass.dispatchWorkgroups(Math.ceil(vertCount / 64));
+    pass.end();
+  }
+
+  invalidateContactSnapshot(): void {
+    this.hasInitialSnapshot = false;
   }
 
   encodeUploadExtForceRange(
@@ -2107,10 +2142,10 @@ export class GpuSolverBackend {
 
         // 7a. NeDO Deformable GNN Forward + DAT / Commit
         if (runDef) {
-          if (res.numVerts <= 4096 && res.numGroups <= 8) {
-            pass.setPipeline(c.pNnReduceSingleWg);
+          if (res.maxGroupSpan <= 16384) {
+            pass.setPipeline(c.pNnReducePerGroup);
             pass.setBindGroup(0, res.bgNnReduce);
-            pass.dispatchWorkgroups(1);
+            pass.dispatchWorkgroups(res.numGroups);
           } else {
             pass.setPipeline(c.pNnReducePeak);
             pass.setBindGroup(0, res.bgNnReduce);
@@ -2393,8 +2428,8 @@ export class GpuSolverBackend {
    * Non-blocking single-in-flight poll of per-body max speeds for optional automatic sleeping.
    * Never stalls the main thread.
    */
-  pollBodyMaxSpeedsAsync(onResult: (maxSpeeds: Float32Array) => void): void {
-    if (this.disposed || this.sleepPollInFlight || !this.res || this.res.numBodies <= 0) return;
+  pollBodyMaxSpeedsAsync(onResult: (maxSpeeds: Float32Array) => void): boolean {
+    if (this.disposed || this.sleepPollInFlight || !this.res || this.res.numBodies <= 0) return false;
     const r = this.res;
     const dev = this.device;
     const numBodies = r.numBodies;
@@ -2439,6 +2474,7 @@ export class GpuSolverBackend {
       .catch(() => {
         this.sleepPollInFlight = false;
       });
+    return true;
   }
 
   async readDiagnostics(): Promise<GpuDiagnosticsData> {

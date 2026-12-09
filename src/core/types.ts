@@ -370,6 +370,8 @@ export interface ClothDescriptor {
   preserveRestCurvature?: boolean;
   /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
   selfContact?: boolean;
+  /** Whether this body starts enabled for simulation and collisions. Default: true. */
+  enabled?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -399,6 +401,8 @@ export interface SoftBodyDescriptor {
   restExclusionRadius?: number;
   /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
   selfContact?: boolean;
+  /** Whether this body starts enabled for simulation and collisions. Default: true. */
+  enabled?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -824,9 +828,16 @@ export interface DeformableBody {
   readonly vertexCount: number;
   readonly solverGroup: number;
   readonly isDisposed: boolean;
+  /** True when this body is active for simulation and collisions (toggle via `setEnabled()` without topology rebuild). */
+  readonly isEnabled: boolean;
   /** True when this body's solver group is currently asleep (requires `sleeping.enabled: true`). */
   readonly isSleeping: boolean;
 
+  /**
+   * Enables or disables simulation and collisions for this body without rebuilding world topology
+   * or invalidating GPU buffer slices (ideal for pooling, streaming, and off-screen culling).
+   */
+  setEnabled(enabled: boolean): void;
   /** Immediately wakes this body's solver group from sleep. */
   wake(): void;
 

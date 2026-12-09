@@ -120,15 +120,20 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts) { return; }
 
   let curVec = candPin[i];
-  let cur = curVec.xyz;
   let flags = bitcast<u32>(curVec.w);
+  if ((flags & 0x8000u) != 0u) {
+    dispBuf[i] = vec4<f32>(0.0);
+    atomicStore(&fractionsU32[i], bitcast<u32>(1.0));
+    return;
+  }
+  let cur = curVec.xyz;
   let isPinned = (flags & 1u) != 0u;
 
   var d: vec3<f32>;
   if (isPinned) {
     d = pinTargets[i].xyz - cur;
   } else {
-    let g = (flags >> 1u) & 0x7fffu;
+    let g = (flags >> 1u) & 0x3fffu;
     let stepScale = exp(groupState[g].xyz);
     d = stepScale * direction[i].xyz;
   }

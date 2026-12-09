@@ -185,9 +185,11 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= vParams.numVerts) { return; }
 
+  let cVec = candPin[i];
+  if ((bitcast<u32>(cVec.w) & 0x8000u) != 0u) { return; }
   let pm = posMass[i];
   let m = pm.w;
-  let x = candPin[i].xyz;
+  let x = cVec.xyz;
   let inert = inertial[i].xyz;
   let gVec = vec3<f32>(vParams.gravityX, vParams.gravityY, vParams.gravityZ);
 

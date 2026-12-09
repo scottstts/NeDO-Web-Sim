@@ -44,6 +44,7 @@ const WV_DIR2_B: u32 = 26016u;
 var<workgroup> sA: array<vec4<f16>, 192>;  // 64 verts x 3 vec4<f16> (BK=12, 1536 B)
 var<workgroup> sW: array<vec4<f16>, 300>;  // 12 K-rows x 25 vec4<f16> padded (2400 B)
 var<workgroup> sRed: array<vec4<f32>, 384>;// FP32 scratch for LN, pool, and dir2 (6144 B)
+var<workgroup> smSkip: u32;
 
 fn silu4(x: vec4<f32>) -> vec4<f32> {
   return x / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-40.0), vec4<f32>(40.0))));
@@ -187,6 +188,11 @@ fn nn_update(
   let tx = lid.x; // 0..7
   let ty = lid.y; // 0..15
   let tid = ty * 8u + tx;
+  // Bodies are 64-vertex aligned, so bit 15 (isInactive) at baseVid is uniform across this 64-vert tile
+  if (tid == 0u) {
+    smSkip = bitcast<u32>(candPin[baseVid].w) & 0x8000u;
+  }
+  if (workgroupUniformLoad(&smSkip) != 0u) { return; }
   let vid0 = baseVid + ty * 4u;
   let c0 = tx * 3u;
   let vBase = params.numVerts * 24u;
@@ -295,51 +301,23 @@ fn nn_update(
   let zA2 = xa2 * iX.z * owA + obA; let zB2 = xb2 * iX.z * owB + obB; let zC2 = xc2 * iX.z * owC + obC;
   let zA3 = xa3 * iX.w * owA + obA; let zB3 = xb3 * iX.w * owB + obB; let zC3 = xc3 * iX.w * owC + obC;
 
-  // 6. Coalesced striped group pool (unrolled — zero local array spills, 1 atomic per 64 verts!)
-  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x7fffu;
+  // 6. Coalesced striped group pool (64-vert body alignment guarantees single group per tile — zero cross-group CAS!)
+  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x3fffu;
   let bucket = (baseVid >> 6u) % params.poolBuckets;
   var sumA = vec4<f32>(0.0);
   var sumB = vec4<f32>(0.0);
   var sumC = vec4<f32>(0.0);
-  if (vid0 + 0u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 0u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + zA0; sumB = sumB + zB0; sumC = sumC + zC0; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, zA0.x); atomic_add_pool(bIdx + 1u, zA0.y); atomic_add_pool(bIdx + 2u, zA0.z); atomic_add_pool(bIdx + 3u, zA0.w);
-      atomic_add_pool(bIdx + 4u, zB0.x); atomic_add_pool(bIdx + 5u, zB0.y); atomic_add_pool(bIdx + 6u, zB0.z); atomic_add_pool(bIdx + 7u, zB0.w);
-      atomic_add_pool(bIdx + 8u, zC0.x); atomic_add_pool(bIdx + 9u, zC0.y); atomic_add_pool(bIdx + 10u, zC0.z); atomic_add_pool(bIdx + 11u, zC0.w);
-    }
+  if (vid0 + 0u < params.numVerts && (bitcast<u32>(candPin[vid0 + 0u].w) & 0x8000u) == 0u) {
+    sumA = sumA + zA0; sumB = sumB + zB0; sumC = sumC + zC0;
   }
-  if (vid0 + 1u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 1u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + zA1; sumB = sumB + zB1; sumC = sumC + zC1; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, zA1.x); atomic_add_pool(bIdx + 1u, zA1.y); atomic_add_pool(bIdx + 2u, zA1.z); atomic_add_pool(bIdx + 3u, zA1.w);
-      atomic_add_pool(bIdx + 4u, zB1.x); atomic_add_pool(bIdx + 5u, zB1.y); atomic_add_pool(bIdx + 6u, zB1.z); atomic_add_pool(bIdx + 7u, zB1.w);
-      atomic_add_pool(bIdx + 8u, zC1.x); atomic_add_pool(bIdx + 9u, zC1.y); atomic_add_pool(bIdx + 10u, zC1.z); atomic_add_pool(bIdx + 11u, zC1.w);
-    }
+  if (vid0 + 1u < params.numVerts && (bitcast<u32>(candPin[vid0 + 1u].w) & 0x8000u) == 0u) {
+    sumA = sumA + zA1; sumB = sumB + zB1; sumC = sumC + zC1;
   }
-  if (vid0 + 2u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 2u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + zA2; sumB = sumB + zB2; sumC = sumC + zC2; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, zA2.x); atomic_add_pool(bIdx + 1u, zA2.y); atomic_add_pool(bIdx + 2u, zA2.z); atomic_add_pool(bIdx + 3u, zA2.w);
-      atomic_add_pool(bIdx + 4u, zB2.x); atomic_add_pool(bIdx + 5u, zB2.y); atomic_add_pool(bIdx + 6u, zB2.z); atomic_add_pool(bIdx + 7u, zB2.w);
-      atomic_add_pool(bIdx + 8u, zC2.x); atomic_add_pool(bIdx + 9u, zC2.y); atomic_add_pool(bIdx + 10u, zC2.z); atomic_add_pool(bIdx + 11u, zC2.w);
-    }
+  if (vid0 + 2u < params.numVerts && (bitcast<u32>(candPin[vid0 + 2u].w) & 0x8000u) == 0u) {
+    sumA = sumA + zA2; sumB = sumB + zB2; sumC = sumC + zC2;
   }
-  if (vid0 + 3u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 3u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + zA3; sumB = sumB + zB3; sumC = sumC + zC3; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, zA3.x); atomic_add_pool(bIdx + 1u, zA3.y); atomic_add_pool(bIdx + 2u, zA3.z); atomic_add_pool(bIdx + 3u, zA3.w);
-      atomic_add_pool(bIdx + 4u, zB3.x); atomic_add_pool(bIdx + 5u, zB3.y); atomic_add_pool(bIdx + 6u, zB3.z); atomic_add_pool(bIdx + 7u, zB3.w);
-      atomic_add_pool(bIdx + 8u, zC3.x); atomic_add_pool(bIdx + 9u, zC3.y); atomic_add_pool(bIdx + 10u, zC3.z); atomic_add_pool(bIdx + 11u, zC3.w);
-    }
+  if (vid0 + 3u < params.numVerts && (bitcast<u32>(candPin[vid0 + 3u].w) & 0x8000u) == 0u) {
+    sumA = sumA + zA3; sumB = sumB + zB3; sumC = sumC + zC3;
   }
   sRed[ty * 24u + c0] = sumA;
   sRed[ty * 24u + c0 + 1u] = sumB;

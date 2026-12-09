@@ -61,6 +61,10 @@ export interface CpuSceneState {
   prevVelocities: Float32Array;
   masses: Float32Array;
   pinned: Uint8Array;
+  /** Per-vertex inactive flag (1 = sleeping or disabled -> skip solver, elasticity, GNN, DAT, finalize). */
+  inactive?: Uint8Array;
+  /** Per-vertex disabled flag (1 = disabled -> also excluded from collisions & self-contact). */
+  disabled?: Uint8Array;
   pinTargets: Float32Array;
   externalForces: Float32Array;
   groupIds: Uint32Array;
@@ -392,6 +396,8 @@ export function stepCpuReference(
       state.eeExcluded!,
       queryRadius,
       edgeEps,
+      state.disabled,
+      state.inactive,
     );
   };
 
@@ -420,9 +426,20 @@ export function stepCpuReference(
   // 1. Predict inertial & adaptive initial candidate
   const inertial = new Float32Array(N * 3);
   const target = new Float32Array(N * 3);
+  const inactive = state.inactive;
+  const disabled = state.disabled;
 
   for (let i = 0; i < N; i++) {
     const o = i * 3;
+    if (inactive && inactive[i] !== 0) {
+      inertial[o] = state.positions[o];
+      inertial[o + 1] = state.positions[o + 1];
+      inertial[o + 2] = state.positions[o + 2];
+      target[o] = state.positions[o];
+      target[o + 1] = state.positions[o + 1];
+      target[o + 2] = state.positions[o + 2];
+      continue;
+    }
     if (state.pinned[i]) {
       inertial[o] = state.pinTargets[o];
       inertial[o + 1] = state.pinTargets[o + 1];
@@ -504,6 +521,7 @@ export function stepCpuReference(
 
     // Vertex terms: inertia + gravity + external forces + analytic colliders
     for (let i = 0; i < N; i++) {
+      if (inactive && inactive[i] !== 0) continue;
       const o = i * 3;
       const m = state.masses[i];
       const mInvDt2 = m * invDt2;
@@ -545,9 +563,11 @@ export function stepCpuReference(
     const invDtIter = 1.0 / dt;
     const numFaces = state.faces.length / 3;
     for (let f = 0; f < numFaces; f++) {
+      const f0 = state.faces[f * 3];
+      if (inactive && inactive[f0] !== 0) continue;
       evalTriangleStretching(
         candidate,
-        state.faces[f * 3],
+        f0,
         state.faces[f * 3 + 1],
         state.faces[f * 3 + 2],
         state.dmInv[f * 4],
@@ -568,9 +588,11 @@ export function stepCpuReference(
     // Cloth bending
     const numHinges = state.hinges.length / 4;
     for (let h = 0; h < numHinges; h++) {
+      const h0 = state.hinges[h * 4];
+      if (inactive && inactive[h0] !== 0) continue;
       evalHingeBending(
         candidate,
-        state.hinges[h * 4],
+        h0,
         state.hinges[h * 4 + 1],
         state.hinges[h * 4 + 2],
         state.hinges[h * 4 + 3],
@@ -584,9 +606,11 @@ export function stepCpuReference(
     const barrierJ = cfg.tetInversionGuard ? Math.max((cfg.tetMinJacobian ?? 0.05) * 2.5, 0.15) : 0;
     const numTets = state.tets.length / 4;
     for (let t = 0; t < numTets; t++) {
+      const t0 = state.tets[t * 4];
+      if (inactive && inactive[t0] !== 0) continue;
       evalTetStableNeoHookean(
         candidate,
-        state.tets[t * 4],
+        t0,
         state.tets[t * 4 + 1],
         state.tets[t * 4 + 2],
         state.tets[t * 4 + 3],
@@ -607,6 +631,7 @@ export function stepCpuReference(
     const invDtSpring = 1.0 / dt;
     for (let s = 0; s < state.springs.length; s++) {
       const sp = state.springs[s];
+      if (inactive && inactive[sp.verts[0]] !== 0) continue;
       evalWeightedSpring(
         candidate,
         state.positions,
@@ -624,6 +649,8 @@ export function stepCpuReference(
     }
     for (let s = 0; s < state.stitches.length; s++) {
       const st = state.stitches[s];
+      if (disabled && (disabled[st.i] !== 0 || disabled[st.j] !== 0)) continue;
+      if (inactive && inactive[st.i] !== 0 && inactive[st.j] !== 0) continue;
       evalStitchConstraint(candidate, st.i, st.j, st.k, st.r, st.stiffness, grad);
     }
 
@@ -676,6 +703,7 @@ export function stepCpuReference(
       state.graph,
       state.groupIds,
       state.numGroups,
+      inactive,
     );
     lastGradRms = nnOut.groupGradRms;
 
@@ -684,7 +712,11 @@ export function stepCpuReference(
     const prevCand = new Float32Array(candidate);
     for (let i = 0; i < N; i++) {
       const o = i * 3;
-      if (state.pinned[i]) {
+      if (inactive && inactive[i] !== 0) {
+        proposed[o] = candidate[o];
+        proposed[o + 1] = candidate[o + 1];
+        proposed[o + 2] = candidate[o + 2];
+      } else if (state.pinned[i]) {
         proposed[o] = state.pinTargets[o];
         proposed[o + 1] = state.pinTargets[o + 1];
         proposed[o + 2] = state.pinTargets[o + 2];
@@ -714,6 +746,7 @@ export function stepCpuReference(
       candidate.set(proposed);
     }
     for (let i = 0; i < N; i++) {
+      if (inactive && inactive[i] !== 0) continue;
       const o = i * 3;
       state.history.lastGradient[o] = nnOut.rawGradient[o];
       state.history.lastGradient[o + 1] = nnOut.rawGradient[o + 1];
@@ -732,10 +765,18 @@ export function stepCpuReference(
 
   // 3. Finalize step
   const invDt = 1.0 / dt;
-  for (let i = 0; i < N * 3; i++) {
-    state.prevVelocities[i] = state.velocities[i];
-    state.velocities[i] = (candidate[i] - state.positions[i]) * invDt;
-    state.positions[i] = candidate[i];
+  for (let i = 0; i < N; i++) {
+    if (inactive && inactive[i] !== 0) continue;
+    const o = i * 3;
+    state.prevVelocities[o] = state.velocities[o];
+    state.prevVelocities[o + 1] = state.velocities[o + 1];
+    state.prevVelocities[o + 2] = state.velocities[o + 2];
+    state.velocities[o] = (candidate[o] - state.positions[o]) * invDt;
+    state.velocities[o + 1] = (candidate[o + 1] - state.positions[o + 1]) * invDt;
+    state.velocities[o + 2] = (candidate[o + 2] - state.positions[o + 2]) * invDt;
+    state.positions[o] = candidate[o];
+    state.positions[o + 1] = candidate[o + 1];
+    state.positions[o + 2] = candidate[o + 2];
   }
   if (hasRig) {
     finalizeRigidSubstepCpu(rigid!.scene, [gx, gy, gz], dt);

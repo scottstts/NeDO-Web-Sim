@@ -171,6 +171,8 @@ export function detectSelfContactPairsCpu(
   eeExcluded: CSRGraph,
   queryRadius: number,
   edgeEps: number,
+  disabled?: Uint8Array,
+  inactive?: Uint8Array,
 ): CpuContactSnapshot {
   const rSq = queryRadius * queryRadius;
   const rAabb = queryRadius + 1e-6;
@@ -180,8 +182,14 @@ export function detectSelfContactPairsCpu(
   // Precompute face AABBs
   const fLo = new Float32Array(numFaces * 3);
   const fHi = new Float32Array(numFaces * 3);
+  const fDisabled = new Uint8Array(numFaces);
   for (let f = 0; f < numFaces; f++) {
-    const a = surfFaces[f * 4] * 3;
+    const aIdx = surfFaces[f * 4];
+    if (disabled && disabled[aIdx] !== 0) {
+      fDisabled[f] = 1;
+      continue;
+    }
+    const a = aIdx * 3;
     const b = surfFaces[f * 4 + 1] * 3;
     const c = surfFaces[f * 4 + 2] * 3;
     fLo[f * 3] = Math.min(pos[a], pos[b], pos[c]);
@@ -195,6 +203,8 @@ export function detectSelfContactPairsCpu(
   const vtList: number[] = [];
   for (let v = 0; v < numVerts; v++) {
     if (!surfVertMask[v]) continue;
+    if (disabled && disabled[v] !== 0) continue;
+    const vInact = inactive ? inactive[v] !== 0 : false;
     const allowSelf = vertAllowSelf[v] !== 0;
     const vBody = vertBodyIds[v];
     const px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
@@ -202,6 +212,7 @@ export function detectSelfContactPairsCpu(
     const hiX = px + rAabb, hiY = py + rAabb, hiZ = pz + rAabb;
 
     for (let f = 0; f < numFaces; f++) {
+      if (fDisabled[f]) continue;
       if (fHi[f * 3] < loX || fLo[f * 3] > hiX ||
           fHi[f * 3 + 1] < loY || fLo[f * 3 + 1] > hiY ||
           fHi[f * 3 + 2] < loZ || fLo[f * 3 + 2] > hiZ) {
@@ -210,6 +221,7 @@ export function detectSelfContactPairsCpu(
       const fBody = surfFaces[f * 4 + 3];
       if (!allowSelf && fBody === vBody) continue;
       const t0 = surfFaces[f * 4];
+      if (vInact && inactive && inactive[t0] !== 0) continue;
       const t1 = surfFaces[f * 4 + 1];
       const t2 = surfFaces[f * 4 + 2];
       if (v === t0 || v === t1 || v === t2) continue;
@@ -229,8 +241,14 @@ export function detectSelfContactPairsCpu(
   // Precompute edge AABBs
   const eLo = new Float32Array(numEdges * 3);
   const eHi = new Float32Array(numEdges * 3);
+  const eDisabled = new Uint8Array(numEdges);
   for (let e = 0; e < numEdges; e++) {
-    const a = surfEdges[e * 2] * 3;
+    const aIdx = surfEdges[e * 2];
+    if (disabled && disabled[aIdx] !== 0) {
+      eDisabled[e] = 1;
+      continue;
+    }
+    const a = aIdx * 3;
     const b = surfEdges[e * 2 + 1] * 3;
     eLo[e * 3] = Math.min(pos[a], pos[b]);
     eLo[e * 3 + 1] = Math.min(pos[a + 1], pos[b + 1]);
@@ -242,20 +260,24 @@ export function detectSelfContactPairsCpu(
 
   const eeList: number[] = [];
   for (let e0 = 0; e0 < numEdges; e0++) {
+    if (eDisabled[e0]) continue;
     const a0 = surfEdges[e0 * 2];
     const a1 = surfEdges[e0 * 2 + 1];
+    const e0Inact = inactive ? inactive[a0] !== 0 : false;
     const allowSelf = vertAllowSelf[a0] !== 0;
     const e0Body = vertBodyIds[a0];
     const loX = eLo[e0 * 3] - rAabb, loY = eLo[e0 * 3 + 1] - rAabb, loZ = eLo[e0 * 3 + 2] - rAabb;
     const hiX = eHi[e0 * 3] + rAabb, hiY = eHi[e0 * 3 + 1] + rAabb, hiZ = eHi[e0 * 3 + 2] + rAabb;
 
     for (let e1 = e0 + 1; e1 < numEdges; e1++) {
+      if (eDisabled[e1]) continue;
       if (eHi[e1 * 3] < loX || eLo[e1 * 3] > hiX ||
           eHi[e1 * 3 + 1] < loY || eLo[e1 * 3 + 1] > hiY ||
           eHi[e1 * 3 + 2] < loZ || eLo[e1 * 3 + 2] > hiZ) {
         continue;
       }
       const b0 = surfEdges[e1 * 2];
+      if (e0Inact && inactive && inactive[b0] !== 0) continue;
       const b1 = surfEdges[e1 * 2 + 1];
       if (a0 === b0 || a0 === b1 || a1 === b0 || a1 === b1) continue;
       if (!allowSelf && vertBodyIds[b0] === e0Body) continue;

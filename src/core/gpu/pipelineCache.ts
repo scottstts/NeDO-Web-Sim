@@ -87,7 +87,7 @@ export interface CorePipelines {
   pNnReducePeak: GPUComputePipeline;
   pNnReduceSq: GPUComputePipeline;
   pNnReduceFinalize: GPUComputePipeline;
-  pNnReduceSingleWg: GPUComputePipeline;
+  pNnReducePerGroup: GPUComputePipeline;
   pNnEncode: GPUComputePipeline;
   pNnUpdate: GPUComputePipeline;
   pNnScaleHead: GPUComputePipeline;
@@ -100,6 +100,7 @@ export interface CorePipelines {
   pExportNormalize: GPUComputePipeline;
   pApplyVertexPatches: GPUComputePipeline;
   pApplyRangeImpulse: GPUComputePipeline;
+  pApplyRangeFlags: GPUComputePipeline;
 }
 
 export interface ClothPipelines {
@@ -295,9 +296,11 @@ export async function getCorePipelinesAsync(
     const gatherLayout = mkBgl(device, 'bgl-gather', [
       'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage',
       'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
+      'read-only-storage',
     ]);
     const nnRedLayout = mkBgl(device, 'bgl-nnReduce', [
       'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage',
+      'read-only-storage',
     ]);
     const expLayout = mkBgl(device, 'bgl-export', [
       'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage',
@@ -322,7 +325,7 @@ export async function getCorePipelinesAsync(
       pNnReducePeak,
       pNnReduceSq,
       pNnReduceFinalize,
-      pNnReduceSingleWg,
+      pNnReducePerGroup,
       pNnEncode,
       pNnUpdate,
       pNnScaleHead,
@@ -335,6 +338,7 @@ export async function getCorePipelinesAsync(
       pExportNormalize,
       pApplyVertexPatches,
       pApplyRangeImpulse,
+      pApplyRangeFlags,
     ] = await Promise.all([
       mkAsync(device, entry, 'predict', predictWgsl, 'predict_step', predictLayout.pl),
       mkAsync(device, entry, 'predict', predictWgsl, 'finalize_step', predictLayout.pl),
@@ -345,7 +349,7 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_peak', nnRedLayout.pl),
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_sq', nnRedLayout.pl),
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_finalize', nnRedLayout.pl),
-      mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_single_wg', nnRedLayout.pl),
+      mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_per_group', nnRedLayout.pl),
       mkAsync(device, entry, encLabel, encCode, 'nn_encode'),
       mkAsync(device, entry, updLabel, updCode, 'nn_update'),
       mkAsync(device, entry, 'nnFinish', nnFinishWgsl, 'nn_scale_head'),
@@ -358,6 +362,7 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'renderExport', renderExportWgsl, 'export_normalize_normals', expLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_vertex_patches', patchLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_impulse', patchLayout.pl),
+      mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_flags', patchLayout.pl),
     ]);
 
     const built: CorePipelines = {
@@ -375,7 +380,7 @@ export async function getCorePipelinesAsync(
       pNnReducePeak,
       pNnReduceSq,
       pNnReduceFinalize,
-      pNnReduceSingleWg,
+      pNnReducePerGroup,
       pNnEncode,
       pNnUpdate,
       pNnScaleHead,
@@ -388,6 +393,7 @@ export async function getCorePipelinesAsync(
       pExportNormalize,
       pApplyVertexPatches,
       pApplyRangeImpulse,
+      pApplyRangeFlags,
     };
     if (precision === 'f16') entry.coreF16 = built;
     else entry.coreFp32 = built;

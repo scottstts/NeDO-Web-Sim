@@ -1,7 +1,7 @@
 // Deterministic static CSR corner-gradient gather passes.
 // Provides both single-table gather (tet or face-only) and fused dual-table gather
 // (cloth stretching + cloth bending in one pass, halving gradBuf traffic and dispatches).
-// Storage buffers: 4 (single) / 7 (pair) <= 8 WebGPU baseline limit.
+// Storage buffers: 5 (single) / 8 (pair) <= 8 WebGPU baseline limit.
 
 struct GatherParams {
   numVerts: u32,
@@ -18,11 +18,13 @@ struct GatherParams {
 @group(0) @binding(5) var<storage, read> colIdxB: array<u32>;
 @group(0) @binding(6) var<storage, read> cornerGradB: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> outGrad: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> candPin: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn gather_corner_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   let v = gid.x;
   if (v >= params.numVerts) { return; }
+  if ((bitcast<u32>(candPin[v].w) & 0x8000u) != 0u) { return; }
 
   let start = rowPtrA[v];
   let end = rowPtrA[v + 1u];
@@ -39,6 +41,7 @@ fn gather_corner_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn gather_corner_grad_pair(@builtin(global_invocation_id) gid: vec3<u32>) {
   let v = gid.x;
   if (v >= params.numVerts) { return; }
+  if ((bitcast<u32>(candPin[v].w) & 0x8000u) != 0u) { return; }
 
   let sA = rowPtrA[v];
   let eA = rowPtrA[v + 1u];

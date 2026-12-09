@@ -127,6 +127,8 @@ interface InternalBodyRecord {
   vertexCount: number;
   vertOffset: number;
   tetOffset: number;
+  enabled: boolean;
+  flagsDirty: boolean;
   disposed: boolean;
   /** True once this body's state has been uploaded into live GPU or CPU solver buffers. */
   hasLiveState: boolean;
@@ -180,19 +182,27 @@ interface InternalAnalyticCollider {
   baseCapB?: [number, number, number];
 }
 
+const FLAG_PINNED = 0x00000001;
+const FLAG_INACTIVE = 0x00008000;
+const FLAG_DISABLED = 0x20000000;
+
 function packVertexFlags(
   isSurf: boolean,
   selfContact: boolean,
   bodyIdx: number,
   solverGroup: number,
   isPinned: boolean,
+  isInactive = false,
+  isDisabled = false,
 ): number {
   return (
     (isSurf ? 0x80000000 : 0) |
     (selfContact ? 0x40000000 : 0) |
-    ((bodyIdx & 0x3fff) << 16) |
-    ((solverGroup & 0x7fff) << 1) |
-    (isPinned ? 1 : 0)
+    (isDisabled ? FLAG_DISABLED : 0) |
+    ((bodyIdx & 0x1fff) << 16) |
+    (isInactive ? FLAG_INACTIVE : 0) |
+    ((solverGroup & 0x3fff) << 1) |
+    (isPinned ? FLAG_PINNED : 0)
   ) >>> 0;
 }
 
@@ -390,6 +400,7 @@ export class NedoWorld implements World {
   private collidersDirty = false;
   private constraintsDirty = false;
   private filtersDirty = false;
+  private bodyFlagsDirty = false;
 
   // Coalesced zero-alloc GPU vertex-patch queue (pins, impulses, density mass updates)
   private patchOpsU32 = new Uint32Array(256 * 8);
@@ -419,6 +430,7 @@ export class NedoWorld implements World {
   private stitchScratch = new Float32Array(64 * 8);
   private sleepGroupMaxScratch = new Float32Array(8);
   private sleepGroupForceScratch = new Uint8Array(8);
+  private sleepGroupEnabledScratch = new Uint8Array(8);
   private packedSurfFaces3 = new Uint32Array(0);
   private packedSurfEdges = new Uint32Array(0);
   private packedRestPos = new Float32Array(0);
@@ -582,18 +594,51 @@ export class NedoWorld implements World {
     this.wakeAll();
   }
 
+  private syncCpuBodyFlags(b: InternalBodyRecord): void {
+    if (!this.cpuState || !b.hasLiveState) return;
+    const isDisabled = b.enabled ? 0 : 1;
+    const isInactive = !b.enabled || (this.sleepingCfg.enabled && Boolean(this.groupSleeping[b.solverGroup])) ? 1 : 0;
+    const end = b.vertOffset + b.vertexCount;
+    if (this.cpuState.inactive) this.cpuState.inactive.fill(isInactive, b.vertOffset, end);
+    if (this.cpuState.disabled) this.cpuState.disabled.fill(isDisabled, b.vertOffset, end);
+    b.flagsDirty = false;
+  }
+
   wakeAll(): void {
+    let changed = false;
     for (let g = 0; g < this.groupSleeping.length; g++) {
-      this.groupSleeping[g] = false;
+      if (this.groupSleeping[g]) {
+        this.groupSleeping[g] = false;
+        changed = true;
+      }
       this.groupQuietTime[g] = 0;
     }
     this.sleepStepsSincePoll = 0;
+    if (changed) {
+      for (let i = 0; i < this.bodies.length; i++) {
+        const b = this.bodies[i];
+        b.flagsDirty = true;
+        if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+      }
+      this.bodyFlagsDirty = true;
+    }
   }
 
   private wakeGroup(groupId: number): void {
     if (groupId >= 0 && groupId < this.groupSleeping.length) {
+      const wasSleeping = this.groupSleeping[groupId];
       this.groupSleeping[groupId] = false;
       this.groupQuietTime[groupId] = 0;
+      if (wasSleeping) {
+        for (let i = 0; i < this.bodies.length; i++) {
+          const b = this.bodies[i];
+          if (b.solverGroup === groupId) {
+            b.flagsDirty = true;
+            if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+          }
+        }
+        this.bodyFlagsDirty = true;
+      }
     }
   }
 
@@ -601,6 +646,7 @@ export class NedoWorld implements World {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0 || this.rigidBodies.length > 0) return false;
     if (
       this.topologyDirty ||
+      this.bodyFlagsDirty ||
       this.extForceDirty ||
       this.materialDirty ||
       this.collidersDirty ||
@@ -612,16 +658,19 @@ export class NedoWorld implements World {
       return false;
     }
     for (let i = 0; i < this.springs.length; i++) {
-      if (this.springs[i].enabled && this.springs[i].stiffness > 0) return false;
-    }
-    for (let i = 0; i < this.bodies.length; i++) {
-      if (this.bodies[i].hasActiveExtForce) return false;
+      const sp = this.springs[i];
+      if (sp.enabled && sp.body.enabled && sp.stiffness > 0) return false;
     }
     if (this.groupSleeping.length === 0) return false;
-    for (let g = 0; g < this.groupSleeping.length; g++) {
-      if (!this.groupSleeping[g]) return false;
+    let anyEnabled = false;
+    for (let i = 0; i < this.bodies.length; i++) {
+      const b = this.bodies[i];
+      if (!b.enabled) continue;
+      anyEnabled = true;
+      if (b.hasActiveExtForce) return false;
+      if (!this.groupSleeping[b.solverGroup]) return false;
     }
-    return true;
+    return anyEnabled;
   }
 
   private updateSleepFromBodySpeeds(bodyMaxSpeeds: Float32Array, elapsedSec: number): void {
@@ -634,23 +683,31 @@ export class NedoWorld implements World {
     if (this.sleepGroupMaxScratch.length < numGroups) {
       this.sleepGroupMaxScratch = new Float32Array(numGroups);
       this.sleepGroupForceScratch = new Uint8Array(numGroups);
+      this.sleepGroupEnabledScratch = new Uint8Array(numGroups);
     }
     const groupMax = this.sleepGroupMaxScratch;
     const groupHasForce = this.sleepGroupForceScratch;
+    const groupHasEnabled = this.sleepGroupEnabledScratch;
     groupMax.fill(0, 0, numGroups);
     groupHasForce.fill(0, 0, numGroups);
+    groupHasEnabled.fill(0, 0, numGroups);
     for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
       const b = this.bodies[bIdx];
+      if (!b.enabled) continue;
       const g = b.solverGroup;
+      groupHasEnabled[g] = 1;
       if (bIdx < bodyMaxSpeeds.length && bodyMaxSpeeds[bIdx] > groupMax[g]) {
         groupMax[g] = bodyMaxSpeeds[bIdx];
       }
       if (b.hasActiveExtForce) groupHasForce[g] = 1;
     }
     for (let s = 0; s < this.springs.length; s++) {
-      if (this.springs[s].enabled) groupHasForce[this.springs[s].body.solverGroup] = 1;
+      const sp = this.springs[s];
+      if (sp.enabled && sp.body.enabled) groupHasForce[sp.body.solverGroup] = 1;
     }
     for (let g = 0; g < numGroups; g++) {
+      if (!groupHasEnabled[g]) continue;
+      const prevSleep = this.groupSleeping[g];
       if (groupHasForce[g] || groupMax[g] > this.sleepingCfg.speedThreshold) {
         this.groupQuietTime[g] = 0;
         this.groupSleeping[g] = false;
@@ -659,6 +716,16 @@ export class NedoWorld implements World {
         if (this.groupQuietTime[g] >= this.sleepingCfg.quietTime) {
           this.groupSleeping[g] = true;
         }
+      }
+      if (this.groupSleeping[g] !== prevSleep) {
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (b.solverGroup === g) {
+            b.flagsDirty = true;
+            if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+          }
+        }
+        this.bodyFlagsDirty = true;
       }
     }
   }
@@ -842,6 +909,8 @@ export class NedoWorld implements World {
       vertexCount: N,
       vertOffset: 0,
       tetOffset: 0,
+      enabled: desc.enabled ?? true,
+      flagsDirty: false,
       disposed: false,
       hasLiveState: false,
       extForceDirtyMin: Infinity,
@@ -925,6 +994,8 @@ export class NedoWorld implements World {
       vertexCount: N,
       vertOffset: 0,
       tetOffset: 0,
+      enabled: desc.enabled ?? true,
+      flagsDirty: false,
       disposed: false,
       hasLiveState: false,
       extForceDirtyMin: Infinity,
@@ -960,6 +1031,23 @@ export class NedoWorld implements World {
       vertexCount: rec.vertexCount,
       get solverGroup() { return rec.solverGroup; },
       get isDisposed() { return rec.disposed || world._isDisposed; },
+      get isEnabled() { return rec.enabled && !rec.disposed && !world._isDisposed; },
+      setEnabled(enabled: boolean) {
+        if (rec.disposed || world._isDisposed || rec.enabled === enabled) return;
+        rec.enabled = enabled;
+        rec.flagsDirty = true;
+        world.bodyFlagsDirty = true;
+        if (enabled) {
+          world.wakeGroup(rec.solverGroup);
+        }
+        world.gpu?.invalidateContactSnapshot();
+        if (world.cpuState) {
+          world.cpuState.contactSnapshot = null;
+          if (rec.hasLiveState) {
+            world.syncCpuBodyFlags(rec);
+          }
+        }
+      },
       get isSleeping() {
         return world.sleepingCfg.enabled && Boolean(world.groupSleeping[rec.solverGroup]);
       },
@@ -1515,7 +1603,15 @@ export class NedoWorld implements World {
             v0[i * 4 + 1] = rec.velocities[i * 3 + 1];
             v0[i * 4 + 2] = rec.velocities[i * 3 + 2];
             const isSurfV = isSurf ? isSurf[i] !== 0 : true;
-            const flags = packVertexFlags(isSurfV, rec.selfContact, Math.max(0, bodyIdx), rec.solverGroup, rec.pinned[i] !== 0);
+            const flags = packVertexFlags(
+              isSurfV,
+              rec.selfContact,
+              Math.max(0, bodyIdx),
+              rec.solverGroup,
+              rec.pinned[i] !== 0,
+              !rec.enabled,
+              !rec.enabled,
+            );
             cp[i * 4] = rec.positions[i * 3];
             cp[i * 4 + 1] = rec.positions[i * 3 + 1];
             cp[i * 4 + 2] = rec.positions[i * 3 + 2];
@@ -2648,8 +2744,38 @@ export class NedoWorld implements World {
     }
     const numGroups = Math.max(1, nextGroup);
 
-    // Compute totals & offsets
+    // Assign group-contiguous vertex offsets (64-vertex aligned per body on WebGPU so every
+    // 64-vert tile belongs to a single body & single solver group for uniform early-out & per-group reduction)
+    const alignTo64 = this.gpu !== null;
+    const packedOrder = this.bodies.map((body, bodyIdx) => ({ body, bodyIdx }));
+    packedOrder.sort((a, b) => a.body.solverGroup - b.body.solverGroup || a.bodyIdx - b.bodyIdx);
+
     let numVerts = 0;
+    let logicalVerts = 0;
+    const groupStart = new Int32Array(numGroups).fill(-1);
+    const groupEnd = new Int32Array(numGroups).fill(0);
+    for (let k = 0; k < packedOrder.length; k++) {
+      const b = packedOrder[k].body;
+      b.vertOffset = numVerts;
+      logicalVerts += b.vertexCount;
+      const slotVerts = alignTo64 ? ((b.vertexCount + 63) & ~63) : b.vertexCount;
+      const g = b.solverGroup;
+      if (groupStart[g] < 0) groupStart[g] = numVerts;
+      numVerts += slotVerts;
+      groupEnd[g] = numVerts;
+    }
+
+    const groupRanges = new Uint32Array(numGroups * 4);
+    let maxGroupSpan = 0;
+    for (let g = 0; g < numGroups; g++) {
+      const st = groupStart[g] >= 0 ? groupStart[g] : 0;
+      const sp = groupStart[g] >= 0 ? groupEnd[g] - st : 0;
+      groupRanges[g * 4] = st;
+      groupRanges[g * 4 + 1] = sp;
+      if (sp > maxGroupSpan) maxGroupSpan = sp;
+    }
+
+    // Compute element totals & tet offsets in insertion order (preserves bodyParams/bodyRanges/material order)
     let numClothFaces = 0;
     let numHinges = 0;
     let numTets = 0;
@@ -2658,9 +2784,7 @@ export class NedoWorld implements World {
     let numGraphEdges = 0;
 
     for (const b of this.bodies) {
-      b.vertOffset = numVerts;
       b.tetOffset = numTets;
-      numVerts += b.vertexCount;
       if (b.clothTopo) {
         numClothFaces += b.clothTopo.numFaces;
         numHinges += b.clothTopo.numHinges;
@@ -2747,7 +2871,15 @@ export class NedoWorld implements World {
         velPrev[g4 + 2] = b.velocities[p3 + 2];
 
         const isSurfV = surfFlags ? surfFlags[i] !== 0 : true;
-        const flags = packVertexFlags(isSurfV, b.selfContact, bIdx, b.solverGroup, b.pinned[i] !== 0);
+        const flags = packVertexFlags(
+          isSurfV,
+          b.selfContact,
+          bIdx,
+          b.solverGroup,
+          b.pinned[i] !== 0,
+          !b.enabled,
+          !b.enabled,
+        );
         candPin[g4] = b.positions[p3];
         candPin[g4 + 1] = b.positions[p3 + 1];
         candPin[g4 + 2] = b.positions[p3 + 2];
@@ -2765,6 +2897,18 @@ export class NedoWorld implements World {
         vertProps[g4 + 1] = fric;
         vertProps[g4 + 2] = cFric;
         vertProps[g4 + 3] = cRadius;
+      }
+
+      if (alignTo64) {
+        const slotVerts = (b.vertexCount + 63) & ~63;
+        const padFlagsF32 = u32AsF32(
+          packVertexFlags(false, false, bIdx, b.solverGroup, true, true, true),
+        );
+        for (let i = b.vertexCount; i < slotVerts; i++) {
+          const g4 = (vo + i) * 4;
+          posMass[g4 + 3] = 1.0;
+          candPin[g4 + 3] = padFlagsF32;
+        }
       }
 
       if (b.clothTopo && b.clothMat) {
@@ -2873,7 +3017,15 @@ export class NedoWorld implements World {
           }
           for (let i = 0; i < b.vertexCount; i++) {
             const isSurfV = surfFlags ? surfFlags[i] !== 0 : true;
-            updatedFlags[i] = packVertexFlags(isSurfV, b.selfContact, bIdx, b.solverGroup, b.pinned[i] !== 0);
+            updatedFlags[i] = packVertexFlags(
+              isSurfV,
+              b.selfContact,
+              bIdx,
+              b.solverGroup,
+              b.pinned[i] !== 0,
+              !b.enabled,
+              !b.enabled,
+            );
           }
           survivingBodies.push({
             oldVertOffset: prev.vertOffset,
@@ -2910,6 +3062,7 @@ export class NedoWorld implements World {
       const packed: PackedWorldData = {
         numVerts, numGroups, numClothFaces, numHinges, numTets, numSurfFaces, numSurfEdges,
         posMass, velCurr, velPrev, candPin, pinTargets, extForce, vertProps, bodyParams, bodyRanges,
+        groupRanges, maxGroupSpan,
         clothFaces, clothDmInv, clothMat, hinges, hingeMat,
         tets, tetData, surfFaces, surfEdges, graphEdges,
         restPositions,
@@ -2943,6 +3096,8 @@ export class NedoWorld implements World {
       const surfVertMask = new Uint8Array(numVerts);
       const vertBodyIds = new Uint32Array(numVerts);
       const vertAllowSelf = new Uint8Array(numVerts);
+      const inactive = new Uint8Array(numVerts);
+      const disabled = new Uint8Array(numVerts);
       const faceStrainDamping = new Float32Array(numClothFaces);
       const tetStrainDamping = new Float32Array(numTets);
       let csdOff = 0, tsdOff = 0;
@@ -2994,6 +3149,10 @@ export class NedoWorld implements World {
         const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
         const bIdx = this.bodies.indexOf(b);
         const allowSelf = b.selfContact ? 1 : 0;
+        if (!b.enabled) {
+          inactive.fill(1, vo, vo + b.vertexCount);
+          disabled.fill(1, vo, vo + b.vertexCount);
+        }
         for (let i = 0; i < b.vertexCount; i++) {
           groupIds[vo + i] = b.solverGroup;
           dampingRates[vo + i] = damp;
@@ -3095,6 +3254,8 @@ export class NedoWorld implements World {
         surfVertMask,
         vertBodyIds,
         vertAllowSelf,
+        inactive,
+        disabled,
         vtExcluded: cpuFilters.vtExcluded,
         eeExcluded: cpuFilters.eeExcluded,
         contactSnapshot: null,
@@ -3121,11 +3282,13 @@ export class NedoWorld implements World {
 
     for (const b of this.bodies) {
       b.hasLiveState = true;
+      b.flagsDirty = false;
       b.extForceDirtyMin = Infinity;
       b.extForceDirtyMax = -1;
     }
 
     this.topologyDirty = false;
+    this.bodyFlagsDirty = false;
     this.extForceDirty = false;
     this.materialDirty = false;
     this.collidersDirty = true;
@@ -3138,7 +3301,7 @@ export class NedoWorld implements World {
       this.rigidTopologyDirty = true;
     }
     this.emit('topologyRebuilt', {
-      vertexCount: numVerts,
+      vertexCount: logicalVerts,
       triangleCount: numSurfFaces,
       tetCount: numTets,
     });
@@ -3152,6 +3315,30 @@ export class NedoWorld implements World {
     // 1. Batched live GPU vertex patches (pins, targetless pin captures, impulses, density mass updates)
     if (hasDeformable && this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0)) {
       this.flushPendingPatchesToEncoder(encoder);
+    }
+
+    // 1b. Per-body active/disabled flag updates (sleep transitions & rebuild-free setEnabled)
+    if (hasDeformable && this.bodyFlagsDirty) {
+      if (this.gpu && encoder) {
+        const clearMask = FLAG_INACTIVE | FLAG_DISABLED;
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (!b.flagsDirty || !b.hasLiveState) continue;
+          const isInactive = !b.enabled || (this.sleepingCfg.enabled && Boolean(this.groupSleeping[b.solverGroup]));
+          const isDisabled = !b.enabled;
+          const setMask = (isInactive ? FLAG_INACTIVE : 0) | (isDisabled ? FLAG_DISABLED : 0);
+          this.gpu.encodeRangeFlags(encoder, b.vertOffset, b.vertexCount, clearMask, setMask);
+          b.flagsDirty = false;
+        }
+      } else if (this.cpuState) {
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (b.flagsDirty && b.hasLiveState) {
+            this.syncCpuBodyFlags(b);
+          }
+        }
+      }
+      this.bodyFlagsDirty = false;
     }
 
     // 2. Granular dirty external force uploads (O(dirty range), zero per-frame allocations)
@@ -4076,10 +4263,12 @@ export class NedoWorld implements World {
         this.sleepStepsSincePoll += count;
         if (this.sleepStepsSincePoll >= 10) {
           const elapsed = this.sleepStepsSincePoll * this.fixedDt;
-          this.sleepStepsSincePoll = 0;
-          this.gpu.pollBodyMaxSpeedsAsync((speeds) => {
+          const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds) => {
             this.updateSleepFromBodySpeeds(speeds, elapsed);
           });
+          if (launched) {
+            this.sleepStepsSincePoll = 0;
+          }
         }
       }
       return;

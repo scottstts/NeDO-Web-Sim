@@ -25,7 +25,9 @@ fn cloth_stretch_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (f >= params.numFaces) { return; }
 
   let tri = faces[f];
-  let xi = candPin[tri.x].xyz;
+  let ci = candPin[tri.x];
+  if ((bitcast<u32>(ci.w) & 0x8000u) != 0u) { return; }
+  let xi = ci.xyz;
   let xj = candPin[tri.y].xyz;
   let xk = candPin[tri.z].xyz;
   let a = xj - xi;

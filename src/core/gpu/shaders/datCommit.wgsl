@@ -28,6 +28,7 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let cur = candPin[i];
   let flags = bitcast<u32>(cur.w);
+  if ((flags & 0x8000u) != 0u) { return; }
   let isPinned = (flags & 1u) != 0u;
   let point = cur.xyz;
   let frac = bitcast<f32>(fractionsU32[i]);

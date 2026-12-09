@@ -69,7 +69,7 @@ fn rigid_dat_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts || params.numShapes == 0u) { return; }
 
   let flags = bitcast<u32>(candPin[i].w);
-  if ((flags & 1u) != 0u) { return; }
+  if ((flags & 0x8001u) != 0u) { return; }
   let d = dispBuf[i].xyz;
   if (dot(d, d) <= 0.0) { return; }
 

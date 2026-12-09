@@ -23,12 +23,13 @@ fn nn_propose(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let cur = candPin[i];
   let flags = bitcast<u32>(cur.w);
+  if ((flags & 0x8000u) != 0u) { return; }
   let isPinned = (flags & 1u) != 0u;
   if (isPinned) {
     proposed[i] = vec4<f32>(pinTargets[i].xyz, 0.0);
     return;
   }
-  let g = (flags >> 1u) & 0x7fffu;
+  let g = (flags >> 1u) & 0x3fffu;
   let stepScale = exp(groupState[g].xyz);
   let upd = stepScale * direction[i].xyz;
   proposed[i] = vec4<f32>(cur.xyz + upd, 0.0);

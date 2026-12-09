@@ -42,6 +42,7 @@ const WV_DIR2_B: u32 = 26016u;   // 104064 / 4 ([4] padded)
 
 var<workgroup> sA: array<vec4<f32>, 128>; // 32 verts x 4 vec4s (BK=16, 2048 B)
 var<workgroup> sW: array<vec4<f32>, 400>; // 16 K-rows x 25 vec4s padded (6400 B), reused for LN/pool/dir2
+var<workgroup> smSkip: u32;
 
 fn silu4(x: vec4<f32>) -> vec4<f32> {
   return x / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-40.0), vec4<f32>(40.0))));
@@ -182,6 +183,11 @@ fn nn_update(
   let tx = lid.x; // 0..11
   let ty = lid.y; // 0..7
   let tid = ty * 12u + tx;
+  // Bodies are 64-vertex aligned, so bit 15 (isInactive) at baseVid is uniform across this 32-vert tile
+  if (tid == 0u) {
+    smSkip = bitcast<u32>(candPin[baseVid].w) & 0x8000u;
+  }
+  if (workgroupUniformLoad(&smSkip) != 0u) { return; }
   let vid0 = baseVid + ty * 4u;
   let c0 = tx * 2u;
   let vBase = params.numVerts * 24u;
@@ -268,46 +274,22 @@ fn nn_update(
     xa3 * iX.w * owA + obA, xb3 * iX.w * owB + obB,
   );
 
-  // 6. Coalesced striped group pool (unrolled — zero local array spills, 1 atomic per 32 verts!)
-  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x7fffu;
+  // 6. Coalesced striped group pool (64-vert body alignment guarantees single group per tile — zero cross-group CAS!)
+  let g0 = (bitcast<u32>(candPin[baseVid].w) >> 1u) & 0x3fffu;
   let bucket = (baseVid >> 5u) % params.poolBuckets;
   var sumA = vec4<f32>(0.0);
   var sumB = vec4<f32>(0.0);
-  if (vid0 + 0u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 0u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + z.a0; sumB = sumB + z.b0; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, z.a0.x); atomic_add_pool(bIdx + 1u, z.a0.y); atomic_add_pool(bIdx + 2u, z.a0.z); atomic_add_pool(bIdx + 3u, z.a0.w);
-      atomic_add_pool(bIdx + 4u, z.b0.x); atomic_add_pool(bIdx + 5u, z.b0.y); atomic_add_pool(bIdx + 6u, z.b0.z); atomic_add_pool(bIdx + 7u, z.b0.w);
-    }
+  if (vid0 + 0u < params.numVerts && (bitcast<u32>(candPin[vid0 + 0u].w) & 0x8000u) == 0u) {
+    sumA = sumA + z.a0; sumB = sumB + z.b0;
   }
-  if (vid0 + 1u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 1u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + z.a1; sumB = sumB + z.b1; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, z.a1.x); atomic_add_pool(bIdx + 1u, z.a1.y); atomic_add_pool(bIdx + 2u, z.a1.z); atomic_add_pool(bIdx + 3u, z.a1.w);
-      atomic_add_pool(bIdx + 4u, z.b1.x); atomic_add_pool(bIdx + 5u, z.b1.y); atomic_add_pool(bIdx + 6u, z.b1.z); atomic_add_pool(bIdx + 7u, z.b1.w);
-    }
+  if (vid0 + 1u < params.numVerts && (bitcast<u32>(candPin[vid0 + 1u].w) & 0x8000u) == 0u) {
+    sumA = sumA + z.a1; sumB = sumB + z.b1;
   }
-  if (vid0 + 2u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 2u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + z.a2; sumB = sumB + z.b2; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, z.a2.x); atomic_add_pool(bIdx + 1u, z.a2.y); atomic_add_pool(bIdx + 2u, z.a2.z); atomic_add_pool(bIdx + 3u, z.a2.w);
-      atomic_add_pool(bIdx + 4u, z.b2.x); atomic_add_pool(bIdx + 5u, z.b2.y); atomic_add_pool(bIdx + 6u, z.b2.z); atomic_add_pool(bIdx + 7u, z.b2.w);
-    }
+  if (vid0 + 2u < params.numVerts && (bitcast<u32>(candPin[vid0 + 2u].w) & 0x8000u) == 0u) {
+    sumA = sumA + z.a2; sumB = sumB + z.b2;
   }
-  if (vid0 + 3u < params.numVerts) {
-    let g = (bitcast<u32>(candPin[vid0 + 3u].w) >> 1u) & 0x7fffu;
-    if (g == g0) { sumA = sumA + z.a3; sumB = sumB + z.b3; }
-    else {
-      let bIdx = (g * params.poolBuckets + bucket) * 96u + c0 * 4u;
-      atomic_add_pool(bIdx + 0u, z.a3.x); atomic_add_pool(bIdx + 1u, z.a3.y); atomic_add_pool(bIdx + 2u, z.a3.z); atomic_add_pool(bIdx + 3u, z.a3.w);
-      atomic_add_pool(bIdx + 4u, z.b3.x); atomic_add_pool(bIdx + 5u, z.b3.y); atomic_add_pool(bIdx + 6u, z.b3.z); atomic_add_pool(bIdx + 7u, z.b3.w);
-    }
+  if (vid0 + 3u < params.numVerts && (bitcast<u32>(candPin[vid0 + 3u].w) & 0x8000u) == 0u) {
+    sumA = sumA + z.a3; sumB = sumB + z.b3;
   }
   sW[ty * 24u + c0] = sumA;
   sW[ty * 24u + c0 + 1u] = sumB;

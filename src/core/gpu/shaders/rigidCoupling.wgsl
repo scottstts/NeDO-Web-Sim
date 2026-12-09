@@ -152,7 +152,9 @@ fn rigid_deformable_contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= cParams.numVerts || cParams.numShapes == 0u || cParams.bodyContactStiffness <= 0.0) { return; }
 
-  let x = candPin[i].xyz;
+  let cVec = candPin[i];
+  if ((bitcast<u32>(cVec.w) & 0x20000000u) != 0u) { return; }
+  let x = cVec.xyz;
   let prevX = posMass[i].xyz;
   let vp = vertProps[i];
   let r = select(cParams.bodyContactRadius, vp.w, vp.w > 0.0);

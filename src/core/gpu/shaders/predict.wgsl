@@ -32,6 +32,7 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts) { return; }
 
   let flags = bitcast<u32>(candPin[i].w);
+  if ((flags & 0x8000u) != 0u) { return; }
   let isPinned = (flags & 1u) != 0u;
   if (isPinned) {
     let pt = pinTargets[i].xyz;
@@ -78,6 +79,8 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn finalize_step(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.numVerts) { return; }
+  let flags = bitcast<u32>(candPin[i].w);
+  if ((flags & 0x8000u) != 0u) { return; }
 
   let oldPos = posMass[i].xyz;
   let newPos = candPin[i].xyz;

@@ -46,24 +46,38 @@ fn hash_centers_extent(
   if (p < params.numPrims) {
     var lo = vec3<f32>(0.0);
     var hi = vec3<f32>(0.0);
+    var isDisabled = false;
     if (params.primKind == 0u) {
-      let a = candPin[primsU32[p * 4u]].xyz;
-      let b = candPin[primsU32[p * 4u + 1u]].xyz;
-      let c = candPin[primsU32[p * 4u + 2u]].xyz;
-      lo = min(a, min(b, c));
-      hi = max(a, max(b, c));
+      let va = candPin[primsU32[p * 4u]];
+      isDisabled = (bitcast<u32>(va.w) & 0x20000000u) != 0u;
+      if (!isDisabled) {
+        let a = va.xyz;
+        let b = candPin[primsU32[p * 4u + 1u]].xyz;
+        let c = candPin[primsU32[p * 4u + 2u]].xyz;
+        lo = min(a, min(b, c));
+        hi = max(a, max(b, c));
+      }
     } else {
-      let a = candPin[primsU32[p * 2u]].xyz;
-      let b = candPin[primsU32[p * 2u + 1u]].xyz;
-      lo = min(a, b);
-      hi = max(a, b);
+      let va = candPin[primsU32[p * 2u]];
+      isDisabled = (bitcast<u32>(va.w) & 0x20000000u) != 0u;
+      if (!isDisabled) {
+        let a = va.xyz;
+        let b = candPin[primsU32[p * 2u + 1u]].xyz;
+        lo = min(a, b);
+        hi = max(a, b);
+      }
     }
 
-    let ext = max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z));
-    centers[p * 2u] = vec4<f32>(lo, ext);
-    centers[p * 2u + 1u] = vec4<f32>(hi, 0.0);
-    if (ext > 0.0 && ext <= OVERSIZED_EXTENT_CAP) {
-      localExt = ext;
+    if (isDisabled) {
+      centers[p * 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+      centers[p * 2u + 1u] = vec4<f32>(0.0);
+    } else {
+      let ext = max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z));
+      centers[p * 2u] = vec4<f32>(lo, ext);
+      centers[p * 2u + 1u] = vec4<f32>(hi, 0.0);
+      if (ext > 0.0 && ext <= OVERSIZED_EXTENT_CAP) {
+        localExt = ext;
+      }
     }
   }
 
@@ -102,6 +116,10 @@ fn hash_keys_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (p >= params.numPrims) { return; }
 
   let loExt = centers[p * 2u];
+  if (loExt.w < 0.0) {
+    keys[p] = 0xffffffffu;
+    return;
+  }
   var key = params.hashCells - 1u; // oversized bucket
   if (loExt.w <= OVERSIZED_EXTENT_CAP) {
     let hi = centers[p * 2u + 1u].xyz;
@@ -122,6 +140,7 @@ fn hash_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (p >= params.numPrims) { return; }
 
   let key = keys[p];
+  if (key == 0xffffffffu) { return; }
   let countsBase = params.primKind * params.hashCells;
   let slot = atomicAdd(&countsOrCursors[countsBase + key], 1u);
   let lo = centers[p * 2u].xyz;

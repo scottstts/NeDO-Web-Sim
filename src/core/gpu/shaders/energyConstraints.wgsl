@@ -55,7 +55,7 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (idx < cParams.numSprings) {
     let sp = springs[idx];
-    if (sp.extra.z > 0.5 && sp.targetAndK.w > 0.0) {
+    if (sp.extra.z > 0.5 && sp.targetAndK.w > 0.0 && (bitcast<u32>(candPin[sp.verts.x].w) & 0x8000u) == 0u) {
       let w = sp.weights;
       var p = vec3<f32>(0.0);
       var pPrev = vec3<f32>(0.0);
@@ -107,16 +107,20 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
       let i = st.ids.x;
       let j = st.ids.y;
       let k = st.ids.z;
-      let r = st.params.x;
-      let stiff = st.params.y;
-      let xi = candPin[i].xyz;
-      let xj = candPin[j].xyz;
-      let xk = candPin[k].xyz;
-      let gap = (xi - xj) - r * (xk - xj);
-      let f = stiff * gap;
-      atomic_add_vec3(i, f);
-      atomic_add_vec3(j, -(1.0 - r) * f);
-      atomic_add_vec3(k, -r * f);
+      let fi = bitcast<u32>(candPin[i].w);
+      let fj = bitcast<u32>(candPin[j].w);
+      if (((fi | fj) & 0x20000000u) == 0u && ((fi & fj) & 0x8000u) == 0u) {
+        let r = st.params.x;
+        let stiff = st.params.y;
+        let xi = candPin[i].xyz;
+        let xj = candPin[j].xyz;
+        let xk = candPin[k].xyz;
+        let gap = (xi - xj) - r * (xk - xj);
+        let f = stiff * gap;
+        atomic_add_vec3(i, f);
+        atomic_add_vec3(j, -(1.0 - r) * f);
+        atomic_add_vec3(k, -r * f);
+      }
     }
   }
 }

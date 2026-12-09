@@ -32,7 +32,9 @@ fn dat_tet_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (t >= params.numTets) { return; }
 
   let ids = tets[t];
-  let x0 = candPin[ids.x].xyz;
+  let c0 = candPin[ids.x];
+  if ((bitcast<u32>(c0.w) & 0x8000u) != 0u) { return; }
+  let x0 = c0.xyz;
   let a0 = candPin[ids.y].xyz - x0;
   let b0 = candPin[ids.z].xyz - x0;
   let c0v = candPin[ids.w].xyz - x0;

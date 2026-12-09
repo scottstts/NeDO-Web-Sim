@@ -69,9 +69,11 @@ fn rigid_attachment_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let comLocal = bodyMassProps[bIdx * 7u].xyz;
   let bodyFlags = bitcast<u32>(bodyMassProps[bIdx * 7u + 2u].w);
 
+  let cVec = candPin[vIdx];
+  if ((bitcast<u32>(cVec.w) & 0x20000000u) != 0u) { return; }
   let anchor = bPos + quat_rot(bRot, localPt);
   let anchorPrev = bPosPrev + quat_rot(bRotPrev, localPt);
-  let C = candPin[vIdx].xyz - anchor;
+  let C = cVec.xyz - anchor;
   let CPrev = posMass[vIdx].xyz - anchorPrev;
   let fPart = -k * C - kd * (C - CPrev) * aParams.invDt;
 

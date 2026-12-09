@@ -38,6 +38,7 @@ var<workgroup> sFeat: array<f32, 576>;     // 64 verts x 9 features (2304 B)
 var<workgroup> sA: array<vec4<f16>, 192>;  // 64 verts x 3 vec4<f16> (BK=12, 1536 B)
 var<workgroup> sW: array<vec4<f16>, 300>;  // 12 K-rows x 25 vec4<f16> padded (2400 B)
 var<workgroup> sRed: array<vec4<f32>, 128>;// 16 ty x 8 tx (2048 B)
+var<workgroup> smSkip: u32;
 
 fn soft_clip(x: f32) -> f32 {
   return 10.0 * tanh(clamp(x * 0.1, -20.0, 20.0));
@@ -67,6 +68,11 @@ fn nn_encode(
   let tx = lid.x; // 0..7  (3 vec4s = 12 channels)
   let ty = lid.y; // 0..15 (4 verts)
   let tid = ty * 8u + tx;
+  // Bodies are 64-vertex aligned, so bit 15 (isInactive) at baseVid is uniform across this 64-vert tile
+  if (tid == 0u) {
+    smSkip = bitcast<u32>(candPin[baseVid].w) & 0x8000u;
+  }
+  if (workgroupUniformLoad(&smSkip) != 0u) { return; }
   let vBase = ty * 4u;
   let vid0 = baseVid + vBase;
   let c0 = tx * 3u;
@@ -75,10 +81,15 @@ fn nn_encode(
   if (tid < 64u) {
     let vid = baseVid + tid;
     let fOff = tid * 9u;
+    var activeVert = false;
+    var flags = 0u;
     if (vid < params.numVerts) {
-      let flags = bitcast<u32>(candPin[vid].w);
+      flags = bitcast<u32>(candPin[vid].w);
+      activeVert = (flags & 0x8000u) == 0u;
+    }
+    if (activeVert) {
       let isPinned = (flags & 1u) != 0u;
-      let g = (flags >> 1u) & 0x7fffu;
+      let g = (flags >> 1u) & 0x3fffu;
       let gs = groupState[g];
       let invRms = 1.0 / gs.w;
       let rg = rawGrad[vid].xyz;

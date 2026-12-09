@@ -25,13 +25,14 @@ fn nn_propose_commit_nodat(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let cur = candPin[i];
   let flags = bitcast<u32>(cur.w);
+  if ((flags & 0x8000u) != 0u) { return; }
   let isPinned = (flags & 1u) != 0u;
 
   var nextPos: vec3<f32>;
   if (isPinned) {
     nextPos = pinTargets[i].xyz;
   } else {
-    let g = (flags >> 1u) & 0x7fffu;
+    let g = (flags >> 1u) & 0x3fffu;
     let stepScale = exp(groupState[g].xyz);
     nextPos = cur.xyz + stepScale * direction[i].xyz;
   }

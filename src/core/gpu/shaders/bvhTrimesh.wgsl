@@ -116,7 +116,9 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.numVerts || params.contactStiffness <= 0.0) { return; }
 
-  let xWorld = candPin[i].xyz;
+  let cVec = candPin[i];
+  if ((bitcast<u32>(cVec.w) & 0x8000u) != 0u) { return; }
+  let xWorld = cVec.xyz;
   let qInv = quat_conj(params.quat);
   let pLocal = quat_rotate(qInv, xWorld - params.pos.xyz);
 

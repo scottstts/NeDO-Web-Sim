@@ -75,12 +75,16 @@ fn is_filtered(v: u32, f: u32) -> bool {
   return false;
 }
 
-fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32, allowSelf: bool, vBody: u32) {
+fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32, allowSelf: bool, vBody: u32, vInactive: bool) {
   let tri = surfFaces[f];
   if (!allowSelf && tri.w == vBody) { return; }
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
 
-  let a = candPin[tri.x].xyz;
+  let va = candPin[tri.x];
+  let fFlags = bitcast<u32>(va.w);
+  if ((fFlags & 0x20000000u) != 0u) { return; }
+  if (vInactive && (fFlags & 0x8000u) != 0u) { return; }
+  let a = va.xyz;
   let b = candPin[tri.y].xyz;
   let c = candPin[tri.z].xyz;
   if (point_triangle_dist_sq(p, a, b, c) >= rSq) { return; }
@@ -100,10 +104,11 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (v >= params.numVerts || params.numFaces == 0u) { return; }
 
   let flags = bitcast<u32>(candPin[v].w);
-  // Bit 31 marks surface vertices (all cloth verts + tet boundary verts)
-  if ((flags & 0x80000000u) == 0u) { return; }
+  // Bit 31 marks surface vertices; bit 29 marks disabled/padding vertices
+  if ((flags & 0x80000000u) == 0u || (flags & 0x20000000u) != 0u) { return; }
   let allowSelf = (flags & 0x40000000u) != 0u;
-  let vBody = (flags >> 16u) & 0x3fffu;
+  let vInactive = (flags & 0x8000u) != 0u;
+  let vBody = (flags >> 16u) & 0x1fffu;
 
   let p = candPin[v].xyz;
   let oBase = params.offsetsBase;
@@ -136,7 +141,7 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
               w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
               w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody);
+          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive);
         }
       }
     }
@@ -152,6 +157,6 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
         w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
         w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody);
+    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive);
   }
 }

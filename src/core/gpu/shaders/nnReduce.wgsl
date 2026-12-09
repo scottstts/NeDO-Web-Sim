@@ -1,12 +1,16 @@
 // Stage 1 of NeDO GNN: Pin masking + overflow-safe per-group free-vertex RMS reduction.
 // Workgroup-reduced @workgroup_size(128) for BOTH peak/counts and sumSq (128x fewer global atomics!).
-// Storage buffers: 5 (<= 8 WebGPU baseline limit).
+// Storage buffers: 6 (<= 8 WebGPU baseline limit).
 //
 // groupStats layout (4 u32s per solver group g):
 //   [g*4 + 0] = bitcast<u32>(peak)   (atomicMax on non-negative f32)
 //   [g*4 + 1] = bitcast<u32>(sumSq)  (CAS atomicAddF32)
 //   [g*4 + 2] = freeCount            (atomicAdd)
 //   [g*4 + 3] = vertCount            (atomicAdd)
+//
+// groupRanges layout (1 vec4<u32> per solver group g):
+//   .x = startVert (64-vert aligned)
+//   .y = spanVerts (64-vert aligned)
 
 struct NnReduceParams {
   numVerts: u32,
@@ -23,6 +27,7 @@ const F32_TINY: f32 = 1.17549435e-38;
 @group(0) @binding(3) var<storage, read_write> rawGrad: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> groupStats: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> groupState: array<vec4<f32>>; // xyz = logScale, w = rms
+@group(0) @binding(6) var<storage, read> groupRanges: array<vec4<u32>>;
 
 var<workgroup> smemF32: array<f32, 128>;
 var<workgroup> smemFree: array<u32, 128>;
@@ -53,17 +58,19 @@ fn nn_reduce_peak(
   var isFree = 0u;
   var isValid = 0u;
   if (i < params.numVerts) {
-    isValid = 1u;
     let flags = bitcast<u32>(candPin[i].w);
-    let isPinned = (flags & 1u) != 0u;
-    g = (flags >> 1u) & 0x7fffu;
-    if (isPinned) {
-      rawGrad[i] = vec4<f32>(0.0);
-    } else {
-      let gr = gradBuf[i].xyz;
-      rawGrad[i] = vec4<f32>(gr, 0.0);
-      isFree = 1u;
-      pk = max(abs(gr.x), max(abs(gr.y), abs(gr.z)));
+    if ((flags & 0x8000u) == 0u) {
+      isValid = 1u;
+      let isPinned = (flags & 1u) != 0u;
+      g = (flags >> 1u) & 0x3fffu;
+      if (isPinned) {
+        rawGrad[i] = vec4<f32>(0.0);
+      } else {
+        let gr = gradBuf[i].xyz;
+        rawGrad[i] = vec4<f32>(gr, 0.0);
+        isFree = 1u;
+        pk = max(abs(gr.x), max(abs(gr.y), abs(gr.z)));
+      }
     }
   }
 
@@ -143,13 +150,15 @@ fn nn_reduce_sq(
   var g = 0xffffffffu;
   if (i < params.numVerts) {
     let flags = bitcast<u32>(candPin[i].w);
-    let isPinned = (flags & 1u) != 0u;
-    g = (flags >> 1u) & 0x7fffu;
-    if (!isPinned) {
-      let pk = bitcast<f32>(atomicLoad(&groupStats[g * 4u]));
-      let denom = select(1.0, pk, pk > 0.0);
-      let s = rawGrad[i].xyz / denom;
-      sq = dot(s, s);
+    if ((flags & 0x8000u) == 0u) {
+      let isPinned = (flags & 1u) != 0u;
+      g = (flags >> 1u) & 0x3fffu;
+      if (!isPinned) {
+        let pk = bitcast<f32>(atomicLoad(&groupStats[g * 4u]));
+        let denom = select(1.0, pk, pk > 0.0);
+        let s = rawGrad[i].xyz / denom;
+        sq = dot(s, s);
+      }
     }
   }
   smemGrp[lane] = g;
@@ -189,6 +198,9 @@ fn nn_reduce_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
   let g = gid.x;
   if (g >= params.numGroups) { return; }
 
+  let vertCount = atomicLoad(&groupStats[g * 4u + 3u]);
+  if (vertCount == 0u) { return; }
+
   let pk = bitcast<f32>(atomicLoad(&groupStats[g * 4u]));
   let sumSq = bitcast<f32>(atomicLoad(&groupStats[g * 4u + 1u]));
   let freeCount = atomicLoad(&groupStats[g * 4u + 2u]);
@@ -200,115 +212,147 @@ fn nn_reduce_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
   groupState[g] = vec4<f32>(prev.xyz, rms);
 }
 
-// Single-workgroup fused reduction for numVerts <= 4096 && numGroups <= 8:
+// Generalized per-group fused reduction (1 workgroup per solver group, arbitrary numGroups):
 // replaces nn_reduce_peak + nn_reduce_sq + nn_reduce_finalize (3 dispatches -> 1 dispatch)
-// with deterministic tree reduction and zero CAS loops.
-var<workgroup> smSinglePeak: array<atomic<u32>, 8>;
-var<workgroup> smSingleFree: array<atomic<u32>, 8>;
-var<workgroup> smSingleVert: array<atomic<u32>, 8>;
-var<workgroup> smSingleTree: array<f32, 256>;
-var<workgroup> smSingleSumSq: array<f32, 8>;
+// with deterministic 256-lane tree reductions and zero atomics.
+var<workgroup> smPerGrpF32: array<f32, 256>;
+var<workgroup> smPerGrpFree: array<u32, 256>;
+var<workgroup> smPerGrpVert: array<u32, 256>;
+var<workgroup> smRngStart: u32;
+var<workgroup> smRngSpan: u32;
+var<workgroup> smPerGrpPeak: f32;
+var<workgroup> smPerGrpTotFree: u32;
+var<workgroup> smPerGrpTotVert: u32;
 
 @compute @workgroup_size(256)
-fn nn_reduce_single_wg(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn nn_reduce_per_group(
+  @builtin(workgroup_id) wgId: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let g = wgId.x;
+  if (g >= params.numGroups) { return; }
   let lane = lid.x;
-  if (lane < 8u) {
-    atomicStore(&smSinglePeak[lane], 0u);
-    atomicStore(&smSingleFree[lane], 0u);
-    atomicStore(&smSingleVert[lane], 0u);
-    smSingleSumSq[lane] = 0.0;
-  }
-  workgroupBarrier();
 
-  // Pass 1: copy/mask rawGrad and accumulate per-group peak, freeCount, vertCount
-  var curG = 0xffffffffu;
-  var curPk = 0.0;
-  var curFree = 0u;
-  var curVert = 0u;
-  for (var i = lane; i < params.numVerts; i = i + 256u) {
+  if (lane == 0u) {
+    let rng = groupRanges[g];
+    smRngStart = rng.x;
+    smRngSpan = rng.y;
+  }
+  let startVert = workgroupUniformLoad(&smRngStart);
+  let spanVerts = workgroupUniformLoad(&smRngSpan);
+
+  // Pass 1: copy/mask rawGrad and accumulate per-lane peak, freeCount, vertCount
+  var myPk = 0.0;
+  var myFree = 0u;
+  var myVert = 0u;
+  for (var k = lane; k < spanVerts; k = k + 256u) {
+    let i = startVert + k;
     let flags = bitcast<u32>(candPin[i].w);
-    let isPinned = (flags & 1u) != 0u;
-    let g = (flags >> 1u) & 0x7fffu;
-    var pk = 0.0;
-    var isFree = 0u;
-    if (isPinned) {
+    if ((flags & 0x8000u) != 0u) { continue; }
+    myVert = myVert + 1u;
+    if ((flags & 1u) != 0u) {
       rawGrad[i] = vec4<f32>(0.0);
     } else {
       let gr = gradBuf[i].xyz;
       rawGrad[i] = vec4<f32>(gr, 0.0);
-      isFree = 1u;
-      pk = max(abs(gr.x), max(abs(gr.y), abs(gr.z)));
-    }
-    if (g == curG) {
-      curPk = max(curPk, pk);
-      curFree = curFree + isFree;
-      curVert = curVert + 1u;
-    } else {
-      if (curG != 0xffffffffu) {
-        if (curPk > 0.0) { atomicMax(&smSinglePeak[curG], bitcast<u32>(curPk)); }
-        if (curFree > 0u) { atomicAdd(&smSingleFree[curG], curFree); }
-        atomicAdd(&smSingleVert[curG], curVert);
-      }
-      curG = g;
-      curPk = pk;
-      curFree = isFree;
-      curVert = 1u;
+      myFree = myFree + 1u;
+      myPk = max(myPk, max(abs(gr.x), max(abs(gr.y), abs(gr.z))));
     }
   }
-  if (curG != 0xffffffffu) {
-    if (curPk > 0.0) { atomicMax(&smSinglePeak[curG], bitcast<u32>(curPk)); }
-    if (curFree > 0u) { atomicAdd(&smSingleFree[curG], curFree); }
-    atomicAdd(&smSingleVert[curG], curVert);
+
+  smPerGrpF32[lane] = myPk;
+  smPerGrpFree[lane] = myFree;
+  smPerGrpVert[lane] = myVert;
+  workgroupBarrier();
+
+  if (lane < 128u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 128u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 128u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 128u];
+  }
+  workgroupBarrier();
+  if (lane < 64u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 64u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 64u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 64u];
+  }
+  workgroupBarrier();
+  if (lane < 32u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 32u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 32u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 32u];
+  }
+  workgroupBarrier();
+  if (lane < 16u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 16u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 16u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 16u];
+  }
+  workgroupBarrier();
+  if (lane < 8u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 8u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 8u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 8u];
+  }
+  workgroupBarrier();
+  if (lane < 4u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 4u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 4u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 4u];
+  }
+  workgroupBarrier();
+  if (lane < 2u) {
+    smPerGrpF32[lane] = max(smPerGrpF32[lane], smPerGrpF32[lane + 2u]);
+    smPerGrpFree[lane] = smPerGrpFree[lane] + smPerGrpFree[lane + 2u];
+    smPerGrpVert[lane] = smPerGrpVert[lane] + smPerGrpVert[lane + 2u];
   }
   workgroupBarrier();
 
-  // Pass 2: overflow-safe peak-scaled sum of squares into 8 per-thread registers
-  var mySq = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-  for (var i = lane; i < params.numVerts; i = i + 256u) {
+  if (lane == 0u) {
+    let totVert = smPerGrpVert[0] + smPerGrpVert[1];
+    smPerGrpPeak = max(smPerGrpF32[0], smPerGrpF32[1]);
+    smPerGrpTotFree = smPerGrpFree[0] + smPerGrpFree[1];
+    smPerGrpTotVert = totVert;
+    atomicStore(&groupStats[g * 4u + 3u], totVert);
+  }
+  let totVertU = workgroupUniformLoad(&smPerGrpTotVert);
+  if (totVertU == 0u) { return; }
+
+  // Pass 2: overflow-safe peak-scaled sum of squares
+  let pk = smPerGrpPeak;
+  let denom = select(1.0, pk, pk > 0.0);
+  var mySq = 0.0;
+  for (var k = lane; k < spanVerts; k = k + 256u) {
+    let i = startVert + k;
     let flags = bitcast<u32>(candPin[i].w);
-    if ((flags & 1u) != 0u) { continue; }
-    let g = (flags >> 1u) & 0x7fffu;
-    let pk = bitcast<f32>(atomicLoad(&smSinglePeak[g]));
-    let denom = select(1.0, pk, pk > 0.0);
+    if ((flags & 0x8001u) != 0u) { continue; }
     let s = rawGrad[i].xyz / denom;
-    mySq[g] = mySq[g] + dot(s, s);
+    mySq = mySq + dot(s, s);
   }
 
-  // Uniform per-group 256-thread tree reduction (100% deterministic, WGSL uniformity-safe)
-  for (var g = 0u; g < params.numGroups; g = g + 1u) {
-    smSingleTree[lane] = mySq[g];
-    workgroupBarrier();
-    if (lane < 128u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 128u]; }
-    workgroupBarrier();
-    if (lane < 64u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 64u]; }
-    workgroupBarrier();
-    if (lane < 32u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 32u]; }
-    workgroupBarrier();
-    if (lane < 16u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 16u]; }
-    workgroupBarrier();
-    if (lane < 8u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 8u]; }
-    workgroupBarrier();
-    if (lane < 4u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 4u]; }
-    workgroupBarrier();
-    if (lane < 2u) { smSingleTree[lane] = smSingleTree[lane] + smSingleTree[lane + 2u]; }
-    workgroupBarrier();
-    if (lane == 0u) {
-      smSingleSumSq[g] = smSingleTree[0] + smSingleTree[1];
-    }
-    workgroupBarrier();
-  }
+  smPerGrpF32[lane] = mySq;
+  workgroupBarrier();
+  if (lane < 128u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 128u]; }
+  workgroupBarrier();
+  if (lane < 64u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 64u]; }
+  workgroupBarrier();
+  if (lane < 32u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 32u]; }
+  workgroupBarrier();
+  if (lane < 16u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 16u]; }
+  workgroupBarrier();
+  if (lane < 8u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 8u]; }
+  workgroupBarrier();
+  if (lane < 4u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { smPerGrpF32[lane] = smPerGrpF32[lane] + smPerGrpF32[lane + 2u]; }
+  workgroupBarrier();
 
-  // Pass 3: finalize RMS + publish vertCount in groupStats[g*4+3] for nn_scale_head
-  if (lane < params.numGroups) {
-    let pk = bitcast<f32>(atomicLoad(&smSinglePeak[lane]));
-    let sumSq = smSingleSumSq[lane];
-    let freeCount = atomicLoad(&smSingleFree[lane]);
-    let vertCount = atomicLoad(&smSingleVert[lane]);
-    atomicStore(&groupStats[lane * 4u + 3u], vertCount);
-    let count = max(f32(freeCount * 3u), 1.0);
+  if (lane == 0u) {
+    let sumSq = smPerGrpF32[0] + smPerGrpF32[1];
+    let count = max(f32(smPerGrpTotFree * 3u), 1.0);
     let meanSq = max(sumSq / count, F32_TINY);
     let rms = max(pk * sqrt(meanSq), F32_TINY);
-    let prev = groupState[lane];
-    groupState[lane] = vec4<f32>(prev.xyz, rms);
+    let prev = groupState[g];
+    groupState[g] = vec4<f32>(prev.xyz, rms);
   }
 }

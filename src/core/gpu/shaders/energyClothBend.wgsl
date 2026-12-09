@@ -24,7 +24,9 @@ fn cloth_bend_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (h >= params.numHinges) { return; }
 
   let ids = hinges[h];
-  let x0 = candPin[ids.x].xyz;
+  let c0 = candPin[ids.x];
+  if ((bitcast<u32>(c0.w) & 0x8000u) != 0u) { return; }
+  let x0 = c0.xyz;
   let x1 = candPin[ids.y].xyz;
   let x2 = candPin[ids.z].xyz;
   let x3 = candPin[ids.w].xyz;

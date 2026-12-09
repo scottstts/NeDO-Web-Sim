@@ -30,6 +30,8 @@ fn tet_snh_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let ids = tets[t];
   let c0v = candPin[ids.x];
+  let flags0 = bitcast<u32>(c0v.w);
+  if ((flags0 & 0x8000u) != 0u) { return; }
   let x0 = c0v.xyz;
   let e0 = candPin[ids.y].xyz - x0;
   let e1 = candPin[ids.z].xyz - x0;
@@ -68,7 +70,7 @@ fn tet_snh_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Optional rotation-invariant Rayleigh strain-rate damping:
   //   dE = 0.5 * (F^T F - F_prev^T F_prev)  (exact 0 under rigid translation or rotation!)
   //   P_visc = (beta / dt) * F * (2 * mu * dE + lam * tr(dE) * I)
-  let bodyIdx = (bitcast<u32>(c0v.w) >> 16u) & 0x3fffu;
+  let bodyIdx = (flags0 >> 16u) & 0x1fffu;
   let beta = bodyParams[bodyIdx].x;
   if (beta > 0.0) {
     let px0 = posMass[ids.x].xyz;

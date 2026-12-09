@@ -143,6 +143,7 @@ export function nedoForwardRef(
   graph: CSRGraph,
   groupIds?: Uint32Array,
   numGroups = 1,
+  inactive?: Uint8Array,
 ): NnForwardDebug {
   const N = pinned.length;
   const W = NEDO_WIDTH;
@@ -152,8 +153,9 @@ export function nedoForwardRef(
   const groupFreeCount = new Uint32Array(numGroups);
   const groupVertCount = new Uint32Array(numGroups);
 
-  // 1. Mask pinned gradients and find per-group peak
+  // 1. Mask pinned gradients and find per-group peak (skipping inactive/sleeping/disabled vertices)
   for (let i = 0; i < N; i++) {
+    if (inactive && inactive[i] !== 0) continue;
     const g = groupIds ? groupIds[i] : 0;
     groupVertCount[g]++;
     if (pinned[i] === 0) {
@@ -172,7 +174,7 @@ export function nedoForwardRef(
   // Overflow-safe per-group free RMS
   const groupSumSq = new Float64Array(numGroups);
   for (let i = 0; i < N; i++) {
-    if (pinned[i] !== 0) continue;
+    if (pinned[i] !== 0 || (inactive && inactive[i] !== 0)) continue;
     const g = groupIds ? groupIds[i] : 0;
     const pk = groupPeak[g] > 0 ? groupPeak[g] : 1.0;
     const sx = rawGradient[i * 3] / pk;
@@ -195,6 +197,7 @@ export function nedoForwardRef(
   const tmpEnc = new Float32Array(W);
 
   for (let i = 0; i < N; i++) {
+    if (inactive && inactive[i] !== 0) continue;
     const g = groupIds ? groupIds[i] : 0;
     const rms = groupGradRms[g];
     const isPin = pinned[i] !== 0;
@@ -241,6 +244,7 @@ export function nedoForwardRef(
   const tmpDir = new Float32Array(W);
 
   for (let i = 0; i < N; i++) {
+    if (inactive && inactive[i] !== 0) continue;
     const rowStart = graph.rowPtr[i];
     const rowEnd = graph.rowPtr[i + 1];
     const deg = Math.max(rowEnd - rowStart, 1);
@@ -313,6 +317,12 @@ export function nedoForwardRef(
   const tmpScaleOut = new Float32Array(3);
 
   for (let g = 0; g < numGroups; g++) {
+    if (groupVertCount[g] === 0) {
+      nextLogScale[g * 3] = history.logScale[g * 3];
+      nextLogScale[g * 3 + 1] = history.logScale[g * 3 + 1];
+      nextLogScale[g * 3 + 2] = history.logScale[g * 3 + 2];
+      continue;
+    }
     const invN = 1.0 / Math.max(groupVertCount[g], 1);
     const pBase = g * W;
     for (let c = 0; c < W; c++) {
@@ -336,6 +346,7 @@ export function nedoForwardRef(
 
   const update = new Float32Array(N * 3);
   for (let i = 0; i < N; i++) {
+    if (inactive && inactive[i] !== 0) continue;
     const g = groupIds ? groupIds[i] : 0;
     const lsOff = g * 3;
     update[i * 3] = Math.exp(nextLogScale[lsOff]) * direction[i * 3];

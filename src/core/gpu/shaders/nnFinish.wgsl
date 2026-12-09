@@ -24,6 +24,7 @@ const W_SCALE2_B: u32 = 113668u;
 
 var<workgroup> smem: array<f32, 96>;
 var<workgroup> smemOut: array<f32, 4>;
+var<workgroup> smVertCount: u32;
 
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-clamp(x, -40.0, 40.0)));
@@ -38,6 +39,16 @@ fn nn_scale_head(
   if (g >= params.numGroups) { return; }
   let c = lid.x;
 
+  if (c == 0u) {
+    smVertCount = groupStats[g * 4u + 3u];
+  }
+  let vertCountU = workgroupUniformLoad(&smVertCount);
+  // Clear groupStats[g * 4 .. g * 4 + 3] in-place after reading vertCount
+  if (c < 4u) {
+    groupStats[g * 4u + c] = 0u;
+  }
+  if (vertCountU == 0u) { return; }
+
   // Sum across all striped pool buckets for group g, clearing each slot in-place for the next iteration
   var sum = 0.0;
   let baseBucket = g * params.poolBuckets;
@@ -46,14 +57,9 @@ fn nn_scale_head(
     sum = sum + bitcast<f32>(poolBuckets[idx]);
     poolBuckets[idx] = 0u;
   }
-  let vertCount = max(f32(groupStats[g * 4u + 3u]), 1.0);
+  let vertCount = max(f32(vertCountU), 1.0);
   smem[c] = sum / vertCount;
   workgroupBarrier();
-
-  // Clear groupStats[g * 4 .. g * 4 + 3] in-place after every thread has read vertCount
-  if (c < 4u) {
-    groupStats[g * 4u + c] = 0u;
-  }
 
   // scale_head.0: Linear(96 -> 96, SiLU)
   var s0 = weights[W_SCALE0_B + c];
