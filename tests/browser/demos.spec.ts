@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { countTriangleIntersections } from '../../src/testing/index.ts';
 
 test.describe('nedo-web-sim standalone demos smoke tests', () => {
-  test('loads the gallery root and atelier/gelee/mecanique showcases with zero console/page/GPU errors', async ({
+  test('loads the gallery root and atelier/gelee/mecanique/cascade showcases with zero console/page/GPU errors', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -21,7 +21,12 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     page.off('pageerror', onRootPageErr);
     page.off('console', onRootConsole);
     expect(rootErrors).toEqual([]);
-    expect(links).toEqual(['/examples/atelier/index.html', '/examples/gelee/index.html', '/examples/mecanique/index.html']);
+    expect(links).toEqual([
+      '/examples/atelier/index.html',
+      '/examples/gelee/index.html',
+      '/examples/mecanique/index.html',
+      '/examples/cascade/index.html',
+    ]);
 
     // 2. Atelier Nocturne live physics, wind, fabric swap, telemetry & visual check
     {
@@ -36,7 +41,11 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
 
       await page.goto('/examples/atelier/');
       await page.waitForFunction(() => Boolean((window as unknown as { __atelier?: unknown }).__atelier));
-      await page.waitForTimeout(2200);
+      await page.waitForFunction(
+        () => (window as unknown as { __atelier: { sceneTime: number } }).__atelier.sceneTime >= 0.55,
+        null,
+        { timeout: 20_000 },
+      );
 
       if (captureDir) {
         await page.screenshot({ path: `${captureDir}/atelier-live.png` });
@@ -490,5 +499,120 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       expect(consoleErrors, 'consoleErrors on mecanique').toEqual([]);
       await page.goto('about:blank');
     }
+  });
+
+  test('runs Cascade multi-instance orb hammock stress showcase with zero rebuilds, inversions, or GPU errors', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const captureDir = process.env.NEDO_CAPTURE_DIR;
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const onPageErr = (err: Error) => pageErrors.push(err.message);
+    const onConsole = (msg: { type(): string; text(): string }) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    };
+    page.on('pageerror', onPageErr);
+    page.on('console', onConsole);
+
+    await page.goto('/examples/cascade/');
+    await page.waitForFunction(() => Boolean((window as unknown as { __cascade?: { ready?: boolean } }).__cascade?.ready), null, {
+      timeout: 60_000,
+    });
+
+    // Let initial rain build up, burst +12 more orbs into the hammock, then trigger Tilt & Dump
+    await page.waitForTimeout(1400);
+    await page.evaluate(() => {
+      const c = (window as unknown as {
+        __cascade: { triggerBurst: (n?: number) => void; triggerDump: () => void };
+      }).__cascade;
+      c.triggerBurst(6);
+    });
+    await page.waitForTimeout(900);
+    await page.evaluate(() => {
+      const c = (window as unknown as {
+        __cascade: { triggerBurst: (n?: number) => void; triggerDump: () => void };
+      }).__cascade;
+      c.triggerBurst(6);
+    });
+    await page.waitForTimeout(1100);
+
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/cascade-hammock.png` });
+    }
+
+    // Tilt & Dump the hammock through the brass peg baffle into the stone catch basin
+    await page.evaluate(() => {
+      (window as unknown as { __cascade: { triggerDump: () => void } }).__cascade.triggerDump();
+    });
+    await page.waitForTimeout(1100);
+
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/cascade-dump.png` });
+    }
+
+    const cascadeInfo = await page.evaluate(async () => {
+      const c = (window as unknown as {
+        __cascade: {
+          simTime: () => number;
+          topologyRebuilds: () => number;
+          activeOrbs: () => number;
+          sleepingOrbs: () => number;
+          orbStates: () => Promise<Array<{ i: number; sleeping: boolean; y: number; z: number; bsY: number; age: number }>>;
+          poolSize: number;
+          colliderCount: number;
+          bindingModes: () => string[];
+          gpuErrors: string[];
+          diagnostics: () => Promise<{
+            invertedTetCount: number;
+            nanDetected: boolean;
+            contactOverflowCount: number;
+            activeVtPairs: number;
+            activeEePairs: number;
+            bodyCount: number;
+            vertexCount: number;
+          }>;
+        };
+      }).__cascade;
+      const diag = await c.diagnostics();
+      const canvas = document.querySelector('canvas') as HTMLCanvasElement | null;
+      return {
+        hasCanvas: Boolean(canvas && canvas.width > 0 && canvas.height > 0),
+        simTime: c.simTime(),
+        topologyRebuilds: c.topologyRebuilds(),
+        activeOrbs: c.activeOrbs(),
+        sleepingOrbs: c.sleepingOrbs(),
+        orbStates: await c.orbStates(),
+        poolSize: c.poolSize,
+        colliderCount: c.colliderCount,
+        bindingCount: c.bindingModes().length,
+        allWebGpuDirect: c.bindingModes().every((m) => m === 'webgpu-direct'),
+        gpuErrors: c.gpuErrors.slice(),
+        statsText: document.getElementById('stats')?.textContent ?? '',
+        ...diag,
+      };
+    });
+
+    page.off('pageerror', onPageErr);
+    page.off('console', onConsole);
+    expect(pageErrors, 'pageErrors on cascade').toEqual([]);
+    expect(consoleErrors, 'consoleErrors on cascade').toEqual([]);
+    expect(cascadeInfo.gpuErrors, 'WebGPU uncapturederror on cascade').toEqual([]);
+    expect(cascadeInfo.hasCanvas).toBe(true);
+    expect(cascadeInfo.simTime).toBeGreaterThan(0.8);
+    expect(cascadeInfo.poolSize).toBe(40);
+    expect(cascadeInfo.bodyCount).toBe(41);
+    expect(cascadeInfo.colliderCount).toBeGreaterThanOrEqual(35);
+    expect(cascadeInfo.bindingCount).toBe(41);
+    expect(cascadeInfo.allWebGpuDirect).toBe(true);
+    expect(cascadeInfo.topologyRebuilds, 'zero topology rebuilds during live orb pool rain/burst/dump').toBe(0);
+    expect(cascadeInfo.activeOrbs).toBeGreaterThanOrEqual(18);
+    const stuckInHopper = cascadeInfo.orbStates.filter((o) => o.age > 0.7 && o.y > 1.25);
+    expect(stuckInHopper, `orbs stuck in/below hopper: ${JSON.stringify(stuckInHopper)}`).toEqual([]);
+    expect(cascadeInfo.invertedTetCount).toBe(0);
+    expect(cascadeInfo.nanDetected).toBe(false);
+    expect(cascadeInfo.contactOverflowCount).toBe(0);
+    expect(cascadeInfo.statsText).toMatch(/fps/);
+    await page.goto('about:blank');
   });
 });

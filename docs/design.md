@@ -563,7 +563,7 @@ nedo-web-sim/
 │   ├── verify-pkg.mjs                  # npm pack + clean isolated consumer verifier
 │   └── vite-test-server.mjs            # Local Vite server helper for Playwright harness
 ├── assets/
-│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg
+│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg, cascade.jpg
 │   └── weights/
 │       ├── nedo-2026-12-05.{fp32,fp16}.nedw + .manifest.json
 │       ├── nedo-rigid-pr8.{fp32,fp16}.nedw + .manifest.json
@@ -601,7 +601,8 @@ nedo-web-sim/
 │   │           ├── spatialHash{Build,QueryVt,QueryEe}.wgsl, prefixSum.wgsl, indirectCtrl.wgsl, condUtils.wgsl
 │   │           ├── dat{Init,TruncateVt,TruncateEe,TruncateTet,Commit}.wgsl
 │   │           ├── renderExport.wgsl, renderSkin.wgsl, skinNormals.wgsl, vertexPatch.wgsl, bodyTelemetry.wgsl
-│   │           ├── bodyAabbReduce.wgsl, bodyBroadphaseCull.wgsl, bodyBroadphaseWake.wgsl
+│   │           ├── bodyAabbReduce.wgsl, bodyBroadphaseCull.wgsl, bodyBroadphaseWake.wgsl, bodyWakeNeighbors.wgsl
+│   │           ├── energyAnalyticSurface.wgsl, datAnalyticSurface.wgsl
 │   │           └── rigid*.wgsl         # Complete NeDORigid FP32/F16 NN, joints, manifolds, coupling & DAT
 │   ├── three/
 │   │   ├── index.ts                    # 'nedo-web-sim/three' subpath entry
@@ -617,6 +618,7 @@ nedo-web-sim/
 │   ├── atelier/                        # Welded shirt (weld + renderToSim) on a kinematic dress form
 │   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
 │   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, grabbable pendulum + silk, weight + cushion
+│   ├── cascade/                        # Multi-instance sunlit atrium: 40 pooled orbs + linen hammock + 38 colliders + RenderPipeline/GTAO/Bloom/AgX
 │   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
 │   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures
@@ -654,12 +656,13 @@ nedo-web-sim/
 - Finalize `World`, `ClothBody`, `SoftBody`, `Collider`, `GrabHandle`, presets, strict validators, `weldSurfaceMesh`, and `computeBarycentricEmbedding`.
 - Implement GPU `renderExport.wgsl` (1:1, seam-unweld remap, barycentric tet skinning, smooth vertex normals, per-body AABB).
 - Implement `src/three/` (`WebGPURenderer` GPU-to-GPU sync + optional TSL `StorageBufferAttribute` export + `WebGLRenderer` async triple-buffered staging ring) and `src/webgl/`.
-- Build 3 independent integration showcases (evolved from the initial bare/WebGPU/WebGL smoke demos, while all three renderer paths remain verified in `tests/browser/`):
+- Build 4 independent integration showcases (evolved from the initial bare/WebGPU/WebGL smoke demos, while all three renderer paths remain verified in `tests/browser/`):
   1. `examples/atelier/` (Welded cloth shirt with `renderToSim`, kinematic dress form, wind, interactive grab)
   2. `examples/gelee/` (Graded-stiffness Neo-Hookean tet desserts with barycentric visual skinning, sleeping, PBR transmission)
   3. `examples/mecanique/` (`NeDORigid` PD-driven gripper + soft ball, grabbable revolute pendulum + self-contacting silk pennants, grabbable weight on soft cushion)
+  4. `examples/cascade/` (Multi-instance sunlit architectural atrium: 40 pre-allocated pooled soft-body orbs + woven linen hammock + 38 colliders + collision layers + per-body sleep + batched `ThreeSyncGroup` + Three.js `RenderPipeline`/GTAO/Bloom/AgX)
 - Configure npm library build (Vite library mode + `vite-plugin-dts` / `tsc` declarations, strict `package.json` `exports`, optional `three` peer dependency) and verify installation from `npm pack` tarball.
-- **Gate 3A:** All 3 demos run cleanly; dynamic add/remove/reset/dispose + simulated WebGPU `device.lost` recovery tested with zero resource leaks.
+- **Gate 3A:** All 4 showcases run cleanly; dynamic add/remove/reset/dispose + simulated WebGPU `device.lost` recovery tested with zero resource leaks.
 
 ### Phase 4 — Performance Optimization, `shader-f16`, Benchmarks & Release Hardening
 **Goal:** Verified real-time performance, optional `f16` fast path, optional triangle-mesh BVH collider, and publication-ready docs.

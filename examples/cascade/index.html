@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Cascade — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #d9d5cc;
+        --ink: #222428;
+        --muted: #66635c;
+        --accent: #b85d24;
+        --accent-ink: #fdf9f4;
+        --panel: rgba(248, 245, 239, 0.78);
+        --line: rgba(34, 36, 40, 0.14);
+        --control: rgba(255, 255, 255, 0.58);
+        --track: linear-gradient(90deg, #b85d24, rgba(184, 93, 36, 0.2));
+        --thumb: #fdf9f4;
+      }
+    </style>
+  </head>
+  <body>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Cascade</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+        <div class="ctl">
+          <div class="row"><label for="orbs">Orbs</label><output id="orbs-val">28</output></div>
+          <input id="orbs" type="range" min="12" max="40" step="1" value="28" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="rain">Rain</label><output id="rain-val">steady</output></div>
+          <input id="rain" type="range" min="0" max="100" step="1" value="55" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="bounce">Material</label><output id="bounce-val">silicone</output></div>
+          <input id="bounce" type="range" min="0" max="100" step="1" value="50" />
+        </div>
+        <div class="ctl">
+          <div class="row"><label for="tension">Tension</label><output id="tension-val">supple</output></div>
+          <input id="tension" type="range" min="0" max="100" step="1" value="55" />
+        </div>
+        <div class="buttons">
+          <button id="dump-btn" class="act wide primary" type="button">Tilt &amp; Dump</button>
+          <button id="burst-btn" class="act" type="button">Burst +6</button>
+          <button id="reset-btn" class="act" type="button">Reset</button>
+          <button id="pause-btn" class="act wide" type="button">Pause</button>
+        </div>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <div id="veil"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
