@@ -248,9 +248,13 @@ interface InternalRigidBody {
   restRot: [number, number, number, number];
   linVel: [number, number, number];
   angVel: [number, number, number];
+  initLinVel: [number, number, number];
+  initAngVel: [number, number, number];
   extForce: [number, number, number];
   extTorque: [number, number, number];
   adaptiveScale: number;
+  collisionGroup: number;
+  collisionMask: number;
   userArticulation?: number;
   shapes: InternalRigidShape[];
   disposed: boolean;
@@ -282,6 +286,7 @@ interface InternalJoint {
   driveKe: number;
   driveKd: number;
   restAngle: number;
+  collideConnected: boolean;
   enabled: boolean;
   disposed: boolean;
 }
@@ -305,6 +310,9 @@ const RESOLVED_RIGID_DEFAULTS = {
   contactStiffness: 30_000,
   contactDamping: 0,
   contactMargin: 0.0025,
+  rigidContact: true,
+  contactDetectionMargin: 0.01,
+  contactCapacity: 4096,
 };
 
 const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
@@ -347,6 +355,8 @@ export class NedoWorld implements World {
   private _contactOverflowCount = 0;
   private _overflowStepToken = 0;
   private _consumedOverflowToken = -1;
+  private _rigidOverflowStepToken = 0;
+  private _consumedRigidOverflowToken = -1;
 
   private gravity: [number, number, number];
   private maxSubsteps: number;
@@ -452,9 +462,22 @@ export class NedoWorld implements World {
       contactStiffness: rOpt.contactStiffness ?? RESOLVED_RIGID_DEFAULTS.contactStiffness,
       contactDamping: rOpt.contactDamping ?? RESOLVED_RIGID_DEFAULTS.contactDamping,
       contactMargin: rOpt.contactMargin ?? RESOLVED_RIGID_DEFAULTS.contactMargin,
+      rigidContact: rOpt.rigidContact ?? RESOLVED_RIGID_DEFAULTS.rigidContact,
+      contactDetectionMargin: rOpt.contactDetectionMargin ?? RESOLVED_RIGID_DEFAULTS.contactDetectionMargin,
+      contactCapacity: rOpt.contactCapacity ?? RESOLVED_RIGID_DEFAULTS.contactCapacity,
     };
     if (this.rigidCfg.iterations < 1 || this.rigidCfg.iterations > 100) {
       throw new ConfigValidationError(`rigid.iterations must be in [1, 100] (got ${this.rigidCfg.iterations}).`);
+    }
+    if (!Number.isFinite(this.rigidCfg.contactDetectionMargin) || this.rigidCfg.contactDetectionMargin < 0) {
+      throw new ConfigValidationError(
+        `rigid.contactDetectionMargin must be finite and >= 0 (got ${this.rigidCfg.contactDetectionMargin}).`,
+      );
+    }
+    if (!Number.isInteger(this.rigidCfg.contactCapacity) || this.rigidCfg.contactCapacity < 1) {
+      throw new ConfigValidationError(
+        `rigid.contactCapacity must be an integer >= 1 (got ${this.rigidCfg.contactCapacity}).`,
+      );
     }
     this.sleepingCfg = {
       enabled: options.sleeping?.enabled ?? false,
@@ -1684,6 +1707,19 @@ export class NedoWorld implements World {
     if (!Number.isFinite(angularDamping) || angularDamping < 0) {
       throw new ConfigValidationError(`RigidBody angularDamping must be finite and >= 0 (got ${angularDamping}).`);
     }
+    const collisionGroup = desc.collisionGroup ?? 0xffff;
+    const collisionMask = desc.collisionMask ?? 0xffff;
+    if (
+      !Number.isInteger(collisionGroup) || collisionGroup < 0 || collisionGroup > 0xffff ||
+      !Number.isInteger(collisionMask) || collisionMask < 0 || collisionMask > 0xffff
+    ) {
+      throw new ConfigValidationError(
+        `RigidBody collisionGroup (${collisionGroup}) and collisionMask (${collisionMask}) must be integers in [0, 0xffff].`,
+      );
+    }
+
+    // Preserve live poses of existing rigid bodies before triggering topology rebuild
+    this.snapshotLiveRigidBodiesToRecords();
 
     const id = this.nextId++;
     const rec: InternalRigidBody = {
@@ -1703,9 +1739,13 @@ export class NedoWorld implements World {
       restRot: [...rot],
       linVel: [...linVel],
       angVel: [...angVel],
+      initLinVel: [...linVel],
+      initAngVel: [...angVel],
       extForce: [0, 0, 0],
       extTorque: [0, 0, 0],
       adaptiveScale: kinematic ? 0.0 : 1.0,
+      collisionGroup,
+      collisionMask,
       userArticulation: desc.articulation,
       shapes,
       disposed: false,
@@ -1863,15 +1903,100 @@ export class NedoWorld implements World {
         rec.extTorque[0] = 0; rec.extTorque[1] = 0; rec.extTorque[2] = 0;
         world.rigidExtWrenchDirty = true;
       },
+      reset(
+        position?: Vec3Tuple,
+        rotation?: QuatTuple,
+        linearVelocity?: Vec3Tuple,
+        angularVelocity?: Vec3Tuple,
+      ) {
+        world.assertNotDisposed();
+        if (rec.disposed) return;
+        const p = position ?? rec.restPos;
+        const q = rotation ? normalizeQuat(rotation) : rec.restRot;
+        const lv = linearVelocity ?? rec.initLinVel;
+        const av = angularVelocity ?? rec.initAngVel;
+        rec.pos[0] = p[0]; rec.pos[1] = p[1]; rec.pos[2] = p[2];
+        rec.rot[0] = q[0]; rec.rot[1] = q[1]; rec.rot[2] = q[2]; rec.rot[3] = q[3];
+        rec.linVel[0] = lv[0]; rec.linVel[1] = lv[1]; rec.linVel[2] = lv[2];
+        rec.angVel[0] = av[0]; rec.angVel[1] = av[1]; rec.angVel[2] = av[2];
+        rec.extForce[0] = 0; rec.extForce[1] = 0; rec.extForce[2] = 0;
+        rec.extTorque[0] = 0; rec.extTorque[1] = 0; rec.extTorque[2] = 0;
+        rec.adaptiveScale = rec.kinematic ? 0.0 : 1.0;
+        if (!world.rigidTopologyDirty) {
+          if (world.gpu) {
+            world.gpu.getRigidPipeline()?.resetBody(
+              rec.index,
+              rec.pos,
+              rec.rot,
+              rec.linVel,
+              rec.angVel,
+              rec.adaptiveScale,
+              rec.angularDamping,
+            );
+          } else if (world.cpuRigidScene) {
+            const rs = world.cpuRigidScene;
+            const i3 = rec.index * 3;
+            const i4 = rec.index * 4;
+            const i6 = rec.index * 6;
+            rs.bodyPos.set(rec.pos, i3);
+            rs.bodyPosPrev.set(rec.pos, i3);
+            rs.bodyRot.set(rec.rot, i4);
+            rs.bodyRotPrev.set(rec.rot, i4);
+            rs.bodyLinVel.set(rec.linVel, i3);
+            rs.bodyAngVel.set(rec.angVel, i3);
+            rs.bodyExtForce.set(rec.extForce, i3);
+            rs.bodyExtTorque.set(rec.extTorque, i3);
+            rs.adaptiveScale[rec.index] = rec.adaptiveScale;
+            rs.history.rotation.set(rec.rot, i4);
+            rs.history.lastGradient.fill(0, i6, i6 + 6);
+            rs.history.lastUpdate.fill(0, i6, i6 + 6);
+            const w = rs.history.historyWindow;
+            if (w > 1) {
+              const oOff = rec.index * (w - 1) * 12;
+              rs.history.older.fill(0, oOff, oOff + (w - 1) * 12);
+            }
+          }
+        }
+      },
     };
     this.rigidHandleMap.set(handle, rec);
     return handle;
+  }
+
+  private snapshotLiveRigidBodiesToRecords(): void {
+    if (this.rigidTopologyDirty || this.rigidBodies.length === 0) return;
+    if (this.gpu) {
+      const states = this.gpu.getRigidPipeline()?.getLatestBodyStates();
+      if (states && states.length >= this.rigidBodies.length * 16) {
+        for (let i = 0; i < this.rigidBodies.length; i++) {
+          const rb = this.rigidBodies[i];
+          if (rb.disposed) continue;
+          const b = i * 16;
+          rb.pos[0] = states[b]; rb.pos[1] = states[b + 1]; rb.pos[2] = states[b + 2];
+          rb.rot[0] = states[b + 4]; rb.rot[1] = states[b + 5]; rb.rot[2] = states[b + 6]; rb.rot[3] = states[b + 7];
+          rb.linVel[0] = states[b + 8]; rb.linVel[1] = states[b + 9]; rb.linVel[2] = states[b + 10];
+          rb.angVel[0] = states[b + 12]; rb.angVel[1] = states[b + 13]; rb.angVel[2] = states[b + 14];
+        }
+      }
+    } else if (this.cpuRigidScene) {
+      const rs = this.cpuRigidScene;
+      for (let i = 0; i < this.rigidBodies.length; i++) {
+        const rb = this.rigidBodies[i];
+        if (rb.disposed) continue;
+        rb.pos[0] = rs.bodyPos[i * 3]; rb.pos[1] = rs.bodyPos[i * 3 + 1]; rb.pos[2] = rs.bodyPos[i * 3 + 2];
+        rb.rot[0] = rs.bodyRot[i * 4]; rb.rot[1] = rs.bodyRot[i * 4 + 1]; rb.rot[2] = rs.bodyRot[i * 4 + 2]; rb.rot[3] = rs.bodyRot[i * 4 + 3];
+        rb.linVel[0] = rs.bodyLinVel[i * 3]; rb.linVel[1] = rs.bodyLinVel[i * 3 + 1]; rb.linVel[2] = rs.bodyLinVel[i * 3 + 2];
+        rb.angVel[0] = rs.bodyAngVel[i * 3]; rb.angVel[1] = rs.bodyAngVel[i * 3 + 1]; rb.angVel[2] = rs.bodyAngVel[i * 3 + 2];
+        rb.adaptiveScale = rs.adaptiveScale[i];
+      }
+    }
   }
 
   removeRigidBody(body: RigidBody): void {
     this.assertNotDisposed();
     const rec = this.rigidHandleMap.get(body);
     if (!rec || rec.disposed) return;
+    this.snapshotLiveRigidBodiesToRecords();
     rec.disposed = true;
     this.rigidBodies = this.rigidBodies.filter((b) => b !== rec);
     for (const j of this.joints) {
@@ -1974,6 +2099,7 @@ export class NedoWorld implements World {
       driveKe,
       driveKd,
       restAngle: 0.0,
+      collideConnected: desc.collideConnected ?? false,
       enabled: desc.enabled ?? true,
       disposed: false,
     };
@@ -3390,11 +3516,15 @@ export class NedoWorld implements World {
           objFreeCount: new Float32Array(0),
           groupInvSize: new Float32Array(0),
           jointEdges: new Uint32Array(0),
+          excludedBodyEdges: new Uint32Array(0),
           jointMeta: new Float32Array(0),
           jointControl: new Float32Array(0),
           rigidShapes: new Float32Array(0),
           attachments: new Float32Array(0),
           historyAtStepStart: this.rigidCfg.historyAtStepStart,
+          rigidContactEnabled: this.rigidCfg.rigidContact,
+          contactDetectionMargin: this.rigidCfg.contactDetectionMargin,
+          contactCapacity: this.rigidCfg.contactCapacity,
         });
       }
       return;
@@ -3420,11 +3550,15 @@ export class NedoWorld implements World {
     };
 
     const edgePairs: number[] = [];
+    const excludedPairs: number[] = [];
     for (const j of this.joints) {
       if (!j.enabled) continue;
       if (j.parent !== null) {
         union(j.parent.index, j.child.index);
         edgePairs.push(j.parent.index, j.child.index);
+        if (!j.collideConnected) {
+          excludedPairs.push(j.parent.index, j.child.index);
+        }
       }
     }
 
@@ -3459,6 +3593,7 @@ export class NedoWorld implements World {
     for (let g = 0; g < numGroups; g++) groupInvSize[g] = 1.0 / Math.max(groupSize[g], 1.0);
 
     const jointEdges = Uint32Array.from(edgePairs);
+    const excludedBodyEdges = Uint32Array.from(excludedPairs);
 
     if (this.gpu) {
       const bodyPose = new Float32Array(B * 8);
@@ -3503,6 +3638,9 @@ export class NedoWorld implements World {
         bodyMassProps[m + 12] = rb.inertia[6];
         bodyMassProps[m + 13] = rb.inertia[7];
         bodyMassProps[m + 14] = rb.inertia[8];
+        bodyMassProps[m + 15] = u32AsF32(
+          ((rb.collisionGroup & 0xffff) | ((rb.collisionMask & 0xffff) << 16)) >>> 0,
+        );
         bodyMassProps[m + 16] = rb.invInertia[0];
         bodyMassProps[m + 17] = rb.invInertia[1];
         bodyMassProps[m + 18] = rb.invInertia[2];
@@ -3617,11 +3755,15 @@ export class NedoWorld implements World {
         objFreeCount,
         groupInvSize,
         jointEdges,
+        excludedBodyEdges,
         jointMeta,
         jointControl,
         rigidShapes,
         attachments,
         historyAtStepStart: this.rigidCfg.historyAtStepStart,
+        rigidContactEnabled: this.rigidCfg.rigidContact,
+        contactDetectionMargin: this.rigidCfg.contactDetectionMargin,
+        contactCapacity: this.rigidCfg.contactCapacity,
       };
       this.gpu.uploadRigidTopology(packed, this._stepCount, this._simTime);
       this.rigidExtWrenchDirty = false;
@@ -3644,6 +3786,8 @@ export class NedoWorld implements World {
     const bodyInvInertia = new Float32Array(B * 9);
     const bodyAngDamping = new Float32Array(B);
     const bodyKinematic = new Uint8Array(B);
+    const bodyCollisionGroup = new Uint16Array(B);
+    const bodyCollisionMask = new Uint16Array(B);
     const adaptiveScale = new Float32Array(B);
     const shapes: CpuRigidShape[] = [];
 
@@ -3664,6 +3808,8 @@ export class NedoWorld implements World {
       bodyInvInertia.set(rb.invInertia, i * 9);
       bodyAngDamping[i] = rb.angularDamping;
       bodyKinematic[i] = rb.kinematic ? 1 : 0;
+      bodyCollisionGroup[i] = rb.collisionGroup;
+      bodyCollisionMask[i] = rb.collisionMask;
       adaptiveScale[i] = rb.adaptiveScale;
       for (const sh of rb.shapes) {
         shapes.push({
@@ -3736,10 +3882,16 @@ export class NedoWorld implements World {
       bodyInvInertia,
       bodyAngDamping,
       bodyKinematic,
+      bodyCollisionGroup,
+      bodyCollisionMask,
       bodyObject,
       bodyGroup,
       adaptiveScale,
       graph: buildMeshGraphCSR(jointEdges, B),
+      excludedBodyPairs: buildMeshGraphCSR(excludedBodyEdges, B),
+      rigidContactEnabled: this.rigidCfg.rigidContact,
+      contactDetectionMargin: this.rigidCfg.contactDetectionMargin,
+      activeContacts: [],
       joints: cpuJoints,
       shapes,
       attachments: cpuAtts,
@@ -3852,6 +4004,9 @@ export class NedoWorld implements World {
     this._stepCount = postStepCount;
     this._simTime = postSimTime;
     this._overflowStepToken++;
+    if (this.rigidBodies.length > 0) {
+      this._rigidOverflowStepToken++;
+    }
     this._lastSubstepCount = count;
     this._lastEncodeMs = performance.now() - t0;
   }
@@ -3887,6 +4042,12 @@ export class NedoWorld implements World {
         const token = this._overflowStepToken;
         this.gpu.pollOverflowAsync((vtOv, eeOv, vtCap, eeCap) => {
           this.consumeOverflowIncident(token, vtOv, eeOv, vtCap, eeCap);
+        });
+      }
+      if (this.rigidCfg.rigidContact && this.rigidBodies.length > 0) {
+        const rigToken = this._rigidOverflowStepToken;
+        this.gpu.getRigidPipeline()?.pollOverflowAsync((pairOv, contactOv, pairCap, contactCap) => {
+          this.consumeRigidOverflowIncident(rigToken, pairOv, contactOv, pairCap, contactCap);
         });
       }
       // Non-blocking sleep monitor when sleeping.enabled === true
@@ -3967,6 +4128,14 @@ export class NedoWorld implements World {
           }
         }
         this.advanceColliderPrevPoses();
+        for (let ci = 0; ci < cpuPlanes.length; ci++) {
+          const src = this.analyticColliders[ci];
+          const dst = cpuPlanes[ci];
+          dst.prevP0[0] = src.prevP0[0]; dst.prevP0[1] = src.prevP0[1]; dst.prevP0[2] = src.prevP0[2];
+          dst.prevP1[0] = src.prevP1[0]; dst.prevP1[1] = src.prevP1[1]; dst.prevP1[2] = src.prevP1[2];
+          dst.prevQuat[0] = src.prevQuat[0]; dst.prevQuat[1] = src.prevQuat[1];
+          dst.prevQuat[2] = src.prevQuat[2]; dst.prevQuat[3] = src.prevQuat[3];
+        }
         if (this.collidersDirty) this.syncDynamicStateToBackend();
       }
       // Mirror CPU positions back into body records
@@ -4119,6 +4288,53 @@ export class NedoWorld implements World {
     return true;
   }
 
+  private consumeRigidOverflowIncident(
+    stepToken: number,
+    pairOverflow: number,
+    contactOverflow: number,
+    currentPairCap: number,
+    currentContactCap: number,
+  ): boolean {
+    if (this._isDisposed || !this.gpu || stepToken <= this._consumedRigidOverflowToken) {
+      return false;
+    }
+    const rig = this.gpu.getRigidPipeline();
+    if (!rig) return false;
+    this._consumedRigidOverflowToken = stepToken;
+    rig.clearOverflowCounters();
+
+    const maxContactCap = rig.getMaxRigidContactCapacity();
+    const nextCapFor = (cur: number, ov: number, capLimit: number): number => {
+      if (ov <= 0) return cur;
+      const needed = cur + ov;
+      const target = Math.max(cur * 2, needed);
+      let p2 = 1;
+      while (p2 < target && p2 < capLimit) p2 *= 2;
+      return Math.min(capLimit, Math.max(cur, p2));
+    };
+
+    const reqPair = nextCapFor(currentPairCap, pairOverflow, maxContactCap);
+    const reqContact = nextCapFor(
+      Math.max(currentContactCap, this.rigidCfg.contactCapacity),
+      contactOverflow,
+      maxContactCap,
+    );
+    const grown = rig.growContactBuffers(reqPair, reqContact);
+    this.rigidCfg.contactCapacity = grown.contactCapacity;
+    const totalOv = pairOverflow + contactOverflow;
+    this._contactOverflowCount += totalOv;
+
+    this.emit('contactOverflow', {
+      vtOverflow: 0,
+      eeOverflow: 0,
+      newVtCapacity: this.contact.vtPairCapacity,
+      newEeCapacity: this.contact.eePairCapacity,
+      rigidOverflow: totalOv,
+      newRigidCapacity: grown.contactCapacity,
+    });
+    return true;
+  }
+
   async readTelemetry(): Promise<BodyTelemetry[]> {
     this.assertNotDisposed();
     if (this.bodies.length === 0) return [];
@@ -4212,13 +4428,38 @@ export class NedoWorld implements World {
       this.ensureTopologyBuilt();
       this.ensureRigidTopologyBuilt();
       const stepToken = this._overflowStepToken;
+      const rigidStepToken = this._rigidOverflowStepToken;
       const d = await this.gpu.readDiagnostics();
       let maxSpeed = d.maxSpeed;
       let nanDetected = d.nanDetected;
+      let activeRigidContacts = 0;
+      let reportedRigidOv = 0;
+      let rigidContactCapacity = this.rigidCfg.contactCapacity;
       if (this.rigidBodies.length > 0) {
         const rig = this.gpu.getRigidPipeline();
         if (rig) {
-          const states = await rig.readBodyStatesNow(this._stepCount, this._simTime);
+          const [states, rc] = await Promise.all([
+            rig.readBodyStatesNow(this._stepCount, this._simTime),
+            rig.readContactDiagnostics(),
+          ]);
+          activeRigidContacts = rc.activeContacts;
+          rigidContactCapacity = rc.contactCapacity;
+          if (rc.pairOverflow > 0 || rc.contactOverflow > 0) {
+            const consumed = this.consumeRigidOverflowIncident(
+              rigidStepToken,
+              rc.pairOverflow,
+              rc.contactOverflow,
+              rc.pairCapacity,
+              rc.contactCapacity,
+            );
+            if (consumed) {
+              reportedRigidOv = rc.pairOverflow + rc.contactOverflow;
+              rigidContactCapacity = this.rigidCfg.contactCapacity;
+            } else {
+              reportedRigidOv = 0;
+              rigidContactCapacity = this.rigidCfg.contactCapacity;
+            }
+          }
           const B = this.rigidBodies.length;
           for (let b = 0; b < B; b++) {
             const o = b * 16;
@@ -4262,6 +4503,9 @@ export class NedoWorld implements World {
       return {
         ...updatedBase,
         ...d,
+        activeRigidContacts,
+        rigidContactOverflow: reportedRigidOv,
+        rigidContactCapacity,
         maxSpeed,
         nanDetected,
         vtOverflow: reportedVtOv,
@@ -4316,7 +4560,7 @@ export class NedoWorld implements World {
     if (nanDetected) {
       this.emit('nanDetected', { stepCount: this._stepCount, simTime: this._simTime });
     }
-    return {
+      return {
       ...base,
       activeVtPairs: 0,
       activeEePairs: 0,
@@ -4324,6 +4568,9 @@ export class NedoWorld implements World {
       eeOverflow: 0,
       vtCapacity: 0,
       eeCapacity: 0,
+      activeRigidContacts: this.cpuRigidScene ? this.cpuRigidScene.activeContacts.length : 0,
+      rigidContactOverflow: 0,
+      rigidContactCapacity: this.cpuRigidScene ? this.cpuRigidScene.activeContacts.length : 0,
       invertedTetCount,
       maxSpeed,
       groupGradRms: this.lastCpuGradRms,

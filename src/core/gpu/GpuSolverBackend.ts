@@ -448,7 +448,7 @@ export class GpuSolverBackend {
   ): Promise<GpuSolverBackend> {
     const groups: readonly PipelineGroupName[] =
       preloadGroups === 'all'
-        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry']
+        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid']
         : (preloadGroups ?? []);
     const [core] = await Promise.all([
       getCorePipelinesAsync(device, precision),
@@ -460,7 +460,7 @@ export class GpuSolverBackend {
   async warmPipelines(groups?: readonly PipelineGroupName[] | 'all'): Promise<void> {
     const list: readonly PipelineGroupName[] =
       !groups || groups === 'all'
-        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry']
+        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid']
         : groups;
     await preloadPipelineGroups(this.device, list);
   }
@@ -1891,6 +1891,7 @@ export class GpuSolverBackend {
       const pass = encoder.beginComputePass({ label: 'nedo-rigid-substeps' });
       for (let s = 0; s < substeps; s++) {
         rig.encodePredictInPass(pass);
+        rig.encodeDetectContactsInPass(pass, collidersBuf, cfg.numAnalyticColliders);
         for (let iter = 0; iter < rigidIters; iter++) {
           rig.encodeBaseForcesInPass(pass, collidersBuf, cfg.numAnalyticColliders);
           rig.encodeOptimizerIterationInPass(pass, iter === 0);
@@ -1934,6 +1935,7 @@ export class GpuSolverBackend {
       // Predict rigid first so shapeWorld poses match step start if DAT runs during predict
       if (rig) {
         rig.encodePredictInPass(pass);
+        rig.encodeDetectContactsInPass(pass, res.analyticColliders, cfg.numAnalyticColliders);
       }
 
       // Predict (+ initial spatial hash snapshot on first step or substep/!dat mode, + predict DAT projection)

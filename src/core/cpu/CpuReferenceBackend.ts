@@ -30,6 +30,7 @@ import {
   iterateRigidOptimizerCpu,
   type CpuRigidScene,
 } from './rigidRef.ts';
+import { detectRigidContactsCpu } from './rigidContacts.ts';
 import {
   datProjectCpu,
   detectSelfContactPairsCpu,
@@ -321,6 +322,9 @@ export function stepCpuReference(
       const rs = rigid!.scene;
       const planes = rigid!.planes ?? (state ? state.colliders : []);
       beginRigidSubstepCpu(rs, [gx, gy, gz], dt, cfg.initialization);
+      rs.activeContacts = rs.rigidContactEnabled
+        ? detectRigidContactsCpu(rs, planes, rs.contactDetectionMargin)
+        : [];
       for (let iter = 0; iter < rigid!.iterations; iter++) {
         evalRigidBaseForcesCpu(rs, planes, dt, cfg.frictionEps);
         iterateRigidOptimizerCpu(rs, rigid!.weights, iter === 0);
@@ -342,6 +346,9 @@ export function stepCpuReference(
 
   if (hasRig) {
     beginRigidSubstepCpu(rigid!.scene, [gx, gy, gz], dt, cfg.initialization);
+    rigid!.scene.activeContacts = rigid!.scene.rigidContactEnabled
+      ? detectRigidContactsCpu(rigid!.scene, state.colliders, rigid!.scene.contactDetectionMargin)
+      : [];
   }
 
   const datEnabled = Boolean(cfg.dat);

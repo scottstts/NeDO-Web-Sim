@@ -285,12 +285,22 @@ export interface RigidOptions {
    * Default: `'carry'` (matches packaged checkpoint training).
    */
   historyAtStepStart?: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
-  /** Default rigid-vs-plane contact penalty stiffness in N/m. Default: 30_000. */
+  /** Default rigid contact penalty stiffness in N/m (plane, rigid–rigid, and analytic colliders). Default: 30_000. */
   contactStiffness?: number;
-  /** Default rigid-vs-plane contact approach damping in N·s/m. Default: 0. */
+  /** Default rigid contact approach damping in N·s/m. Default: 0. */
   contactDamping?: number;
   /** Default rigid shape contact margin in meters. Default: 0.0025. */
   contactMargin?: number;
+  /** Enable dynamic rigid–rigid and rigid–analytic collider contact manifolds. Default: true. */
+  rigidContact?: boolean;
+  /**
+   * Speculative broadphase/narrowphase detection gap in meters added on top of shape contact margins.
+   * Contacts within `margin0 + margin1 + contactDetectionMargin` at substep start are tracked across all
+   * optimizer iterations of that substep. Default: 0.01.
+   */
+  contactDetectionMargin?: number;
+  /** Initial GPU rigid contact record capacity (auto-grows 2× on overflow). Default: 4096. */
+  contactCapacity?: number;
 }
 
 export interface SleepingOptions {
@@ -570,8 +580,16 @@ export interface RigidBodyDescriptor {
   kinematic?: boolean;
   /** Optional angular velocity damping rate in 1/s. Default: 0. */
   angularDamping?: number;
-  /** Compound primitive shapes attached to this body (used for plane contact & two-way deformable contact). */
+  /** Compound primitive shapes attached to this body (rigid–rigid, rigid–collider, and two-way deformable contact). */
   shapes?: readonly RigidShapeDescriptor[];
+  /** 16-bit rigid collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+  collisionGroup?: number;
+  /**
+   * 16-bit rigid collision filter mask (`0..0xffff`). Two rigid bodies collide only when
+   * `(a.collisionGroup & b.collisionMask) !== 0 && (b.collisionGroup & a.collisionMask) !== 0`.
+   * Default: `0xffff`.
+   */
+  collisionMask?: number;
   /** Optional explicit articulation/object ID for gradient RMS normalization (auto-inferred from joints if omitted). */
   articulation?: number;
   /** Optional label for diagnostics. */
@@ -624,6 +642,8 @@ export interface JointDescriptor {
   driveStiffness?: number;
   /** PD drive velocity damping (`target_kd`, N·m·s/rad or N·s/m). Default: 0. */
   driveDamping?: number;
+  /** Whether the two bodies connected by this joint can generate rigid–rigid contacts with each other. Default: false. */
+  collideConnected?: boolean;
   /** Whether the joint starts enabled. Default: true. */
   enabled?: boolean;
   label?: string;
@@ -681,6 +701,16 @@ export interface RigidBody {
   applyTorque(torque: Vec3Tuple): void;
   /** Clears accumulated external force and torque on this body. */
   clearForces(): void;
+  /**
+   * Resets rigid body pose, velocities, external forces, and `NeDORigid` optimizer history.
+   * Any omitted argument restores the body's initial descriptor value.
+   */
+  reset(
+    position?: Vec3Tuple,
+    rotation?: QuatTuple,
+    linearVelocity?: Vec3Tuple,
+    angularVelocity?: Vec3Tuple,
+  ): void;
 }
 
 /** Runtime handle for an articulation joint. */
@@ -902,6 +932,12 @@ export interface WorldDiagnostics extends WorldStats {
   readonly eeOverflow: number;
   readonly vtCapacity: number;
   readonly eeCapacity: number;
+  /** Active rigid–rigid and rigid–analytic collider contact points in the last substep. */
+  readonly activeRigidContacts: number;
+  /** Number of rigid candidate pairs or contact points dropped due to buffer capacity overflow (triggers auto-growth). */
+  readonly rigidContactOverflow: number;
+  /** Current rigid contact buffer capacity (number of contact points). */
+  readonly rigidContactCapacity: number;
   readonly invertedTetCount: number;
   readonly maxSpeed: number;
   readonly groupGradRms: number[];
@@ -910,7 +946,14 @@ export interface WorldDiagnostics extends WorldStats {
 }
 
 export interface WorldEvents {
-  contactOverflow: { vtOverflow: number; eeOverflow: number; newVtCapacity: number; newEeCapacity: number };
+  contactOverflow: {
+    vtOverflow: number;
+    eeOverflow: number;
+    newVtCapacity: number;
+    newEeCapacity: number;
+    rigidOverflow?: number;
+    newRigidCapacity?: number;
+  };
   deviceLost: { reason: string; message: string };
   nanDetected: { stepCount: number; simTime: number };
   topologyRebuilt: { vertexCount: number; triangleCount: number; tetCount: number };

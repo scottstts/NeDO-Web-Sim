@@ -64,6 +64,7 @@ fn rigid_sync_shapes(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bRotPrev = bodyPosePrev[bodyIdx * 2u + 1u];
   let comLocal = bodyMassProps[bodyIdx * 7u].xyz;
   let bodyFlags = bitcast<u32>(bodyMassProps[bodyIdx * 7u + 2u].w);
+  let colFilter = bodyMassProps[bodyIdx * 7u + 3u].w;
   let isKin = bodyFlags & 1u;
 
   let curPos = bPos + quat_rot(bRot, localPos);
@@ -79,5 +80,5 @@ fn rigid_sync_shapes(@builtin(global_invocation_id) gid: vec3<u32>) {
   shapeWorld[outBase + 3u] = prevRot;
   shapeWorld[outBase + 4u] = vec4<f32>(comW, friction);
   shapeWorld[outBase + 5u] = vec4<f32>(extents, margin);
-  shapeWorld[outBase + 6u] = vec4<f32>(ke, kd, 0.0, 0.0);
+  shapeWorld[outBase + 6u] = vec4<f32>(ke, kd, colFilter, 0.0);
 }

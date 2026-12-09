@@ -48,6 +48,9 @@ import rigidForcesWgsl from './shaders/rigidForces.wgsl?raw';
 import rigidJointsWgsl from './shaders/rigidJoints.wgsl?raw';
 import rigidSyncShapesWgsl from './shaders/rigidSyncShapes.wgsl?raw';
 import rigidPlaneContactsWgsl from './shaders/rigidPlaneContacts.wgsl?raw';
+import rigidBroadphaseWgsl from './shaders/rigidBroadphase.wgsl?raw';
+import rigidNarrowphaseWgsl from './shaders/rigidNarrowphase.wgsl?raw';
+import rigidContactsEvalWgsl from './shaders/rigidContactsEval.wgsl?raw';
 import rigidCouplingWgsl from './shaders/rigidCoupling.wgsl?raw';
 import rigidAttachmentsWgsl from './shaders/rigidAttachments.wgsl?raw';
 import rigidDatTruncateWgsl from './shaders/rigidDatTruncate.wgsl?raw';
@@ -145,12 +148,20 @@ export interface TelemetryPipelines {
 }
 
 export interface RigidPipelines {
+  bglBroadphase: GPUBindGroupLayout;
   pPredict: GPUComputePipeline;
   pJointAngles: GPUComputePipeline;
   pInertiaForce: GPUComputePipeline;
   pJointForces: GPUComputePipeline;
   pSyncShapes: GPUComputePipeline;
   pPlaneContacts: GPUComputePipeline;
+  pBroadphaseClear: GPUComputePipeline;
+  pBroadphaseShapes: GPUComputePipeline;
+  pBroadphaseColliders: GPUComputePipeline;
+  pBroadphaseFinalize: GPUComputePipeline;
+  pNarrowphase: GPUComputePipeline;
+  pNarrowphaseFinalize: GPUComputePipeline;
+  pContactsEval: GPUComputePipeline;
   pDeformableCoupling: GPUComputePipeline;
   pAttachments: GPUComputePipeline;
   pDatTruncate: GPUComputePipeline;
@@ -639,13 +650,31 @@ export async function getTelemetryPipelinesAsync(device: GPUDevice): Promise<Tel
 export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
   const entry = getEntry(device);
   if (entry.rigid) return entry.rigid;
+  const bpLayout = mkBgl(device, 'bgl-rigidBroadphase', [
+    'uniform',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'storage',
+    'storage',
+    'storage',
+  ]);
   const built: RigidPipelines = {
+    bglBroadphase: bpLayout.bgl,
     pPredict: mkSync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
     pJointAngles: mkSync(device, entry, 'rigidJointAngles', rigidJointAnglesWgsl, 'rigid_update_joint_angles'),
     pInertiaForce: mkSync(device, entry, 'rigidForces', rigidForcesWgsl, 'rigid_inertia_force'),
     pJointForces: mkSync(device, entry, 'rigidJoints', rigidJointsWgsl, 'rigid_joint_forces'),
     pSyncShapes: mkSync(device, entry, 'rigidSyncShapes', rigidSyncShapesWgsl, 'rigid_sync_shapes'),
     pPlaneContacts: mkSync(device, entry, 'rigidPlaneContacts', rigidPlaneContactsWgsl, 'rigid_plane_contacts'),
+    pBroadphaseClear: mkSync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_clear', bpLayout.pl),
+    pBroadphaseShapes: mkSync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_shapes', bpLayout.pl),
+    pBroadphaseColliders: mkSync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_colliders', bpLayout.pl),
+    pBroadphaseFinalize: mkSync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_finalize', bpLayout.pl),
+    pNarrowphase: mkSync(device, entry, 'rigidNarrowphase', rigidNarrowphaseWgsl, 'rigid_narrowphase'),
+    pNarrowphaseFinalize: mkSync(device, entry, 'rigidNarrowphase', rigidNarrowphaseWgsl, 'rigid_narrowphase_finalize'),
+    pContactsEval: mkSync(device, entry, 'rigidContactsEval', rigidContactsEvalWgsl, 'rigid_contacts_eval'),
     pDeformableCoupling: mkSync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
     pAttachments: mkSync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
     pDatTruncate: mkSync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
@@ -670,6 +699,16 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
   if (entry.rigid) return entry.rigid;
   if (entry.rigidPromise) return entry.rigidPromise;
   entry.rigidPromise = (async () => {
+    const bpLayout = mkBgl(device, 'bgl-rigidBroadphase', [
+      'uniform',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'storage',
+      'storage',
+      'storage',
+    ]);
     const [
       pPredict,
       pJointAngles,
@@ -677,6 +716,13 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       pJointForces,
       pSyncShapes,
       pPlaneContacts,
+      pBroadphaseClear,
+      pBroadphaseShapes,
+      pBroadphaseColliders,
+      pBroadphaseFinalize,
+      pNarrowphase,
+      pNarrowphaseFinalize,
+      pContactsEval,
       pDeformableCoupling,
       pAttachments,
       pDatTruncate,
@@ -698,6 +744,13 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       mkAsync(device, entry, 'rigidJoints', rigidJointsWgsl, 'rigid_joint_forces'),
       mkAsync(device, entry, 'rigidSyncShapes', rigidSyncShapesWgsl, 'rigid_sync_shapes'),
       mkAsync(device, entry, 'rigidPlaneContacts', rigidPlaneContactsWgsl, 'rigid_plane_contacts'),
+      mkAsync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_clear', bpLayout.pl),
+      mkAsync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_shapes', bpLayout.pl),
+      mkAsync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_colliders', bpLayout.pl),
+      mkAsync(device, entry, 'rigidBroadphase', rigidBroadphaseWgsl, 'rigid_broadphase_finalize', bpLayout.pl),
+      mkAsync(device, entry, 'rigidNarrowphase', rigidNarrowphaseWgsl, 'rigid_narrowphase'),
+      mkAsync(device, entry, 'rigidNarrowphase', rigidNarrowphaseWgsl, 'rigid_narrowphase_finalize'),
+      mkAsync(device, entry, 'rigidContactsEval', rigidContactsEvalWgsl, 'rigid_contacts_eval'),
       mkAsync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
       mkAsync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
       mkAsync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
@@ -714,12 +767,20 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       mkAsync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
     ]);
     entry.rigid = {
+      bglBroadphase: bpLayout.bgl,
       pPredict,
       pJointAngles,
       pInertiaForce,
       pJointForces,
       pSyncShapes,
       pPlaneContacts,
+      pBroadphaseClear,
+      pBroadphaseShapes,
+      pBroadphaseColliders,
+      pBroadphaseFinalize,
+      pNarrowphase,
+      pNarrowphaseFinalize,
+      pContactsEval,
       pDeformableCoupling,
       pAttachments,
       pDatTruncate,

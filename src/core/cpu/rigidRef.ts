@@ -13,6 +13,7 @@ import {
 } from '../weights.ts';
 import type { CSRGraph } from '../mesh/topology.ts';
 import { evalAnalyticColliderSDF, type CpuAnalyticCollider } from './CpuReferenceBackend.ts';
+import { accumulateRigidContactsCpu, type CpuRigidContact } from './rigidContacts.ts';
 
 const F32_TINY = 1.17549435e-38;
 const SOFT_CLIP = 10.0;
@@ -1217,10 +1218,16 @@ export interface CpuRigidScene {
   bodyInvInertia: Float32Array; // [B * 9]
   bodyAngDamping: Float32Array; // [B]
   bodyKinematic: Uint8Array; // [B]
+  bodyCollisionGroup: Uint16Array; // [B]
+  bodyCollisionMask: Uint16Array; // [B]
   bodyObject: Int32Array; // [B]
   bodyGroup: Int32Array; // [B]
   adaptiveScale: Float32Array; // [B]
   graph: CSRGraph;
+  excludedBodyPairs?: CSRGraph;
+  rigidContactEnabled: boolean;
+  contactDetectionMargin: number;
+  activeContacts: CpuRigidContact[];
   joints: CpuJoint[];
   shapes: CpuRigidShape[];
   attachments: CpuAttachment[];
@@ -1722,6 +1729,9 @@ export function evalRigidBaseForcesCpu(
   }
 
   accumulateRigidPlaneContactsCpu(scene, planes, dt, frictionEps);
+  if (scene.rigidContactEnabled && scene.activeContacts.length > 0) {
+    accumulateRigidContactsCpu(scene, scene.activeContacts, planes, dt, frictionEps);
+  }
 }
 
 export function iterateRigidOptimizerCpu(
