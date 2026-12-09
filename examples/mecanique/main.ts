@@ -536,6 +536,14 @@ async function main(): Promise<void> {
     },
     bindingModes: () => study?.softVisuals.map((v) => v.mode) ?? [],
     bodyTelemetry: (): Promise<BodyTelemetry[]> => study?.world.readTelemetry() ?? Promise.resolve([]),
+    clothMeshes: () =>
+      Promise.all(
+        (study?.clothMeshes ?? []).map(async ({ body, triangles }) => ({
+          label: body.label,
+          positions: Array.from(await body.readPositions()),
+          triangles: Array.from(triangles),
+        })),
+      ),
     rigidStates: () => Promise.all((study?.rigidBindings ?? []).map(async (b) => ({ label: b.body.label, ...(await b.body.readState()) }))),
     /** World-space visual pose currently shown for each bound rigid body. */
     rigidVisuals: () => (study?.rigidBindings ?? []).map((b) => ({ label: b.body.label, position: b.target.position.toArray(), quaternion: b.target.quaternion.toArray() })),

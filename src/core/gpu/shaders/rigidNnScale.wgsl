@@ -15,7 +15,7 @@ const W_SCALE2_W: u32 = 454662u;
 const W_SCALE2_B: u32 = 455046u;
 
 @group(0) @binding(0) var<uniform> params: RigidNnParams;
-@group(0) @binding(1) var<storage, read> rigidPool: array<f32>; // G * 192
+@group(0) @binding(1) var<storage, read_write> rigidPool: array<f32>; // G * 192 (zeroed in-place after load)
 @group(0) @binding(2) var<storage, read> rigidWeights: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rigidGroupState: array<vec4<f32>>; // G * 2
 
@@ -49,6 +49,10 @@ fn rigid_nn_scale(
   sPool[c0 + 1u] = rigidPool[pBase + 1u] * invSize;
   sPool[c0 + 2u] = rigidPool[pBase + 2u] * invSize;
   sPool[c0 + 3u] = rigidPool[pBase + 3u] * invSize;
+  rigidPool[pBase + 0u] = 0.0;
+  rigidPool[pBase + 1u] = 0.0;
+  rigidPool[pBase + 2u] = 0.0;
+  rigidPool[pBase + 3u] = 0.0;
   workgroupBarrier();
 
   for (var j = 0u; j < 4u; j = j + 1u) {

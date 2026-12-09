@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { countTriangleIntersections } from '../../src/testing/index.ts';
 
 test.describe('nedo-web-sim standalone demos smoke tests', () => {
   test('loads the gallery root and atelier/gelee/mecanique showcases with zero console/page/GPU errors', async ({
@@ -175,6 +176,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         diagnostics: () => Promise<{ invertedTetCount: number; nanDetected: boolean; contactOverflowCount: number }>;
         bindingModes: () => string[];
         bodyTelemetry: () => Promise<Array<{ centerOfMass: Vec3; aabbMax: Vec3 }>>;
+        clothMeshes: () => Promise<Array<{ label?: string; positions: number[]; triangles: number[] }>>;
         rigidStates: () => Promise<Array<{ label?: string; position: Vec3; rotation: Quat; linearVelocity: Vec3; angularVelocity: Vec3 }>>;
         telemetry: () => { fps: number; realTimeFactor: number; substepCap: number; tetCount?: number };
         syncStats: () => { synced: number; sumAbsGap: number; delay: number };
@@ -224,6 +226,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
               nanResets: m.nanResets(),
               com: bodyTel.map((b) => b.centerOfMass),
               aabbMax: bodyTel.map((b) => b.aabbMax),
+              clothMeshes: await m.clothMeshes(),
               rigid: await m.rigidStates(),
               fps: m.telemetry().fps,
               realTimeFactor: m.telemetry().realTimeFactor,
@@ -269,6 +272,10 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         expect(s.contactOverflowCount, `${label} contactOverflowCount`).toBe(0);
         expect(s.modes.every((mode) => mode === 'webgpu-direct'), `${label} binding modes`).toBe(true);
         expect(s.stats_text).toMatch(/fps/);
+        for (const cm of s.clothMeshes) {
+          const x = countTriangleIntersections(new Float32Array(cm.positions), new Uint32Array(cm.triangles));
+          expect(x, `${label} ${cm.label ?? 'cloth'} self-intersections`).toBe(0);
+        }
       };
 
       // 4a. Grasp (default on load): driven gripper squeezes, lifts, holds and re-seats a soft rubber ball

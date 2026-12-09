@@ -1,10 +1,11 @@
-// NeDORigid Stage 4b: shift 3-step history window and commit log scales (resetting any flagged group).
-// Storage buffers: 5 (<= 8 WebGPU baseline limit).
+// NeDORigid Stage 4b: shift 3-step history window, commit log scales (resetting any flagged group),
+// and zero per-object RMS stats in-place for the next iteration.
+// Storage buffers: 6 (<= 8 WebGPU baseline limit).
 
 struct RigidCommitParams {
   numBodies: u32,
   numGroups: u32,
-  _p0: u32,
+  numObjects: u32,
   _p1: u32,
 }
 
@@ -14,6 +15,7 @@ struct RigidCommitParams {
 @group(0) @binding(3) var<storage, read> rigidDirProp: array<f32>;
 @group(0) @binding(4) var<storage, read_write> rigidGroupState: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> rigidHistData: array<f32>; // B * 36
+@group(0) @binding(6) var<storage, read_write> rigidObjStats: array<u32>; // O * 4
 
 @compute @workgroup_size(64)
 fn rigid_commit_history(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -55,5 +57,12 @@ fn rigid_commit_history(@builtin(global_invocation_id) gid: vec3<u32>) {
       gs0.y = gs1.y;
     }
     rigidGroupState[idx * 2u] = gs0;
+  }
+  if (idx < params.numObjects) {
+    let o4 = idx * 4u;
+    rigidObjStats[o4 + 0u] = 0u;
+    rigidObjStats[o4 + 1u] = 0u;
+    rigidObjStats[o4 + 2u] = 0u;
+    rigidObjStats[o4 + 3u] = 0u;
   }
 }

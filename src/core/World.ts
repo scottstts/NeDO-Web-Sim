@@ -1975,6 +1975,7 @@ export class NedoWorld implements World {
           rb.pos[0] = states[b]; rb.pos[1] = states[b + 1]; rb.pos[2] = states[b + 2];
           rb.rot[0] = states[b + 4]; rb.rot[1] = states[b + 5]; rb.rot[2] = states[b + 6]; rb.rot[3] = states[b + 7];
           rb.linVel[0] = states[b + 8]; rb.linVel[1] = states[b + 9]; rb.linVel[2] = states[b + 10];
+          rb.adaptiveScale = states[b + 11];
           rb.angVel[0] = states[b + 12]; rb.angVel[1] = states[b + 13]; rb.angVel[2] = states[b + 14];
         }
       }
@@ -3907,11 +3908,11 @@ export class NedoWorld implements World {
     this.rigidExtWrenchDirty = false;
   }
 
-  private syncRigidDynamicState(): void {
+  private syncRigidDynamicState(encoder?: GPUCommandEncoder): void {
     if (!this.rigidExtWrenchDirty || this.rigidBodies.length === 0) return;
     this.rigidExtWrenchDirty = false;
     const B = this.rigidBodies.length;
-    if (this.gpu) {
+    if (this.gpu && encoder) {
       if (this.rigidExtWrenchScratch.length < B * 8) {
         this.rigidExtWrenchScratch = new Float32Array(B * 8);
       }
@@ -3920,7 +3921,7 @@ export class NedoWorld implements World {
         this.rigidExtWrenchScratch.set(rb.extForce, i * 8);
         this.rigidExtWrenchScratch.set(rb.extTorque, i * 8 + 4);
       }
-      this.gpu.getRigidPipeline()?.writeExtWrenches(this.rigidExtWrenchScratch.subarray(0, B * 8));
+      this.gpu.encodeUploadRigidExtWrenches(encoder, this.rigidExtWrenchScratch.subarray(0, B * 8));
     } else if (this.cpuRigidScene) {
       for (let i = 0; i < B; i++) {
         const rb = this.rigidBodies[i];
@@ -3939,6 +3940,14 @@ export class NedoWorld implements World {
     for (let i = 0; i < this.bodies.length; i++) {
       const r = this.bodies[i].clothMat?.contactRadius ?? this.bodies[i].tetMat?.contactRadius ?? 0;
       if (r > maxBodyContactRadius) maxBodyContactRadius = r;
+    }
+    let numPlaneColliders = 0;
+    let numNonPlaneColliders = 0;
+    for (let i = 0; i < this.analyticColliders.length; i++) {
+      const c = this.analyticColliders[i];
+      if (!c.enabled) continue;
+      if (c.type === 'plane') numPlaneColliders++;
+      else numNonPlaneColliders++;
     }
     return {
       dt: this.fixedDt,
@@ -3960,6 +3969,8 @@ export class NedoWorld implements World {
       frictionEps: this.contact.frictionEps,
       edgeEps: this.contact.edgeEps,
       numAnalyticColliders: this.analyticColliders.length,
+      numPlaneColliders,
+      numNonPlaneColliders,
       numSprings: this.springs.length,
       numStitches: this.stitches.length,
       rigidIterations: this.rigidCfg.iterations,
@@ -3968,7 +3979,7 @@ export class NedoWorld implements World {
 
   // ── Stepping API ────────────────────────────────────────────────────────
 
-  encodeStep(encoder: GPUCommandEncoder, count = 1): void {
+  encodeStep(encoder: GPUCommandEncoder, count = 1, options?: { exportRender?: boolean }): void {
     this.assertNotDisposed();
     if (!this.gpu) throw new ConfigValidationError('encodeStep() requires WebGPU backend.');
     if (count <= 0 || (this.bodies.length === 0 && this.rigidBodies.length === 0)) return;
@@ -3985,19 +3996,20 @@ export class NedoWorld implements World {
     this.ensureTopologyBuilt();
     this.ensureRigidTopologyBuilt();
     this.syncDynamicStateToBackend(encoder);
-    this.syncRigidDynamicState();
+    this.syncRigidDynamicState(encoder);
     const stepUniforms = this.buildGpuStepUniforms();
     const postStepCount = this._stepCount + count;
     const postSimTime = this._simTime + count * this.fixedDt;
+    const exportRender = options?.exportRender ?? true;
     if (count > 1 && this.hasMovedColliders()) {
       // Match CPU reference semantics: apply kinematic collider motion on substep 0, then hold
       // the new pose with zero residual velocity for substeps 1..count-1 inside the same encoder.
-      this.gpu.encodeSubsteps(encoder, 1, stepUniforms, this._stepCount + 1, this._simTime + this.fixedDt);
+      this.gpu.encodeSubsteps(encoder, 1, stepUniforms, this._stepCount + 1, this._simTime + this.fixedDt, false);
       this.advanceColliderPrevPoses();
       this.syncDynamicStateToBackend(encoder);
-      this.gpu.encodeSubsteps(encoder, count - 1, stepUniforms, postStepCount, postSimTime);
+      this.gpu.encodeSubsteps(encoder, count - 1, stepUniforms, postStepCount, postSimTime, exportRender);
     } else {
-      this.gpu.encodeSubsteps(encoder, count, stepUniforms, postStepCount, postSimTime);
+      this.gpu.encodeSubsteps(encoder, count, stepUniforms, postStepCount, postSimTime, exportRender);
       this.advanceColliderPrevPoses();
     }
 

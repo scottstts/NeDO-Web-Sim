@@ -51,6 +51,14 @@ export interface RigidGpuStepUniforms {
   datGamma: number;
 }
 
+export type RigidStageCopyFn = (
+  encoder: GPUCommandEncoder,
+  dst: GPUBuffer,
+  dstOffset: number,
+  src: ArrayBufferView,
+  byteLength?: number,
+) => void;
+
 const RING_SLOTS = 3;
 
 interface RigidTopologyResources {
@@ -62,6 +70,7 @@ interface RigidTopologyResources {
   numAttachments: number;
   historyAtStepStart: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
   rigidContactEnabled: boolean;
+  hadRigidPairSources: boolean;
   contactDetectionMargin: number;
   pairCap: number;
   contactCap: number;
@@ -118,7 +127,6 @@ interface RigidTopologyResources {
   bgJointForces: GPUBindGroup;
   bgSyncShapes: GPUBindGroup;
   bgStepStart: GPUBindGroup;
-  bgClearIter: GPUBindGroup;
   bgTransportGrad: GPUBindGroup;
   bgAccumSq: GPUBindGroup;
   bgBuildFeatures: GPUBindGroup;
@@ -164,7 +172,6 @@ export class RigidGpuPipeline {
   private readonly uAttachments: GPUBuffer;
   private readonly uDatTruncate: GPUBuffer;
   private readonly uStepStart: GPUBuffer;
-  private readonly uClearIter: GPUBuffer;
   private readonly uPre: GPUBuffer;
   private readonly uNn: GPUBuffer;
   private readonly uApply: GPUBuffer;
@@ -172,6 +179,22 @@ export class RigidGpuPipeline {
   private readonly dummyColliderBuf: GPUBuffer;
   private readonly overflowStagingBuf: GPUBuffer;
   private overflowPollInFlight = false;
+  private retiredBuffers: GPUBuffer[] = [];
+
+  private uniformsDirty = true;
+  private lastDt = Number.NaN;
+  private lastGx = Number.NaN;
+  private lastGy = Number.NaN;
+  private lastGz = Number.NaN;
+  private lastInitMode = -1;
+  private lastFricEps = Number.NaN;
+  private lastBodyCR = Number.NaN;
+  private lastBodyCS = Number.NaN;
+  private lastDatGamma = Number.NaN;
+  private lastNumColliders = -1;
+  private lastNumVerts = -1;
+  private lastPairCap = -1;
+  private lastContactCap = -1;
 
   private readonly f32Tmp8 = new Float32Array(8);
   private readonly u32Tmp8 = new Uint32Array(this.f32Tmp8.buffer);
@@ -210,7 +233,6 @@ export class RigidGpuPipeline {
     this.uAttachments = mkUniform(16, 'u-rigid-attachments');
     this.uDatTruncate = mkUniform(16, 'u-rigid-dat-truncate');
     this.uStepStart = mkUniform(32, 'u-rigid-step-start');
-    this.uClearIter = mkUniform(16, 'u-rigid-clear-iter');
     this.uPre = mkUniform(16, 'u-rigid-pre');
     this.uNn = mkUniform(16, 'u-rigid-nn');
     this.uApply = mkUniform(16, 'u-rigid-apply');
@@ -264,8 +286,20 @@ export class RigidGpuPipeline {
     return this.topo?.latestStates ?? null;
   }
 
+  private retireBuffer(buf: GPUBuffer): void {
+    this.retiredBuffers.push(buf);
+    if (this.retiredBuffers.length >= 8) {
+      const batch = this.retiredBuffers;
+      this.retiredBuffers = [];
+      void this.device.queue.onSubmittedWorkDone().then(() => {
+        for (const b of batch) b.destroy();
+      });
+    }
+  }
+
   uploadTopology(data: PackedRigidWorldData, initialStepCount = 0, initialSimTime = 0): void {
-    this.destroyTopology();
+    this.destroyTopology(true);
+    this.uniformsDirty = true;
     if (data.numBodies <= 0) return;
 
     const dev = this.device;
@@ -406,7 +440,7 @@ export class RigidGpuPipeline {
 
     this.u32Tmp4[0] = B;
     this.u32Tmp4[1] = G;
-    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[2] = O;
     this.u32Tmp4[3] = 0;
     dev.queue.writeBuffer(this.uApply, 0, this.u32Tmp4);
 
@@ -419,12 +453,6 @@ export class RigidGpuPipeline {
     this.u32Tmp8[6] = 0;
     this.u32Tmp8[7] = 0;
     dev.queue.writeBuffer(this.uStepStart, 0, this.u32Tmp8);
-
-    this.u32Tmp4[0] = O * 4;
-    this.u32Tmp4[1] = G * 192;
-    this.u32Tmp4[2] = 0;
-    this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uClearIter, 0, this.u32Tmp4);
 
     const ringBytes = alignBufferSize(B * 64);
     const ringBufs: GPUBuffer[] = [];
@@ -454,6 +482,7 @@ export class RigidGpuPipeline {
       numAttachments: A,
       historyAtStepStart: data.historyAtStepStart,
       rigidContactEnabled,
+      hadRigidPairSources: false,
       contactDetectionMargin,
       pairCap,
       contactCap,
@@ -540,7 +569,6 @@ export class RigidGpuPipeline {
         shapeWorld,
       ]),
       bgStepStart: mkBg(p.pStepStart, [this.uStepStart, histData, groupState]),
-      bgClearIter: mkBg(p.pClearIter, [this.uClearIter, objStats, poolAtomic]),
       bgTransportGrad: mkBg(p.pTransportGrad, [
         this.uPre,
         bodyPose,
@@ -589,6 +617,7 @@ export class RigidGpuPipeline {
         dirProp,
         groupState,
         histData,
+        objStats,
       ]),
       bgFinalize: mkBg(p.pFinalize, [
         this.uFinalize,
@@ -622,9 +651,13 @@ export class RigidGpuPipeline {
     this.device.queue.writeBuffer(this.topo.jointControl, jointIndex * 16, this.f32Tmp4, 0, 2);
   }
 
-  writeExtWrenches(extWrenches: Float32Array): void {
-    if (!this.topo) return;
-    this.device.queue.writeBuffer(this.topo.bodyExtWrench, 0, extWrenches as Float32Array<ArrayBuffer>);
+  encodeUploadExtWrenches(
+    encoder: GPUCommandEncoder,
+    stageCopy: RigidStageCopyFn,
+    extWrenches: Float32Array,
+  ): void {
+    if (!this.topo || extWrenches.byteLength === 0) return;
+    stageCopy(encoder, this.topo.bodyExtWrench, 0, extWrenches, extWrenches.byteLength);
   }
 
   writeBodyPose(bodyIndex: number, pos: readonly [number, number, number], rot: readonly [number, number, number, number], updatePrev = false): void {
@@ -666,6 +699,7 @@ export class RigidGpuPipeline {
     this.topo.latestStates[base + 8] = linVel[0];
     this.topo.latestStates[base + 9] = linVel[1];
     this.topo.latestStates[base + 10] = linVel[2];
+    this.topo.latestStates[base + 11] = adaptiveScale;
     this.topo.latestStates[base + 12] = angVel[0];
     this.topo.latestStates[base + 13] = angVel[1];
     this.topo.latestStates[base + 14] = angVel[2];
@@ -698,23 +732,73 @@ export class RigidGpuPipeline {
     this.device.queue.writeBuffer(t.histRot, bodyIndex * 16, this.f32Tmp4);
   }
 
-  writeStepUniforms(u: RigidGpuStepUniforms, numColliders: number, numVerts: number): void {
+  encodeStepUniforms(
+    encoder: GPUCommandEncoder,
+    stageCopy: RigidStageCopyFn,
+    u: RigidGpuStepUniforms,
+    numColliders: number,
+    numNonPlaneColliders: number,
+    numVerts: number,
+  ): void {
     const t = this.topo;
     if (!t) return;
-    const dev = this.device;
+
+    const hasPairs = t.rigidContactEnabled && t.numShapes > 0 && (t.numShapes >= 2 || numNonPlaneColliders > 0);
+    if (t.hadRigidPairSources && !hasPairs) {
+      encoder.clearBuffer(t.rigidContactMeta, 0, 8);
+    }
+    t.hadRigidPairSources = hasPairs;
+
+    const gx = u.gravity[0];
+    const gy = u.gravity[1];
+    const gz = u.gravity[2];
+    if (
+      !this.uniformsDirty &&
+      this.lastDt === u.dt &&
+      this.lastGx === gx &&
+      this.lastGy === gy &&
+      this.lastGz === gz &&
+      this.lastInitMode === u.initMode &&
+      this.lastFricEps === u.frictionEps &&
+      this.lastBodyCR === u.bodyContactRadius &&
+      this.lastBodyCS === u.bodyContactStiffness &&
+      this.lastDatGamma === u.datGamma &&
+      this.lastNumColliders === numColliders &&
+      this.lastNumVerts === numVerts &&
+      this.lastPairCap === t.pairCap &&
+      this.lastContactCap === t.contactCap
+    ) {
+      return;
+    }
+
+    this.uniformsDirty = false;
+    this.lastDt = u.dt;
+    this.lastGx = gx;
+    this.lastGy = gy;
+    this.lastGz = gz;
+    this.lastInitMode = u.initMode;
+    this.lastFricEps = u.frictionEps;
+    this.lastBodyCR = u.bodyContactRadius;
+    this.lastBodyCS = u.bodyContactStiffness;
+    this.lastDatGamma = u.datGamma;
+    this.lastNumColliders = numColliders;
+    this.lastNumVerts = numVerts;
+    this.lastPairCap = t.pairCap;
+    this.lastContactCap = t.contactCap;
+
     const invDt = 1.0 / u.dt;
     const invDt2 = invDt * invDt;
 
     // uPredict
     this.f32Tmp8[0] = u.dt;
-    this.f32Tmp8[1] = u.gravity[0];
-    this.f32Tmp8[2] = u.gravity[1];
-    this.f32Tmp8[3] = u.gravity[2];
+    this.f32Tmp8[1] = gx;
+    this.f32Tmp8[2] = gy;
+    this.f32Tmp8[3] = gz;
     this.u32Tmp8[4] = t.numBodies;
     this.u32Tmp8[5] = t.numJoints;
     this.u32Tmp8[6] = u.initMode;
     this.u32Tmp8[7] = 0;
-    dev.queue.writeBuffer(this.uPredict, 0, this.f32Tmp8);
+    stageCopy(encoder, this.uPredict, 0, this.f32Tmp8, 32);
 
     // uForces
     this.f32Tmp8[0] = u.dt;
@@ -725,21 +809,21 @@ export class RigidGpuPipeline {
     this.u32Tmp8[5] = t.numShapes;
     this.u32Tmp8[6] = numColliders;
     this.u32Tmp8[7] = 0;
-    dev.queue.writeBuffer(this.uForces, 0, this.f32Tmp8);
+    stageCopy(encoder, this.uForces, 0, this.f32Tmp8, 32);
 
     // uJoints
     this.f32Tmp4[0] = u.dt;
     this.f32Tmp4[1] = invDt;
     this.u32Tmp4[2] = t.numJoints;
     this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uJoints, 0, this.f32Tmp4);
+    stageCopy(encoder, this.uJoints, 0, this.f32Tmp4, 16);
 
     // uPlaneContacts
     this.f32Tmp4[0] = invDt;
     this.f32Tmp4[1] = u.frictionEps * u.dt;
     this.u32Tmp4[2] = t.numShapes;
     this.u32Tmp4[3] = numColliders;
-    dev.queue.writeBuffer(this.uPlaneContacts, 0, this.f32Tmp4);
+    stageCopy(encoder, this.uPlaneContacts, 0, this.f32Tmp4, 16);
 
     // uBroadphase
     this.u32Tmp8[0] = t.numShapes;
@@ -750,21 +834,21 @@ export class RigidGpuPipeline {
     this.f32Tmp8[5] = 0;
     this.f32Tmp8[6] = 0;
     this.f32Tmp8[7] = 0;
-    dev.queue.writeBuffer(this.uBroadphase, 0, this.u32Tmp8);
+    stageCopy(encoder, this.uBroadphase, 0, this.f32Tmp8, 32);
 
     // uNarrowphase
     this.u32Tmp4[0] = t.pairCap;
     this.u32Tmp4[1] = t.contactCap;
     this.f32Tmp4[2] = t.contactDetectionMargin;
     this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uNarrowphase, 0, this.u32Tmp4);
+    stageCopy(encoder, this.uNarrowphase, 0, this.f32Tmp4, 16);
 
     // uContactsEval
     this.f32Tmp4[0] = invDt;
     this.f32Tmp4[1] = u.frictionEps * u.dt;
     this.u32Tmp4[2] = t.contactCap;
     this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uContactsEval, 0, this.f32Tmp4);
+    stageCopy(encoder, this.uContactsEval, 0, this.f32Tmp4, 16);
 
     // uCoupling
     this.f32Tmp8[0] = u.bodyContactRadius;
@@ -775,32 +859,32 @@ export class RigidGpuPipeline {
     this.u32Tmp8[5] = 0;
     this.u32Tmp8[6] = 0;
     this.u32Tmp8[7] = 0;
-    dev.queue.writeBuffer(this.uCoupling, 0, this.f32Tmp8);
+    stageCopy(encoder, this.uCoupling, 0, this.f32Tmp8, 32);
 
     // uAttachments
     this.f32Tmp4[0] = invDt;
     this.u32Tmp4[1] = t.numAttachments;
     this.u32Tmp4[2] = 0;
     this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uAttachments, 0, this.f32Tmp4);
+    stageCopy(encoder, this.uAttachments, 0, this.f32Tmp4, 16);
 
     // uDatTruncate
     this.u32Tmp4[0] = numVerts;
     this.u32Tmp4[1] = t.numShapes;
     this.f32Tmp4[2] = u.datGamma;
     this.u32Tmp4[3] = 0;
-    dev.queue.writeBuffer(this.uDatTruncate, 0, this.u32Tmp4);
+    stageCopy(encoder, this.uDatTruncate, 0, this.f32Tmp4, 16);
 
     // uFinalize
     this.f32Tmp8[0] = invDt;
-    this.f32Tmp8[1] = u.gravity[0];
-    this.f32Tmp8[2] = u.gravity[1];
-    this.f32Tmp8[3] = u.gravity[2];
+    this.f32Tmp8[1] = gx;
+    this.f32Tmp8[2] = gy;
+    this.f32Tmp8[3] = gz;
     this.u32Tmp8[4] = t.numBodies;
     this.u32Tmp8[5] = 0;
     this.u32Tmp8[6] = 0;
     this.u32Tmp8[7] = 0;
-    dev.queue.writeBuffer(this.uFinalize, 0, this.f32Tmp8);
+    stageCopy(encoder, this.uFinalize, 0, this.f32Tmp8, 32);
   }
 
   encodePredictInPass(pass: GPUComputePassEncoder): void {
@@ -883,9 +967,15 @@ export class RigidGpuPipeline {
   }
 
   /** Detect rigid-rigid & rigid-analytic contacts once per substep (right after predict + syncShapes). */
-  encodeDetectContactsInPass(pass: GPUComputePassEncoder, collidersBuf: GPUBuffer | null, numColliders: number): void {
+  encodeDetectContactsInPass(
+    pass: GPUComputePassEncoder,
+    collidersBuf: GPUBuffer | null,
+    numColliders: number,
+    numNonPlaneColliders: number,
+  ): void {
     const t = this.topo;
     if (!t || !t.rigidContactEnabled || t.numShapes === 0) return;
+    if (t.numShapes < 2 && numNonPlaneColliders === 0) return;
 
     this.ensureRigidContactBindGroups(t, collidersBuf);
 
@@ -900,7 +990,7 @@ export class RigidGpuPipeline {
       pass.dispatchWorkgroups(wg2d, wg2d, 1);
     }
 
-    if (numColliders > 0 && collidersBuf) {
+    if (numNonPlaneColliders > 0 && numColliders > 0 && collidersBuf) {
       pass.setPipeline(this.pipes.pBroadphaseColliders);
       pass.setBindGroup(0, t.bgBroadphase!);
       pass.dispatchWorkgroups(Math.ceil((numColliders * t.numShapes) / 64));
@@ -919,11 +1009,17 @@ export class RigidGpuPipeline {
     pass.dispatchWorkgroups(1);
   }
 
-  encodeBaseForcesInPass(pass: GPUComputePassEncoder, collidersBuf: GPUBuffer | null, numColliders: number): void {
+  encodeBaseForcesInPass(
+    pass: GPUComputePassEncoder,
+    collidersBuf: GPUBuffer | null,
+    numPlaneColliders: number,
+    numNonPlaneColliders: number,
+    skipSyncShapes = false,
+  ): void {
     const t = this.topo;
     if (!t || t.numBodies === 0) return;
 
-    if (t.numShapes > 0 && numColliders > 0 && collidersBuf && t.bgPlaneCollidersRef !== collidersBuf) {
+    if (t.numShapes > 0 && numPlaneColliders > 0 && collidersBuf && t.bgPlaneCollidersRef !== collidersBuf) {
       t.bgPlaneCollidersRef = collidersBuf;
       t.bgPlaneContacts = this.device.createBindGroup({
         layout: this.pipes.pPlaneContacts.getBindGroupLayout(0),
@@ -940,7 +1036,7 @@ export class RigidGpuPipeline {
     pass.setBindGroup(0, t.bgInertiaForce);
     pass.dispatchWorkgroups(Math.ceil(t.numBodies / 64));
 
-    if (t.numShapes > 0) {
+    if (t.numShapes > 0 && !skipSyncShapes) {
       pass.setPipeline(this.pipes.pSyncShapes);
       pass.setBindGroup(0, t.bgSyncShapes);
       pass.dispatchWorkgroups(Math.ceil(t.numShapes / 64));
@@ -952,13 +1048,13 @@ export class RigidGpuPipeline {
       pass.dispatchWorkgroups(Math.ceil(t.numJoints / 64));
     }
 
-    if (t.numShapes > 0 && numColliders > 0 && t.bgPlaneContacts) {
+    if (t.numShapes > 0 && numPlaneColliders > 0 && t.bgPlaneContacts) {
       pass.setPipeline(this.pipes.pPlaneContacts);
       pass.setBindGroup(0, t.bgPlaneContacts);
       pass.dispatchWorkgroups(Math.ceil(t.numShapes / 64));
     }
 
-    if (t.rigidContactEnabled && t.numShapes > 0) {
+    if (t.rigidContactEnabled && t.numShapes > 0 && (t.numShapes >= 2 || numNonPlaneColliders > 0)) {
       this.ensureRigidContactBindGroups(t, collidersBuf);
       pass.setPipeline(this.pipes.pContactsEval);
       pass.setBindGroup(0, t.bgContactsEval!);
@@ -1029,6 +1125,8 @@ export class RigidGpuPipeline {
     dispBuf: GPUBuffer,
     fractionsU32: GPUBuffer,
     numVerts: number,
+    indirectArgs: GPUBuffer | null = null,
+    indirectOffset = 0,
   ): void {
     const t = this.topo;
     if (!t || t.numShapes === 0 || numVerts === 0) return;
@@ -1049,7 +1147,11 @@ export class RigidGpuPipeline {
 
     pass.setPipeline(this.pipes.pDatTruncate);
     pass.setBindGroup(0, t.bgDatTruncate!);
-    pass.dispatchWorkgroups(Math.ceil(numVerts / 64));
+    if (indirectArgs) {
+      pass.dispatchWorkgroupsIndirect(indirectArgs, indirectOffset);
+    } else {
+      pass.dispatchWorkgroups(Math.ceil(numVerts / 64));
+    }
   }
 
   encodeOptimizerIterationInPass(pass: GPUComputePassEncoder, isFirstIterOfStep: boolean): void {
@@ -1058,17 +1160,12 @@ export class RigidGpuPipeline {
 
     const wgBodies = Math.ceil(t.numBodies / 64);
     const wgBodiesOrGroups = Math.ceil(Math.max(t.numBodies, t.numGroups) / 64);
-    const clearLen = Math.max(t.numObjects * 4, t.numGroups * 192);
 
     if (isFirstIterOfStep) {
       pass.setPipeline(this.pipes.pStepStart);
       pass.setBindGroup(0, t.bgStepStart);
       pass.dispatchWorkgroups(wgBodiesOrGroups);
     }
-
-    pass.setPipeline(this.pipes.pClearIter);
-    pass.setBindGroup(0, t.bgClearIter);
-    pass.dispatchWorkgroups(Math.ceil(clearLen / 64));
 
     pass.setPipeline(this.pipes.pTransportGrad);
     pass.setBindGroup(0, t.bgTransportGrad);
@@ -1220,16 +1317,18 @@ export class RigidGpuPipeline {
     const effPair = Math.max(t.pairCap, Math.min(maxPair, Math.floor(newPairCap)));
     const effContact = Math.max(t.contactCap, Math.min(maxContact, Math.floor(newContactCap)));
     if (effPair > t.pairCap) {
-      t.candidatePairs.destroy();
+      this.retireBuffer(t.candidatePairs);
       t.candidatePairs = createStorageBuffer(this.device, 'rigid-candidatePairs', effPair * 8);
       t.pairCap = effPair;
       t.bgRigidContactCollidersRef = null;
+      this.uniformsDirty = true;
     }
     if (effContact > t.contactCap) {
-      t.rigidContacts.destroy();
+      this.retireBuffer(t.rigidContacts);
       t.rigidContacts = createStorageBuffer(this.device, 'rigid-contacts', effContact * 96);
       t.contactCap = effContact;
       t.bgRigidContactCollidersRef = null;
+      this.uniformsDirty = true;
     }
     return { pairCapacity: t.pairCap, contactCapacity: t.contactCap };
   }
@@ -1311,7 +1410,7 @@ export class RigidGpuPipeline {
       });
   }
 
-  private destroyTopology(): void {
+  private destroyTopology(retire = false): void {
     const t = this.topo;
     if (!t) return;
     this.topo = null;
@@ -1350,14 +1449,17 @@ export class RigidGpuPipeline {
       t.rigidIndirectArgs,
       ...t.ringBufs,
     ]) {
-      b.destroy();
+      if (retire) this.retireBuffer(b);
+      else b.destroy();
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.destroyTopology();
+    this.destroyTopology(false);
+    for (const b of this.retiredBuffers) b.destroy();
+    this.retiredBuffers = [];
     for (const b of [
       this.weightsBuf,
       this.uPredict,
@@ -1373,7 +1475,6 @@ export class RigidGpuPipeline {
       this.uAttachments,
       this.uDatTruncate,
       this.uStepStart,
-      this.uClearIter,
       this.uPre,
       this.uNn,
       this.uApply,

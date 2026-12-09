@@ -55,7 +55,6 @@ import rigidCouplingWgsl from './shaders/rigidCoupling.wgsl?raw';
 import rigidAttachmentsWgsl from './shaders/rigidAttachments.wgsl?raw';
 import rigidDatTruncateWgsl from './shaders/rigidDatTruncate.wgsl?raw';
 import rigidNnStepStartWgsl from './shaders/rigidNnStepStart.wgsl?raw';
-import rigidClearIterWgsl from './shaders/rigidClearIter.wgsl?raw';
 import rigidNnTransportGradWgsl from './shaders/rigidNnTransportGrad.wgsl?raw';
 import rigidNnAccumSqWgsl from './shaders/rigidNnAccumSq.wgsl?raw';
 import rigidNnFeaturesWgsl from './shaders/rigidNnFeatures.wgsl?raw';
@@ -166,7 +165,6 @@ export interface RigidPipelines {
   pAttachments: GPUComputePipeline;
   pDatTruncate: GPUComputePipeline;
   pStepStart: GPUComputePipeline;
-  pClearIter: GPUComputePipeline;
   pTransportGrad: GPUComputePipeline;
   pAccumSq: GPUComputePipeline;
   pBuildFeatures: GPUComputePipeline;
@@ -679,7 +677,6 @@ export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
     pAttachments: mkSync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
     pDatTruncate: mkSync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
     pStepStart: mkSync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
-    pClearIter: mkSync(device, entry, 'rigidClearIter', rigidClearIterWgsl, 'rigid_clear_iter'),
     pTransportGrad: mkSync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
     pAccumSq: mkSync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
     pBuildFeatures: mkSync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
@@ -727,7 +724,6 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       pAttachments,
       pDatTruncate,
       pStepStart,
-      pClearIter,
       pTransportGrad,
       pAccumSq,
       pBuildFeatures,
@@ -755,7 +751,6 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       mkAsync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
       mkAsync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
       mkAsync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
-      mkAsync(device, entry, 'rigidClearIter', rigidClearIterWgsl, 'rigid_clear_iter'),
       mkAsync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
       mkAsync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
       mkAsync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
@@ -785,7 +780,6 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       pAttachments,
       pDatTruncate,
       pStepStart,
-      pClearIter,
       pTransportGrad,
       pAccumSq,
       pBuildFeatures,

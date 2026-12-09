@@ -8,6 +8,7 @@ import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   computeBarycentricEmbedding,
   createWorld,
+  type ClothBody,
   type SoftBody,
   type SoftBodyMaterial,
   type TetMeshData,
@@ -124,6 +125,8 @@ export interface Study {
   /** Dynamic bodies bound to visuals. */
   readonly rigidBindings: readonly ThreeRigidBinding[];
   readonly softVisuals: readonly SoftVisual[];
+  /** Optional cloth meshes exposed for geometric intersection checks. */
+  readonly clothMeshes?: readonly { readonly body: ClothBody; readonly triangles: Uint32Array }[];
   /** Called once per rendered frame before `world.advance()`; must not allocate. */
   preStep(simTime: number, frameDt: number): void;
   readonly grasp?: GraspControls;
@@ -141,12 +144,23 @@ export interface StudyWorldOptions {
   bodyContactRadius: number;
   bodyContactStiffness: number;
   rigidContactStiffness: number;
+  selfContact?: boolean;
+  queryRadius?: number;
+  clothContactRadius?: number;
+  clothContactStiffness?: number;
 }
 
 export const MAX_SUBSTEPS = 5;
 
 /** One `World` per study on the renderer's device (the studies differ in world-level contact settings). */
 export function createStudyWorld(ctx: StudyContext, o: StudyWorldOptions): Promise<World> {
+  const preloadPipelines: ('rigid' | 'tet' | 'cloth' | 'skinning' | 'selfContact')[] = [
+    'rigid',
+    'tet',
+    'cloth',
+    'skinning',
+  ];
+  if (o.selfContact) preloadPipelines.push('selfContact');
   return createWorld({
     device: ctx.device,
     precision: 'auto',
@@ -156,10 +170,13 @@ export function createStudyWorld(ctx: StudyContext, o: StudyWorldOptions): Promi
     overloadPolicy: 'drop',
     solverIterations: 8,
     initialization: 'adaptive',
-    preloadPipelines: ['rigid', 'tet', 'cloth', 'skinning'],
+    preloadPipelines,
     contact: {
       dat: true,
-      selfContact: false,
+      selfContact: o.selfContact ?? false,
+      ...(o.queryRadius !== undefined ? { queryRadius: o.queryRadius } : {}),
+      ...(o.clothContactRadius !== undefined ? { clothContactRadius: o.clothContactRadius } : {}),
+      ...(o.clothContactStiffness !== undefined ? { clothContactStiffness: o.clothContactStiffness } : {}),
       bodyContactRadius: o.bodyContactRadius,
       bodyContactStiffness: o.bodyContactStiffness,
     },

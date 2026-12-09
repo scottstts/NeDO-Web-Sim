@@ -11,6 +11,10 @@ struct IndirectParams {
   forceRefresh: u32,
   hashCells: u32,     // 2048 (small tier) or 32768 (large tier)
   smallScan: u32,     // 1 = 1-pass 2048 scan, 0 = fused 3-level 32768 scan
+  numTets: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
 }
 
 // indirectArgs layout (each entry = 3 u32s = (x, y, z) for dispatchWorkgroupsIndirect):
@@ -24,11 +28,12 @@ struct IndirectParams {
 //   [21..23] = refreshClearWg  ((2*hashCells/128, 1, 1) if refresh else (0,1,1))
 //   [24..26] = refreshVtPairWg (vtPairWg if refresh just ran else 0 -> gates inactive DAT retries!)
 //   [27..29] = refreshEePairWg (eePairWg if refresh just ran else 0 -> gates inactive DAT retries!)
+//   [30..32] = refreshTetWg    (ceil(numTets / 64) if refresh else 0 -> gates inactive tet DAT retries!)
 
 @group(0) @binding(0) var<uniform> params: IndirectParams;
 @group(0) @binding(1) var<storage, read_write> refreshFlag: array<u32>;
 @group(0) @binding(2) var<storage, read_write> counters: array<u32>;      // [0]=vtCount, [1]=eeCount, [2]=vtOv, [3]=eeOv
-@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;  // length 30
+@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;  // length 33
 @group(0) @binding(4) var<storage, read_write> faceHashMeta: array<u32>;  // [0]=maxExt, [1]=cellSize
 @group(0) @binding(5) var<storage, read_write> edgeHashMeta: array<u32>;
 
@@ -39,6 +44,7 @@ fn prepare_refresh_indirect() {
     let faceWg = select(0u, (params.numFaces + 63u) / 64u, params.numFaces > 0u);
     let edgeWg = select(0u, (params.numEdges + 63u) / 64u, params.numEdges > 0u);
     let vertWg = (params.numVerts + 63u) / 64u;
+    let tetWg = select(0u, (params.numTets + 63u) / 64u, params.numTets > 0u);
     let clearWg = (params.hashCells * 2u + 127u) / 128u;
 
     indirectArgs[6u] = faceWg; indirectArgs[7u] = 1u; indirectArgs[8u] = 1u;
@@ -52,6 +58,7 @@ fn prepare_refresh_indirect() {
       indirectArgs[18u] = 1u; indirectArgs[19u] = 2u; indirectArgs[20u] = 1u;
     }
     indirectArgs[21u] = clearWg; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
+    indirectArgs[30u] = tetWg; indirectArgs[31u] = 1u; indirectArgs[32u] = 1u;
 
     counters[0u] = 0u;
     counters[1u] = 0u;
@@ -60,7 +67,7 @@ fn prepare_refresh_indirect() {
     edgeHashMeta[0u] = 0u;
     edgeHashMeta[1u] = 0u;
   } else {
-    for (var s = 6u; s < 30u; s = s + 3u) {
+    for (var s = 6u; s < 33u; s = s + 3u) {
       indirectArgs[s] = 0u;
       indirectArgs[s + 1u] = 1u;
       indirectArgs[s + 2u] = 1u;

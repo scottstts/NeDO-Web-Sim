@@ -137,6 +137,8 @@ export interface GpuStepUniforms {
   frictionEps: number;
   edgeEps: number;
   numAnalyticColliders: number;
+  numPlaneColliders: number;
+  numNonPlaneColliders: number;
   numSprings: number;
   numStitches: number;
   rigidIterations?: number;
@@ -808,7 +810,7 @@ export class GpuSolverBackend {
     const vtPairs = mkBuf('vtPairs', vtCap * 8);
     const eePairs = mkBuf('eePairs', eeCap * 8);
     const counters = mkBuf('counters', 16);
-    const indirectArgs = mkBuf('indirectArgs', 30 * 4, GPUBufferUsage.INDIRECT);
+    const indirectArgs = mkBuf('indirectArgs', 36 * 4, GPUBufferUsage.INDIRECT);
 
     // DAT buffers
     const dispBuf = mkBuf('dispBuf', N * 16);
@@ -856,8 +858,8 @@ export class GpuSolverBackend {
     const uDatTet = mkUniform('uDatTet', 16);
     const uDatCommitIter = mkUniform('uDatCommitIter', 16);
     const uDatCommitInit = mkUniform('uDatCommitInit', 16);
-    const uIndirectForce = mkUniform('uIndirectForce', 32);
-    const uIndirectCond = mkUniform('uIndirectCond', 32);
+    const uIndirectForce = mkUniform('uIndirectForce', 48);
+    const uIndirectCond = mkUniform('uIndirectCond', 48);
     const uUtilHashCells = mkUniform('uUtilHashCells', 16);
     const uUtilVerts = mkUniform('uUtilVerts', 16);
     const uExport = mkUniform('uExport', 16);
@@ -1290,6 +1292,20 @@ export class GpuSolverBackend {
     this.rigid.uploadTopology(data, initialStepCount, initialSimTime);
   }
 
+  encodeUploadRigidExtWrenches(encoder: GPUCommandEncoder, extWrenches: Float32Array): void {
+    this.rigid?.encodeUploadExtWrenches(encoder, this.boundStageCopy, extWrenches);
+  }
+
+  private readonly boundStageCopy = (
+    encoder: GPUCommandEncoder,
+    dst: GPUBuffer,
+    dstOffset: number,
+    src: ArrayBufferView,
+    byteLength?: number,
+  ): void => {
+    this.stageCopy(encoder, dst, dstOffset, src, byteLength);
+  };
+
   schedulePostSubmitTasks(): void {
     this.rigid?.scheduleRingMap();
   }
@@ -1686,12 +1702,13 @@ export class GpuSolverBackend {
       u[3] = 0;
       this.stageCopy(encoder, r.uDatCommitInit, 0, u, 16);
 
-      // uIndirectForce & uIndirectCond (32 B)
+      // uIndirectForce & uIndirectCond (48 B)
       u[0] = r.numVerts; u[1] = r.numSurfFaces; u[2] = r.numSurfEdges;
       u[3] = r.vtCap; u[4] = r.eeCap; u[5] = 1; u[6] = r.hashCells; u[7] = r.smallScan ? 1 : 0;
-      this.stageCopy(encoder, r.uIndirectForce, 0, u, 32);
+      u[8] = r.numTets; u[9] = 0; u[10] = 0; u[11] = 0;
+      this.stageCopy(encoder, r.uIndirectForce, 0, u, 48);
       u[5] = 0;
-      this.stageCopy(encoder, r.uIndirectCond, 0, u, 32);
+      this.stageCopy(encoder, r.uIndirectCond, 0, u, 48);
     }
 
     // TriMesh collider uniforms (zero-alloc scratch, staged in command order)
@@ -1783,7 +1800,8 @@ export class GpuSolverBackend {
     pass.setBindGroup(0, r.bgUtilCopyRefPos!);
     pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
 
-    // 9. Compute indirect pair workgroup counts (1 thread)
+    // 9. Compute indirect pair workgroup counts (1 thread; cannot use dispatchWorkgroupsIndirect(indirectArgs)
+    // because this shader writes indirectArgs as storage read_write)
     pass.setPipeline(sp.pIndirectFinalizePairs);
     pass.setBindGroup(0, r.bgIndirectCond!);
     pass.dispatchWorkgroups(1);
@@ -1817,14 +1835,26 @@ export class GpuSolverBackend {
     }
 
     if (this.rigid && this.rigid.shapeCount > 0) {
-      this.rigid.encodeDatTruncateInPass(pass, r.candPin, r.dispBuf, r.fractionsU32, r.numVerts);
+      this.rigid.encodeDatTruncateInPass(
+        pass,
+        r.candPin,
+        r.dispBuf,
+        r.fractionsU32,
+        r.numVerts,
+        conditionalOnPrevRefresh ? r.indirectArgs : null,
+        12 * 4,
+      );
     }
 
     if (tetInversionGuard && r.numTets > 0 && r.bgDatTet) {
       const tp = this.getTetP();
       pass.setPipeline(tp.pDatTet);
       pass.setBindGroup(0, r.bgDatTet);
-      pass.dispatchWorkgroups(Math.ceil(r.numTets / 64));
+      if (conditionalOnPrevRefresh) {
+        pass.dispatchWorkgroupsIndirect(r.indirectArgs, 30 * 4);
+      } else {
+        pass.dispatchWorkgroups(Math.ceil(r.numTets / 64));
+      }
     }
 
     if (useSelfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0)) {
@@ -1861,6 +1891,7 @@ export class GpuSolverBackend {
     cfg: GpuStepUniforms,
     postBatchStepCount = 0,
     postBatchSimTime = 0,
+    exportRender = true,
   ): void {
     const r = this.res;
     const rig = this.rigid && this.rigid.bodyCount > 0 ? this.rigid : null;
@@ -1870,7 +1901,9 @@ export class GpuSolverBackend {
     const totalIters = Math.max(r ? cfg.iterations : 0, rig ? rigidIters : 0);
 
     if (rig) {
-      rig.writeStepUniforms(
+      rig.encodeStepUniforms(
+        encoder,
+        this.boundStageCopy,
         {
           dt: cfg.dt,
           gravity: cfg.gravity,
@@ -1881,6 +1914,7 @@ export class GpuSolverBackend {
           datGamma: cfg.datGamma,
         },
         cfg.numAnalyticColliders,
+        cfg.numNonPlaneColliders,
         r ? r.numVerts : 0,
       );
     }
@@ -1891,9 +1925,9 @@ export class GpuSolverBackend {
       const pass = encoder.beginComputePass({ label: 'nedo-rigid-substeps' });
       for (let s = 0; s < substeps; s++) {
         rig.encodePredictInPass(pass);
-        rig.encodeDetectContactsInPass(pass, collidersBuf, cfg.numAnalyticColliders);
+        rig.encodeDetectContactsInPass(pass, collidersBuf, cfg.numAnalyticColliders, cfg.numNonPlaneColliders);
         for (let iter = 0; iter < rigidIters; iter++) {
-          rig.encodeBaseForcesInPass(pass, collidersBuf, cfg.numAnalyticColliders);
+          rig.encodeBaseForcesInPass(pass, collidersBuf, cfg.numPlaneColliders, cfg.numNonPlaneColliders, iter === 0);
           rig.encodeOptimizerIterationInPass(pass, iter === 0);
         }
         rig.encodeFinalizeInPass(pass);
@@ -1935,7 +1969,7 @@ export class GpuSolverBackend {
       // Predict rigid first so shapeWorld poses match step start if DAT runs during predict
       if (rig) {
         rig.encodePredictInPass(pass);
-        rig.encodeDetectContactsInPass(pass, res.analyticColliders, cfg.numAnalyticColliders);
+        rig.encodeDetectContactsInPass(pass, res.analyticColliders, cfg.numAnalyticColliders, cfg.numNonPlaneColliders);
       }
 
       // Predict (+ initial spatial hash snapshot on first step or substep/!dat mode, + predict DAT projection)
@@ -2035,9 +2069,15 @@ export class GpuSolverBackend {
           }
         }
 
-        // 6b. Rigid base forces (inertia + syncShapes + joints + plane contacts)
+        // 6b. Rigid base forces (inertia + syncShapes + joints + plane/rigid contacts)
         if (runRig) {
-          rig!.encodeBaseForcesInPass(pass, res.analyticColliders, cfg.numAnalyticColliders);
+          rig!.encodeBaseForcesInPass(
+            pass,
+            res.analyticColliders,
+            cfg.numPlaneColliders,
+            cfg.numNonPlaneColliders,
+            iter === 0,
+          );
         }
 
         // 6c. Two-way deformable <-> rigid coupling (contacts + particle-body attachments)
@@ -2102,7 +2142,9 @@ export class GpuSolverBackend {
       }
     }
 
-    this.encodeRenderExportInPass(pass);
+    if (exportRender) {
+      this.encodeRenderExportInPass(pass);
+    }
     pass.end();
     if (rig) {
       rig.encodeRingReadbackCopy(encoder, postBatchStepCount, postBatchSimTime);

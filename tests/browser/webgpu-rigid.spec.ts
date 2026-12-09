@@ -1295,4 +1295,65 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(res.postResetFinite).toBe(true);
     expect(res.lostEventFired).toBe(true);
   });
+
+  test('encodeStep preserves command-order rigid uniforms and external wrenches on one encoder', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // Run two substeps on ONE GPUCommandEncoder with opposite gravity (+9.81 then -9.81).
+      // If step uniforms were written via queue.writeBuffer instead of command-order staging,
+      // both substeps would see -9.81 and the body would fall instead of cancelling to ~0 displacement.
+      const wBatched = await Nedo.createWorld({
+        gravity: [0, 9.81, 0],
+        fixedDt: 1 / 60,
+        rigid: { iterations: 10, rigidContact: false },
+      });
+      wBatched.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const bBatched = wBatched.addRigidBody({
+        position: [0, 1.0, 0],
+        mass: 1.0,
+        shapes: [{ type: 'sphere', radius: 0.05 }],
+      });
+
+      const enc = wBatched.device!.createCommandEncoder({ label: 'rigid-cmd-order-test' });
+      wBatched.encodeStep(enc, 1);
+      wBatched.setGravity([0, -9.81, 0]);
+      wBatched.encodeStep(enc, 1);
+      wBatched.device!.queue.submit([enc.finish()]);
+      const sBatched = await bBatched.readState();
+      wBatched.dispose();
+
+      // Compare against two separate step() calls with the exact same gravity flip.
+      const wSeq = await Nedo.createWorld({
+        gravity: [0, 9.81, 0],
+        fixedDt: 1 / 60,
+        rigid: { iterations: 10, rigidContact: false },
+      });
+      wSeq.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      const bSeq = wSeq.addRigidBody({
+        position: [0, 1.0, 0],
+        mass: 1.0,
+        shapes: [{ type: 'sphere', radius: 0.05 }],
+      });
+      wSeq.step(1);
+      wSeq.setGravity([0, -9.81, 0]);
+      wSeq.step(1);
+      const sSeq = await bSeq.readState();
+      wSeq.dispose();
+
+      return {
+        gpuErrors,
+        batchedY: sBatched.position[1],
+        seqY: sSeq.position[1],
+        batchedVy: sBatched.linearVelocity[1],
+        seqVy: sSeq.linearVelocity[1],
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(Math.abs(res.batchedY - res.seqY)).toBeLessThan(1e-5);
+    expect(Math.abs(res.batchedVy - res.seqVy)).toBeLessThan(1e-4);
+    expect(Math.abs(res.batchedVy)).toBeLessThan(0.05);
+  });
 });

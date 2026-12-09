@@ -1003,9 +1003,11 @@ export interface World {
    * Bare WebGPU hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting.
    * Per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in
    * command order so multiple `encodeStep()` calls on the same encoder preserve distinct settings.
+   * Pass `{ exportRender: false }` on intermediate calls when batching multiple kinematic substeps
+   * into one encoder to avoid redundant render-buffer normal recomputes before the final substep.
    * Note: `simTime` and `stepCount` advance immediately when encoded (even if the caller later discards the encoder).
    */
-  encodeStep(encoder: GPUCommandEncoder, count?: number): void;
+  encodeStep(encoder: GPUCommandEncoder, count?: number, options?: { exportRender?: boolean }): void;
 
   setGravity(gravity: Vec3Tuple): void;
   setSolverIterations(iterations: number): void;

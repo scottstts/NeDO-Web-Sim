@@ -6,7 +6,7 @@
  * `addAttachment` springs, so the silk is dragged by the links and drags them back.
  */
 
-import { ClothPresets, createClothGrid, type RigidBody, type Vec3Tuple } from '../../src/index.ts';
+import { ClothPresets, createClothGrid, type ClothBody, type RigidBody, type Vec3Tuple } from '../../src/index.ts';
 import { createGeometryFromCloth, createThreeBinding } from '../../src/three/index.ts';
 import { Assembly, arcPts, ball, block, capScrew, revolve, turned, type V3 } from './geom.ts';
 import { VIS_LIFT } from './studio.ts';
@@ -26,8 +26,8 @@ const RIBBON_SX = 8;
 const RIBBON_SY = 20;
 const RIBBON_LINKS = [2, 5] as const;
 /**
- * Hinge travel. Rigid links do not collide with each other (Phase 0–2), so each hinge stops
- * before the next link would fold back into its parent's body.
+ * Hinge travel. Joint-connected parent/child links are excluded from rigid-rigid contact by default,
+ * so each hinge stop prevents the next link from folding back into its parent's body.
  */
 const HINGE_LIMIT = 1.75;
 const BODY_HALF_X = 0.064; // bar body between the two hinge collars
@@ -133,6 +133,10 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
     bodyContactRadius: CONTACT_R,
     bodyContactStiffness: 4000,
     rigidContactStiffness: 2e4,
+    selfContact: true,
+    queryRadius: 0.018,
+    clothContactRadius: 0.0025,
+    clothContactStiffness: 1500,
   });
   const kit = new StudyKit(ctx, world, 'mobile');
   const m = ctx.mats;
@@ -173,6 +177,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   kit.addStatic(mount.build(slots, 'mount'));
 
   // ── silk pennants: top row clamped to the link, everything else free ──────
+  const clothMeshes: { body: ClothBody; triangles: Uint32Array }[] = [];
   RIBBON_LINKS.forEach((li, k) => {
     const cx = HX + 2 * HX * li;
     const grid = createClothGrid({
@@ -187,9 +192,10 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
       positions: grid.positions,
       triangles: grid.triangles,
       material: ClothPresets.silk,
-      selfContact: false,
+      selfContact: true,
       label: `pennant-${li}`,
     });
+    clothMeshes.push({ body: cloth, triangles: grid.triangles });
     // row 0 of an 'xy' grid is its top edge; every top vertex gets a two-way attachment
     // matched to silk vertex inertia so the clamp stays tight without over-stiffening the cloth GNN
     for (let v = 0; v <= RIBBON_SX; v++) {
@@ -268,6 +274,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
     view: { position: [1.0, 0.95, 3.85], target: [0.14, 0.82, 0], minDistance: 1.6, maxDistance: 7 },
     rigidBindings: kit.rigidBindings,
     softVisuals: kit.softVisuals,
+    clothMeshes,
     preStep,
     impulse() {
       pendingUntil = world.simTime + 4;
