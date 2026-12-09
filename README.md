@@ -105,13 +105,13 @@ renderer.setAnimationLoop((now) => {
 ```
 
 #### Production Best Practices (Used in [Atelier Nocturne](examples/atelier/main.ts), [Gelée](examples/gelee/main.ts), [Mécanique](examples/mecanique/main.ts) & [Cascade](examples/cascade/main.ts))
-- **Multi-instance scenes & pooling**: put all simultaneous cloth and soft-body instances in **one** shared `World` (never one `World` per object) so all vertices execute in one batched GNN forward pass per iteration; pre-allocate pooled bodies with `enabled: false` and toggle live with `body.setEnabled(true/false)` without topology rebuilds; enable `sleeping: { enabled: true }` so idle bodies enter per-body GPU active-mask sleep while awake bodies continue simulating (and auto-wake sleepers on AABB overlap); use `collisionGroup` / `collisionMask` on bodies and colliders to isolate layers.
-- **Batched Three.js frame sync & frustum culling**: for scenes with multiple `ThreeBinding` / `ThreeRigidBinding` instances, wrap them in `createThreeSyncGroup({ renderer, world, bindings, autoUpdateBounds: true })` and call `syncGroup.advanceAndSync(dt)` once per frame — this merges physics substeps, all GPU skinning passes, all vertex/normal buffer copies, and non-blocking GPU-AABB `boundingSphere` updates (allowing `mesh.frustumCulled = true`) into **1** `GPUCommandEncoder` and **1** `queue.submit()`.
-- **Compact convex soft bodies**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and enable opt-in `sleeping`.
-- **High-res embedded visual skins**: bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (default `normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `normalMode: 'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts). In `'webgpu-direct'` mode, embedded-only soft bodies automatically skip redundant packed position/normal export (`renderExport`), while `body.readPositions()` and diagnostics remain exact.
-- **Kinematic colliders vs. stationary scenes**: call `world.advance(dt)` / `world.step(n)` when colliders are stationary (1 GPU compute pass for all `n` substeps); when moving colliders every substep, pose colliders and call `world.step(1)` per substep so the GPU pipelines substep `s` while the CPU poses substep `s+1`.
-- **Rigid & coupled scenes**: use `precision: 'auto'` (activates `shader-f16` `vec4<f16>` kernels + FP16 weights for both `NeDO` and `NeDORigid` when supported), pre-warm `world.warmPipelines(['rigid', ...])`, and keep `contact: { selfContact: true }` enabled on attached cloth so swinging fabrics do not self-intersect.
-- **Interactive controls & picking**: use bulk `body.setExternalForces(buf)` for wind/field forces, a single damped force-capped patch `body.grab(vertex, target, { stiffness, radius, maxForce, damping })` for pointer drags, `body.createReadbackStream()` for non-blocking pick snapshots, and `world.readTelemetry()` for compact 80-byte/body gameplay state.
+- **Multi-instance scenes & rebuild-free pooling**: put all simultaneous cloth and soft-body instances in **one** shared `World` (never one `World` per object) so all vertices execute in one batched GNN forward pass per iteration; pre-allocate pooled bodies with `enabled: false` and toggle live with `body.setEnabled(true/false)` + `body.reset(pos, vel)` without topology rebuilds; use `collisionGroup` / `collisionMask` bitmasks on bodies and colliders to isolate layers. When teleport-spawning via `body.reset()`, leave a small air gap from nearby active bodies so separating-plane DAT never starts from an initial interpenetration.
+- **Per-body GPU sleeping & support-loss waking**: enable `sleeping: { enabled: true }` so idle bodies enter per-body GPU active-mask sleep while awake bodies keep simulating; sleeping bodies auto-wake on AABB overlap with active bodies, and calling `body.setEnabled(false)` or `body.reset()` automatically wakes any sleeping bodies resting on the moved/disabled body's previous AABB (while leaving distant sleepers asleep).
+- **Thin rods, bars, and pegs against coarse meshes**: analytic SDF colliders evaluate at vertices by default (`analyticSurfaceContact: false`) for upstream parity. When thin `capsule`, `sphere`, `box`, or `cylinder` obstacles interact with coarse cloth or tetrahedral meshes, enable `contact: { analyticSurfaceContact: true }` and include `'analyticSurface'` in `preloadPipelines` / `warmPipelines()` to evaluate exact triangle–capsule/sphere closest-point contact & DAT truncation (infinite planes and flat box faces are skipped automatically with zero double-counting).
+- **Batched Three.js frame sync & frustum culling**: for scenes with multiple `ThreeBinding` / `ThreeRigidBinding` instances, pass `disableFrustumCulling: false` on each `createThreeBinding()`, wrap all bindings in `createThreeSyncGroup({ renderer, world, bindings, autoUpdateBounds: true })`, and call `syncGroup.advanceAndSync(dt)` once per frame — merging physics substeps, all GPU skinning passes, all vertex/normal buffer copies, and epoch-guarded non-blocking GPU-AABB `boundingSphere` updates into **1** `GPUCommandEncoder` and **1** `queue.submit()`.
+- **Compact convex soft bodies & high-res embedded visual skins**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (`normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts). In `'webgpu-direct'` mode, embedded-only soft bodies automatically skip redundant packed position/normal export (`renderExport`), while `body.readPositions()` and diagnostics remain exact.
+- **Zero-stutter WebGPU startup & shared GPU budget**: pre-warm only the pipeline groups your scene uses via `preloadPipelines` (e.g. `['cloth', 'tet', 'selfContact', 'skinning', 'telemetry', 'analyticSurface']`), share a single Three.js `NodeMaterial` across pooled instances (driving per-instance tints via geometry attributes instead of cloning materials), and run a warmup render with pooled meshes briefly visible before revealing the canvas so Three.js compiles pipelines and allocates vertex `GPUBuffer`s upfront.
+- **Kinematic colliders, rigid bodies & interactive controls**: call `world.advance(dt)` / `world.step(n)` when colliders are stationary (1 GPU compute pass for all `n` substeps); when moving colliders every substep, pose colliders and call `world.step(1)` per substep. For rigid/coupled scenes, use `precision: 'auto'` and pre-warm `'rigid'`. For interactivity, use bulk `body.setExternalForces(buf)`, a force-capped patch `body.grab(vertex, target, { stiffness, radius, maxForce, damping })`, `body.createReadbackStream()`, and `world.readTelemetry()`.
 
 ### 2. Three.js `WebGLRenderer` (Headless WebGPU + Async Ring Bridge)
 
@@ -276,7 +276,99 @@ renderer.setAnimationLoop((now) => {
 });
 ```
 
-### 5. Selecting Model Weights & Precision
+### 5. Multi-Instance Pooling, Collision Layers & Batched `ThreeSyncGroup`
+
+For games and interactive scenes with dozens of simultaneous deformables (like [Cascade](examples/cascade/main.ts)), keep all instances inside **one** `World`, pre-allocate pooled bodies with `enabled: false`, isolate layers with 16-bit `collisionGroup`/`collisionMask`, enable `analyticSurfaceContact: true` when thin bars/pegs hit coarse meshes, and batch all physics + skinning + buffer copies + frustum bounds into **1** `queue.submit()` via `createThreeSyncGroup()`:
+
+```ts
+import { createWorld, createTetSphere, computeBarycentricEmbedding, SoftBodyPresets } from 'nedo-web-sim';
+import { createThreeBinding, createThreeSyncGroup, getWebGPUDevice } from 'nedo-web-sim/three';
+
+const LAYER_ORBS = 1;
+const LAYER_STAGE = 2;
+
+const world = await createWorld({
+  device: getWebGPUDevice(renderer),
+  fixedDt: 1 / 240,
+  solverIterations: 5,
+  precision: 'auto',
+  contact: {
+    refreshMode: 'substep',
+    tetInversionGuard: true,
+    analyticSurfaceContact: true, // exact triangle–capsule/sphere SDF & DAT (prevents thin-bar skewering)
+  },
+  sleeping: { enabled: true, speedThreshold: 0.045, quietTime: 0.55 },
+  preloadPipelines: ['tet', 'selfContact', 'skinning', 'telemetry', 'analyticSurface'],
+});
+
+// Thin metal bar collider (requires analyticSurfaceContact: true for coarse 64-vert spheres)
+world.addCollider({
+  type: 'capsule',
+  a: [-0.4, 0.35, 0],
+  b: [0.4, 0.35, 0],
+  radius: 0.012,
+  collisionGroup: LAYER_STAGE,
+  collisionMask: LAYER_ORBS,
+});
+
+// Pre-allocate 32 pooled soft bodies (zero topology rebuilds when spawning/retiring!)
+const unitCage = createTetSphere({ radius: 0.055, resolution: 3, center: [0, 0, 0] }); // 64 verts (aligned!)
+const unitEmbedding = computeBarycentricEmbedding(visPositions, unitCage.positions, unitCage.tetrahedra);
+const bindings = [];
+const pool = [];
+
+for (let i = 0; i < 32; i++) {
+  const body = world.addSoftBody({
+    positions: unitCage.positions,
+    tetrahedra: unitCage.tetrahedra,
+    selfContact: false,             // skip intra-body self-contact while keeping inter-orb contact active
+    collisionGroup: LAYER_ORBS,
+    collisionMask: LAYER_ORBS | LAYER_STAGE,
+    enabled: false,                 // disabled in pool; toggle live via body.setEnabled(true/false)
+    material: SoftBodyPresets.rubber,
+  });
+  const mesh = new THREE.Mesh(visGeom.clone(), sharedOrbMaterial);
+  mesh.visible = false;
+  scene.add(mesh);
+  const binding = createThreeBinding({
+    renderer,
+    world,
+    body,
+    mesh,
+    embedding: unitEmbedding,
+    normalMode: 'cofactor',         // zero-atomic O(V) normals; auto-skips unused renderExport on GPU
+    disableFrustumCulling: false,   // safe with syncGroup autoUpdateBounds: true
+  });
+  bindings.push(binding);
+  pool.push({ body, mesh });
+}
+
+// One batched encoder & queue.submit() for world.advance + 32 GPU skins + copies + GPU-AABB bounds
+const syncGroup = createThreeSyncGroup({
+  renderer,
+  world,
+  bindings,
+  autoUpdateBounds: true,
+  boundsUpdateInterval: 2,
+});
+
+// Live spawn / recycle with zero topology rebuild (leave an air gap from active bodies):
+function spawnPooled(idx: number, positions: Float32Array, velocities: Float32Array) {
+  pool[idx].body.setEnabled(true);
+  pool[idx].body.reset(positions, velocities); // wakes any sleepers resting on its old AABB
+  pool[idx].mesh.visible = true;
+}
+
+// Per-frame loop:
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  syncGroup.advanceAndSync(dt);
+  renderer.render(scene, camera);
+});
+```
+
+### 6. Selecting Model Weights & Precision
 
 Deformable (`NeDO`) and rigid (`NeDORigid`) simulation use separate pretrained `.nedw` checkpoints, both selectable independently via `createWorld()` and `nedo-web-sim/weights`:
 
@@ -404,13 +496,14 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 3. **`trimesh` BVH colliders vs. analytic DAT**: `type: 'trimesh'` colliders evaluate signed closest-point contact & friction via GPU Flat-BVH traversal (`bvhTrimesh.wgsl`), while DAT anti-tunneling truncation currently covers analytic colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`), VT/EE deformable contacts, and tetrahedral volume preservation (`datTruncateTet.wgsl`). For thin high-speed rigid obstacles, prefer analytic primitives or conservative `fixedDt`.
 4. **Contact pair buffer capacity & overflow recovery**: default VT/EE capacities (`65,536` / `131,072`) cover dense multi-layer cloth scenes (~100K pairs). Overflow is never silently ignored: pairs exceeding capacity on the overflowing substep are dropped, a non-blocking GPU monitor (and idempotent `readDiagnostics()`) consumes each incident once, clears the GPU overflow counter, fires `world.on('contactOverflow', ...)` once, grows capacities bounded against `device.limits.maxStorageBufferBindingSize`, and forces a fresh spatial-hash rebuild on the next step. Call `world.growContactCapacities(vtCapacity, eeCapacity)` to pre-allocate manually.
 5. **Caller-owned `encodeStep(encoder, count)` semantics**: per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in GPU command order, so multiple `encodeStep()` calls on the same `GPUCommandEncoder` preserve distinct settings. `world.simTime` and `world.stepCount` advance when `encodeStep()` is called; do not discard an encoded command buffer if you rely on those counters staying synchronized with GPU state.
+6. **Thin colliders & teleport-spawning under DAT**: analytic SDF colliders evaluate at vertices by default (`analyticSurfaceContact: false`) to match the upstream CPU oracle; enable `contact.analyticSurfaceContact: true` when thin rods, bars, or pegs interact with coarse cloth/tet meshes. Similarly, because separating-plane DAT prevents interpenetrating triangles from moving deeper into each other, avoid teleporting two active deformables into initial overlap via `body.reset()` — leave a small clearance gap at spawn time.
 
 ---
 
 ## Development, Testing & Demos
 
 ```bash
-# Launch the showcase gallery (Atelier Nocturne, Gelée, Mécanique — Three.js WebGPURenderer)
+# Launch the showcase gallery (Atelier Nocturne, Gelée, Mécanique, Cascade — Three.js WebGPURenderer)
 npm run dev
 
 # TypeScript strict typecheck
