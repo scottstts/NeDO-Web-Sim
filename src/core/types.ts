@@ -380,6 +380,12 @@ export interface ClothDescriptor {
   collisionMask?: number;
   /** Whether this body starts enabled for simulation and collisions. Default: true. */
   enabled?: boolean;
+  /**
+   * Whether to export packed float32x3 positions and atomic smooth vertex normals after each step.
+   * Set `false` for headless bodies or bodies rendered exclusively via barycentric GPU skinning
+   * (`readPositions()` still returns exact live positions). Default: true.
+   */
+  renderExport?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -419,6 +425,12 @@ export interface SoftBodyDescriptor {
   collisionMask?: number;
   /** Whether this body starts enabled for simulation and collisions. Default: true. */
   enabled?: boolean;
+  /**
+   * Whether to export packed float32x3 positions and atomic smooth vertex normals after each step.
+   * Set `false` for headless bodies or bodies rendered exclusively via barycentric GPU skinning
+   * (`readPositions()` still returns exact live positions). Default: true.
+   */
+  renderExport?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
 }
@@ -872,12 +884,22 @@ export interface DeformableBody {
   readonly isEnabled: boolean;
   /** True when this body's solver group is currently asleep (requires `sleeping.enabled: true`). */
   readonly isSleeping: boolean;
+  /**
+   * True when packed float32x3 position/normal export (`packedPos`/`packedNormU32`) is active for this body.
+   * Disabling export skips atomic smooth face-normal accumulation for embedded-only or headless bodies.
+   */
+  readonly renderExportEnabled: boolean;
 
   /**
    * Enables or disables simulation and collisions for this body without rebuilding world topology
    * or invalidating GPU buffer slices (ideal for pooling, streaming, and off-screen culling).
    */
   setEnabled(enabled: boolean): void;
+  /**
+   * Enables or disables packed float32x3 position and smooth vertex normal export for this body
+   * without rebuilding topology. `readPositions()` remains exact either way.
+   */
+  setRenderExportEnabled(enabled: boolean): void;
   /** Immediately wakes this body's solver group from sleep. */
   wake(): void;
 

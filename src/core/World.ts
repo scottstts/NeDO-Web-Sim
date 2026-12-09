@@ -142,6 +142,10 @@ interface InternalBodyRecord {
   vertOffset: number;
   tetOffset: number;
   enabled: boolean;
+  renderExport: boolean;
+  explicitRenderExport: boolean;
+  embeddedSkinRefs: number;
+  directRenderRefs: number;
   flagsDirty: boolean;
   disposed: boolean;
   /** True once this body's state has been uploaded into live GPU or CPU solver buffers. */
@@ -200,6 +204,7 @@ interface InternalAnalyticCollider {
 
 const FLAG_PINNED = 0x00000001;
 const FLAG_INACTIVE = 0x00008000;
+const FLAG_SKIP_EXPORT = 0x10000000;
 const FLAG_DISABLED = 0x20000000;
 
 function packVertexFlags(
@@ -210,12 +215,14 @@ function packVertexFlags(
   isPinned: boolean,
   isInactive = false,
   isDisabled = false,
+  skipExport = false,
 ): number {
   return (
     (isSurf ? 0x80000000 : 0) |
     (selfContact ? 0x40000000 : 0) |
     (isDisabled ? FLAG_DISABLED : 0) |
-    ((bodyIdx & 0x1fff) << 16) |
+    (skipExport ? FLAG_SKIP_EXPORT : 0) |
+    ((bodyIdx & 0x0fff) << 16) |
     (isInactive ? FLAG_INACTIVE : 0) |
     ((solverGroup & 0x3fff) << 1) |
     (isPinned ? FLAG_PINNED : 0)
@@ -608,6 +615,103 @@ export class NedoWorld implements World {
     this.gravity[1] = gravity[1];
     this.gravity[2] = gravity[2];
     this.wakeAll();
+  }
+
+  private isBodyRenderExportActive(rec: InternalBodyRecord): boolean {
+    if (rec.explicitRenderExport) return rec.renderExport;
+    if (rec.embeddedSkinRefs > 0 && rec.directRenderRefs === 0) return false;
+    return rec.renderExport;
+  }
+
+  /** @internal Called by `nedo-web-sim/three` bindings so embedded-only bodies skip redundant packed export. */
+  _registerThreeBindingConsumer(body: DeformableBody, kind: 'embedded' | 'direct'): void {
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec || rec.disposed) return;
+    const prev = this.isBodyRenderExportActive(rec);
+    if (kind === 'embedded') rec.embeddedSkinRefs++;
+    else rec.directRenderRefs++;
+    if (this.isBodyRenderExportActive(rec) !== prev) {
+      rec.flagsDirty = true;
+      this.bodyFlagsDirty = true;
+    }
+  }
+
+  /** @internal */
+  _unregisterThreeBindingConsumer(body: DeformableBody, kind: 'embedded' | 'direct'): void {
+    const rec = this.bodyHandleMap.get(body);
+    if (!rec) return;
+    const prev = this.isBodyRenderExportActive(rec);
+    if (kind === 'embedded') rec.embeddedSkinRefs = Math.max(0, rec.embeddedSkinRefs - 1);
+    else rec.directRenderRefs = Math.max(0, rec.directRenderRefs - 1);
+    if (!rec.disposed && this.isBodyRenderExportActive(rec) !== prev) {
+      rec.flagsDirty = true;
+      this.bodyFlagsDirty = true;
+    }
+  }
+
+  /** @internal Advance fixed-step accumulator without stepping yet (used by batched ThreeSyncGroup). */
+  _consumeFrameSubsteps(frameDt: number): number {
+    this.assertNotDisposed();
+    if (!(frameDt > 0) || !Number.isFinite(frameDt)) return 0;
+    const clampedDt = Math.min(frameDt, 0.1);
+    this._accumulator += clampedDt;
+    let substeps = Math.floor(this._accumulator / this.fixedDt);
+    if (substeps > this.maxSubsteps) {
+      substeps = this.maxSubsteps;
+      if (this.overloadPolicy === 'drop') {
+        this._accumulator = 0;
+      } else {
+        this._accumulator -= substeps * this.fixedDt;
+      }
+    } else {
+      this._accumulator -= substeps * this.fixedDt;
+    }
+    if (substeps === 0) this._lastSubstepCount = 0;
+    return substeps;
+  }
+
+  /**
+   * @internal Encode a WebGPU step batch (<= 16 substeps) + overflow copies into a caller-owned
+   * encoder so `ThreeSyncGroup` can append skinning, copies, and AABB polling in ONE `queue.submit()`.
+   * Returns a post-submit callback that must be invoked right after `queue.submit()`.
+   */
+  _encodeStepIntoWithMonitoring(encoder: GPUCommandEncoder, count: number): () => void {
+    this.encodeStep(encoder, count);
+    if (!this.gpu || !this.device) return () => {};
+    const defOvCaps =
+      this.contact.selfContact && this.gpu.hasTopology ? this.gpu.encodeOverflowCopyIfIdle(encoder) : null;
+    const defToken = this._overflowStepToken;
+    const rigPipe =
+      this.rigidCfg.rigidContact && this.rigidBodies.length > 0 ? this.gpu.getRigidPipeline() : null;
+    const rigOvTopo = rigPipe ? rigPipe.encodeOverflowCopyIfIdle(encoder) : null;
+    const rigToken = this._rigidOverflowStepToken;
+
+    return () => {
+      if (!this.gpu || this._isDisposed) return;
+      this.gpu.schedulePostSubmitTasks();
+      if (defOvCaps) {
+        this.gpu.finishOverflowPollAsync(defOvCaps, (vtOv, eeOv, vtCap, eeCap) => {
+          this.consumeOverflowIncident(defToken, vtOv, eeOv, vtCap, eeCap);
+        });
+      }
+      if (rigPipe && rigOvTopo) {
+        rigPipe.finishOverflowPollAsync(rigOvTopo, (pairOv, contactOv, pairCap, contactCap) => {
+          this.consumeRigidOverflowIncident(rigToken, pairOv, contactOv, pairCap, contactCap);
+        });
+      }
+      if (this.sleepingCfg.enabled && this.gpu.hasTopology) {
+        this.sleepStepsSincePoll += count;
+        if (this.sleepStepsSincePoll >= 10) {
+          const elapsed = this.sleepStepsSincePoll * this.fixedDt;
+          const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds, wokeFlags) => {
+            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags);
+          });
+          if (launched) {
+            this.sleepStepsSincePoll = 0;
+          }
+        }
+      }
+    };
   }
 
   private syncCpuBodyFlags(b: InternalBodyRecord): void {
@@ -1003,6 +1107,10 @@ export class NedoWorld implements World {
       vertOffset: 0,
       tetOffset: 0,
       enabled: desc.enabled ?? true,
+      renderExport: desc.renderExport ?? true,
+      explicitRenderExport: desc.renderExport !== undefined,
+      embeddedSkinRefs: 0,
+      directRenderRefs: 0,
       flagsDirty: false,
       disposed: false,
       hasLiveState: false,
@@ -1090,6 +1198,10 @@ export class NedoWorld implements World {
       vertOffset: 0,
       tetOffset: 0,
       enabled: desc.enabled ?? true,
+      renderExport: desc.renderExport ?? true,
+      explicitRenderExport: desc.renderExport !== undefined,
+      embeddedSkinRefs: 0,
+      directRenderRefs: 0,
       flagsDirty: false,
       disposed: false,
       hasLiveState: false,
@@ -1145,6 +1257,19 @@ export class NedoWorld implements World {
       },
       get isSleeping() {
         return world.sleepingCfg.enabled && Boolean(world.groupSleeping[rec.solverGroup]);
+      },
+      get renderExportEnabled() {
+        return world.isBodyRenderExportActive(rec);
+      },
+      setRenderExportEnabled(enabled: boolean) {
+        if (rec.disposed || world._isDisposed) return;
+        const prev = world.isBodyRenderExportActive(rec);
+        rec.renderExport = enabled;
+        rec.explicitRenderExport = true;
+        if (world.isBodyRenderExportActive(rec) !== prev) {
+          rec.flagsDirty = true;
+          world.bodyFlagsDirty = true;
+        }
       },
       wake() {
         if (rec.disposed || world._isDisposed) return;
@@ -1451,7 +1576,10 @@ export class NedoWorld implements World {
         }
         world.ensureTopologyBuilt();
         if (world.gpu) {
-          const res = await world.gpu.readBodyPositions(rec.vertOffset, rec.vertexCount, out);
+          const usePosMass = !world.isBodyRenderExportActive(rec);
+          const res = usePosMass
+            ? await world.gpu.readBodyPositionsFromPosMass(rec.vertOffset, rec.vertexCount, out)
+            : await world.gpu.readBodyPositions(rec.vertOffset, rec.vertexCount, out);
           rec.positions.set(res.subarray(0, rec.vertexCount * 3));
           return res;
         }
@@ -1706,6 +1834,7 @@ export class NedoWorld implements World {
               rec.pinned[i] !== 0,
               !rec.enabled,
               !rec.enabled,
+              !world.isBodyRenderExportActive(rec),
             );
             cp[i * 4] = rec.positions[i * 3];
             cp[i * 4 + 1] = rec.positions[i * 3 + 1];
@@ -2977,6 +3106,7 @@ export class NedoWorld implements World {
           b.pinned[i] !== 0,
           !b.enabled,
           !b.enabled,
+          !this.isBodyRenderExportActive(b),
         );
         candPin[g4] = b.positions[p3];
         candPin[g4 + 1] = b.positions[p3 + 1];
@@ -3000,7 +3130,7 @@ export class NedoWorld implements World {
       if (alignTo64) {
         const slotVerts = (b.vertexCount + 63) & ~63;
         const padFlagsF32 = u32AsF32(
-          packVertexFlags(false, false, bIdx, b.solverGroup, true, true, true),
+          packVertexFlags(false, false, bIdx, b.solverGroup, true, true, true, true),
         );
         for (let i = b.vertexCount; i < slotVerts; i++) {
           const g4 = (vo + i) * 4;
@@ -3123,6 +3253,7 @@ export class NedoWorld implements World {
               b.pinned[i] !== 0,
               !b.enabled,
               !b.enabled,
+              !this.isBodyRenderExportActive(b),
             );
           }
           survivingBodies.push({
@@ -3419,16 +3550,20 @@ export class NedoWorld implements World {
       this.flushPendingPatchesToEncoder(encoder);
     }
 
-    // 1b. Per-body active/disabled flag updates (sleep transitions & rebuild-free setEnabled)
+    // 1b. Per-body active/disabled/export flag updates (sleep transitions, setEnabled, renderExport)
     if (hasDeformable && this.bodyFlagsDirty) {
       if (this.gpu && encoder) {
-        const clearMask = FLAG_INACTIVE | FLAG_DISABLED;
+        const clearMask = FLAG_INACTIVE | FLAG_DISABLED | FLAG_SKIP_EXPORT;
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
           if (!b.flagsDirty || !b.hasLiveState) continue;
           const isInactive = !b.enabled || (this.sleepingCfg.enabled && Boolean(this.groupSleeping[b.solverGroup]));
           const isDisabled = !b.enabled;
-          const setMask = (isInactive ? FLAG_INACTIVE : 0) | (isDisabled ? FLAG_DISABLED : 0);
+          const skipExport = !this.isBodyRenderExportActive(b);
+          const setMask =
+            (isInactive ? FLAG_INACTIVE : 0) |
+            (isDisabled ? FLAG_DISABLED : 0) |
+            (skipExport ? FLAG_SKIP_EXPORT : 0);
           this.gpu.encodeRangeFlags(encoder, b.vertOffset, b.vertexCount, clearMask, setMask);
           b.flagsDirty = false;
         }
@@ -4503,29 +4638,9 @@ export class NedoWorld implements World {
   }
 
   advance(frameDt: number): number {
-    this.assertNotDisposed();
-    if (!(frameDt > 0) || !Number.isFinite(frameDt)) return 0;
-
-    // Clamp pathological tab-switch deltas
-    const clampedDt = Math.min(frameDt, 0.1);
-    this._accumulator += clampedDt;
-    let substeps = Math.floor(this._accumulator / this.fixedDt);
-
-    if (substeps > this.maxSubsteps) {
-      substeps = this.maxSubsteps;
-      if (this.overloadPolicy === 'drop') {
-        this._accumulator = 0;
-      } else {
-        this._accumulator -= substeps * this.fixedDt;
-      }
-    } else {
-      this._accumulator -= substeps * this.fixedDt;
-    }
-
+    const substeps = this._consumeFrameSubsteps(frameDt);
     if (substeps > 0) {
       this.step(substeps);
-    } else {
-      this._lastSubstepCount = 0;
     }
     return substeps;
   }

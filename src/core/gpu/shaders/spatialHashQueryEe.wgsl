@@ -112,7 +112,7 @@ fn test_ee_pair(
   let flags1 = bitcast<u32>(vu.w);
   if ((flags1 & 0x20000000u) != 0u) { return; }
   if (e0Inactive && (flags1 & 0x8000u) != 0u) { return; }
-  let e1Body = (flags1 >> 16u) & 0x1fffu;
+  let e1Body = (flags1 >> 16u) & 0x0fffu;
   if (e1Body == e0Body) {
     if (!allowSelf) { return; }
   } else {
@@ -156,7 +156,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((flags0 & 0x20000000u) != 0u) { return; }
   let allowSelf = (flags0 & 0x40000000u) != 0u;
   let e0Inactive = (flags0 & 0x8000u) != 0u;
-  let e0Body = (flags0 >> 16u) & 0x1fffu;
+  let e0Body = (flags0 >> 16u) & 0x0fffu;
   let ext0 = max(hi0.x - lo0.x, max(hi0.y - lo0.y, hi0.z - lo0.z));
 
   let r = params.queryRadius;

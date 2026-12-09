@@ -318,6 +318,7 @@ interface TopologyResources {
   uUtilHashCells: GPUBuffer;
   uUtilVerts: GPUBuffer;
   uExport: GPUBuffer;
+  uExportForce: GPUBuffer;
   // Pre-built BindGroups (optional feature groups built lazily so unused shaders never compile)
   bgPredict: GPUBindGroup;
   bgClothStretch: GPUBindGroup | null;
@@ -353,6 +354,7 @@ interface TopologyResources {
   bgUtilZeroHash: GPUBindGroup | null;
   bgUtilCopyRefPos: GPUBindGroup | null;
   bgExport: GPUBindGroup;
+  bgExportForce: GPUBindGroup;
   bgVertexPatch: GPUBindGroup;
   bgReduceBodyAabbs: GPUBindGroup;
   bgCullBodyBroadphase: GPUBindGroup;
@@ -410,6 +412,9 @@ export class GpuSolverBackend {
   private sleepPollBuf: GPUBuffer | null = null;
   private sleepPollSize = 0;
   private sleepPollInFlight = false;
+  private bodyAabbsStagingBuf: GPUBuffer | null = null;
+  private bodyAabbsStagingSize = 0;
+  private bodyAabbsPollInFlight = false;
 
   private disposed = false;
 
@@ -883,6 +888,7 @@ export class GpuSolverBackend {
     const uUtilHashCells = mkUniform('uUtilHashCells', 16);
     const uUtilVerts = mkUniform('uUtilVerts', 16);
     const uExport = mkUniform('uExport', 16);
+    const uExportForce = mkUniform('uExportForce', 16);
 
     // Populate static uniforms once
     const writeU32 = (buf: GPUBuffer, vals: number[]) => {
@@ -903,6 +909,7 @@ export class GpuSolverBackend {
     writeU32(uUtilHashCells, [hashCells * 2, 0, 0, 0]);
     writeU32(uUtilVerts, [data.numVerts, 0, 0, 0]);
     writeU32(uExport, [data.numVerts, data.numSurfFaces, data.numTets, 0]);
+    writeU32(uExportForce, [data.numVerts, data.numSurfFaces, data.numTets, 1]);
 
     const bg = (pipeline: GPUComputePipeline, entries: GPUBuffer[]) =>
       dev.createBindGroup({
@@ -948,7 +955,8 @@ export class GpuSolverBackend {
     const bgDatCommitIter = bg(c.pDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
     const bgDatCommitInit = bg(c.pDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
 
-    const bgExport = bgL(c.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32]);
+    const bgExport = bgL(c.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
+    const bgExportForce = bgL(c.bglExport, [uExportForce, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
     const bgVertexPatch = bgL(c.bglVertexPatch, [uVertexPatch, vertexPatchOps, posMass, velCurr, candPin, pinTargets]);
     const bgReduceBodyAabbs = bg(c.pReduceBodyAabbs, [uBroadphase, bodyRanges, posMass, velCurr, candPin, bodyAabbs, refreshFlag]);
     const bgCullBodyBroadphase = bg(c.pCullBodyBroadphase, [uBroadphase, bodyAabbs, analyticColliders, bodyCull, hashOffsets, refreshFlag, wakeSticky]);
@@ -988,7 +996,7 @@ export class GpuSolverBackend {
       uPredict, uClothStretch, uClothBend, uTet, uVertexBase, uGather, uConstraints, uContactEval,
       uNnReduce, uNnStage, uPropose, uScan, uHashFace, uHashEdge, uQueryVt, uQueryEe,
       uDatInit, uDatPair, uDatTet, uDatCommitIter, uDatCommitInit, uIndirectForce, uIndirectCond,
-      uUtilHashCells, uUtilVerts, uExport,
+      uUtilHashCells, uUtilVerts, uExport, uExportForce,
       bgPredict, bgClothStretch, bgClothBend, bgTet, bgVertexBase,
       bgGatherFace, bgGatherHinge, bgGatherClothPair, bgGatherTet, bgConstraints,
       bgContactVt: null, bgContactEe: null,
@@ -997,7 +1005,7 @@ export class GpuSolverBackend {
       bgDatInit, bgDatTet, bgDatVt: null, bgDatEe: null, bgDatCommitIter, bgDatCommitInit,
       bgIndirectForce: null, bgIndirectCond: null,
       bgUtilZeroHash: null, bgUtilCopyRefPos: null,
-      bgExport, bgVertexPatch, bgReduceBodyAabbs, bgCullBodyBroadphase, bgApplyBroadphaseWake,
+      bgExport, bgExportForce, bgVertexPatch, bgReduceBodyAabbs, bgCullBodyBroadphase, bgApplyBroadphaseWake,
       selfContactBound: false,
       allBuffers,
     };
@@ -1049,7 +1057,7 @@ export class GpuSolverBackend {
       }
     }
 
-    this.encodeRenderExport(enc);
+    this.encodeRenderExport(enc, true);
     dev.queue.submit([enc.finish()]);
 
     if (oldRes) {
@@ -1326,7 +1334,7 @@ export class GpuSolverBackend {
     q.writeBuffer(r.groupState, groupId * 16, gs);
     this.hasInitialSnapshot = false;
     const enc = this.device.createCommandEncoder({ label: 'nedo-reset-export' });
-    this.encodeRenderExport(enc);
+    this.encodeRenderExport(enc, true);
     q.submit([enc.finish()]);
   }
 
@@ -2263,7 +2271,7 @@ export class GpuSolverBackend {
     }
 
     if (exportRender) {
-      this.encodeRenderExportInPass(pass);
+      this.encodeRenderExportInPass(pass, false);
     }
     pass.end();
     if (rig) {
@@ -2271,33 +2279,99 @@ export class GpuSolverBackend {
     }
   }
 
-  private encodeRenderExportInPass(pass: GPUComputePassEncoder): void {
+  private encodeRenderExportInPass(pass: GPUComputePassEncoder, forceAll = false): void {
     const r = this.res!;
     const c = this.core;
     const vertWg = Math.ceil(r.numVerts / 64);
     const primWg = Math.ceil(Math.max(r.numSurfFaces, r.numTets) / 64);
+    const bg = forceAll ? r.bgExportForce : r.bgExport;
 
     pass.setPipeline(c.pExportPack);
-    pass.setBindGroup(0, r.bgExport);
+    pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(vertWg);
 
     if (primWg > 0) {
       pass.setPipeline(c.pExportNormals);
-      pass.setBindGroup(0, r.bgExport);
+      pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(primWg);
     }
 
     pass.setPipeline(c.pExportNormalize);
-    pass.setBindGroup(0, r.bgExport);
+    pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(vertWg);
   }
 
-  encodeRenderExport(encoder: GPUCommandEncoder): void {
+  encodeRenderExport(encoder: GPUCommandEncoder, forceAll = true): void {
     if (!this.res) return;
     encoder.clearBuffer(this.res.diagU32, 0, 12);
     const pass = encoder.beginComputePass({ label: 'nedo-render-export' });
-    this.encodeRenderExportInPass(pass);
+    this.encodeRenderExportInPass(pass, forceAll);
     pass.end();
+  }
+
+  /**
+   * Non-blocking single-in-flight copy of GPU per-body tight world AABBs (`bodyAabbs`, 32 B/body).
+   * Call `finishBodyAabbsPollAsync()` right after submitting `encoder`.
+   */
+  encodeBodyAabbsCopyIfIdle(encoder: GPUCommandEncoder): { numBodies: number; bodyIds: number[] } | null {
+    if (this.disposed || this.bodyAabbsPollInFlight || !this.res || this.res.numBodies <= 0) return null;
+    const r = this.res;
+    const totalBytes = r.numBodies * 32;
+    const needed = alignBufferSize(totalBytes);
+    if (!this.bodyAabbsStagingBuf || this.bodyAabbsStagingSize < needed) {
+      if (this.bodyAabbsStagingBuf) this.bodyAabbsStagingBuf.destroy();
+      this.bodyAabbsStagingSize = Math.max(needed, this.bodyAabbsStagingSize * 2);
+      this.bodyAabbsStagingBuf = this.device.createBuffer({
+        label: 'nedo-body-aabbs-staging',
+        size: this.bodyAabbsStagingSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
+    this.bodyAabbsPollInFlight = true;
+    encoder.copyBufferToBuffer(r.bodyAabbs, 0, this.bodyAabbsStagingBuf, 0, totalBytes);
+    return { numBodies: r.numBodies, bodyIds: r.bodyIds };
+  }
+
+  finishBodyAabbsPollAsync(
+    meta: { numBodies: number; bodyIds: number[] },
+    onResult: (bodyIds: number[], aabbs: Float32Array) => void,
+  ): void {
+    const staging = this.bodyAabbsStagingBuf;
+    if (!staging) {
+      this.bodyAabbsPollInFlight = false;
+      return;
+    }
+    const totalBytes = meta.numBodies * 32;
+    staging
+      .mapAsync(GPUMapMode.READ, 0, totalBytes)
+      .then(() => {
+        if (this.disposed) {
+          staging.unmap();
+          staging.destroy();
+          this.bodyAabbsStagingBuf = null;
+          this.bodyAabbsPollInFlight = false;
+          return;
+        }
+        const f32 = new Float32Array(staging.getMappedRange(0, totalBytes));
+        // Compact 6-float [minX, minY, minZ, maxX, maxY, maxZ] per body
+        const out = new Float32Array(meta.numBodies * 6);
+        for (let b = 0; b < meta.numBodies; b++) {
+          const s = b * 8;
+          const d = b * 6;
+          out[d] = f32[s];
+          out[d + 1] = f32[s + 1];
+          out[d + 2] = f32[s + 2];
+          out[d + 3] = f32[s + 4];
+          out[d + 4] = f32[s + 5];
+          out[d + 5] = f32[s + 6];
+        }
+        staging.unmap();
+        this.bodyAabbsPollInFlight = false;
+        onResult(meta.bodyIds, out);
+      })
+      .catch(() => {
+        this.bodyAabbsPollInFlight = false;
+      });
   }
 
   // ── Async Readbacks (Persistent Staging Buffer Reuse) ───────────────────
@@ -2361,6 +2435,22 @@ export class GpuSolverBackend {
   async readBodyPositions(vertOffset: number, vertCount: number, out?: Float32Array): Promise<Float32Array> {
     if (!this.res) return out ?? new Float32Array(0);
     return this.readPackedBufferRange(this.res.packedPos, vertOffset * 12, vertCount * 12, out);
+  }
+
+  async readBodyPositionsFromPosMass(
+    vertOffset: number,
+    vertCount: number,
+    out?: Float32Array,
+  ): Promise<Float32Array> {
+    if (!this.res) return out ?? new Float32Array(0);
+    const vec4s = await this.readPackedBufferRange(this.res.posMass, vertOffset * 16, vertCount * 16);
+    const result = out && out.length >= vertCount * 3 ? out : new Float32Array(vertCount * 3);
+    for (let i = 0; i < vertCount; i++) {
+      result[i * 3] = vec4s[i * 4];
+      result[i * 3 + 1] = vec4s[i * 4 + 1];
+      result[i * 3 + 2] = vec4s[i * 4 + 2];
+    }
+    return result;
   }
 
   async readBodyVelocities(vertOffset: number, vertCount: number, out?: Float32Array): Promise<Float32Array> {
@@ -2689,6 +2779,10 @@ export class GpuSolverBackend {
       this.sleepPollBuf.destroy();
     }
     this.sleepPollBuf = null;
+    if (this.bodyAabbsStagingBuf && !this.bodyAabbsPollInFlight) {
+      this.bodyAabbsStagingBuf.destroy();
+    }
+    this.bodyAabbsStagingBuf = null;
     for (const tm of this.triMeshes) {
       tm.nodesBuf.destroy();
       tm.vertsBuf.destroy();

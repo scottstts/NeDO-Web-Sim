@@ -614,4 +614,396 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.wokeOnContact).toBe(true);
     expect(res.minYDrop).toBeGreaterThan(res.maxYSleep - 0.03);
   });
+
+  test('batches sim + heterogeneous ThreeBinding skinning/copies into 1 submit via ThreeSyncGroup with exact parity', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      renderer.setSize(400, 300, false);
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      const gpuErrors: string[] = [];
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const readGpuBuf = async (buf: GPUBuffer, byteLen: number): Promise<Float32Array> => {
+        const stg = dev.createBuffer({ size: byteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const enc = dev.createCommandEncoder();
+        enc.copyBufferToBuffer(buf, 0, stg, 0, byteLen);
+        dev.queue.submit([enc.finish()]);
+        await stg.mapAsync(GPUMapMode.READ, 0, byteLen);
+        const out = new Float32Array(stg.getMappedRange(0, byteLen)).slice();
+        stg.unmap();
+        stg.destroy();
+        return out;
+      };
+
+      const runMode = async (batched: boolean) => {
+        const world = await Nedo.createWorld({
+          device: dev,
+          precision: 'fp32',
+          fixedDt: 1 / 240,
+          solverIterations: 4,
+          contact: { dat: true, selfContact: false },
+        });
+        world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+
+        const scene = new THREE.Scene();
+        const cam = new THREE.PerspectiveCamera(45, 400 / 300, 0.1, 50);
+        cam.position.set(0, 1.5, 4);
+        cam.lookAt(0, 0.3, 0);
+
+        const bindings: import('../../src/three/index.ts').ThreeBinding[] = [];
+        const mat = new THREE.MeshStandardMaterial({ color: 0x38bdf8 });
+
+        // 2 embedded soft bodies (1 cofactor, 1 recompute) + 2 direct cloths
+        for (let i = 0; i < 2; i++) {
+          const cage = Nedo.createTetSphere({ radius: 0.14, resolution: 3, center: [-0.8 + i * 0.6, 0.45, 0] });
+          const sb = world.addSoftBody({
+            positions: cage.positions,
+            tetrahedra: cage.tetrahedra,
+            material: Nedo.SoftBodyPresets.jelly,
+          });
+          const vis = new THREE.SphereGeometry(0.13, 12, 10);
+          vis.translate(-0.8 + i * 0.6, 0.45, 0);
+          const emb = Nedo.computeBarycentricEmbedding(
+            new Float32Array(vis.getAttribute('position').array),
+            cage.positions,
+            cage.tetrahedra,
+          );
+          const mesh = new THREE.Mesh(vis, mat);
+          scene.add(mesh);
+          bindings.push(
+            NedoThree.createThreeBinding({
+              renderer,
+              world,
+              body: sb,
+              mesh,
+              embedding: emb,
+              normalMode: i === 0 ? 'cofactor' : 'recompute',
+            }),
+          );
+        }
+        for (let i = 0; i < 2; i++) {
+          const g = Nedo.createClothGrid({
+            width: 0.35,
+            height: 0.35,
+            segmentsX: 4,
+            segmentsY: 4,
+            center: [0.5 + i * 0.6, 0.5, 0],
+          });
+          const cb = world.addCloth({
+            positions: g.positions,
+            triangles: g.triangles,
+            pinnedVertices: [0, 4],
+            material: Nedo.ClothPresets.cotton,
+          });
+          const mesh = new THREE.Mesh(NedoThree.createGeometryFromCloth(g.positions, g.triangles, g.uvs), mat);
+          scene.add(mesh);
+          bindings.push(NedoThree.createThreeBinding({ renderer, world, body: cb, mesh }));
+        }
+
+        // Prime Three.js GPU vertex buffers & initial world topology
+        renderer.render(scene, cam);
+        const syncGroup = batched ? NedoThree.createThreeSyncGroup({ renderer, world, bindings }) : null;
+        if (syncGroup) {
+          syncGroup.stepAndSync(1);
+        } else {
+          world.step(1);
+          for (const b of bindings) b.update();
+        }
+        await dev.queue.onSubmittedWorkDone();
+
+        // Count queue.submit calls during 1 steady-state frame of 4 substeps + 4 binding syncs
+        let submitCount = 0;
+        const origSubmit = dev.queue.submit.bind(dev.queue);
+        dev.queue.submit = ((cmdBufs: Iterable<GPUCommandBuffer>) => {
+          submitCount++;
+          return origSubmit(cmdBufs);
+        }) as typeof dev.queue.submit;
+
+        try {
+          if (syncGroup) {
+            syncGroup.stepAndSync(4);
+          } else {
+            world.step(4);
+            for (const b of bindings) b.update();
+          }
+        } finally {
+          dev.queue.submit = origSubmit;
+        }
+        await dev.queue.onSubmittedWorkDone();
+
+        const posSnaps: Float32Array[] = [];
+        const normSnaps: Float32Array[] = [];
+        for (const b of bindings) {
+          const bufs = b.getGpuBuffers()!;
+          const vCnt = b.mesh.geometry.getAttribute('position').count;
+          posSnaps.push(await readGpuBuf(bufs.position, vCnt * 12));
+          normSnaps.push(await readGpuBuf(bufs.normal!, vCnt * 12));
+        }
+
+        syncGroup?.dispose();
+        for (const b of bindings) b.dispose();
+        world.dispose();
+        return { submitCount, posSnaps, normSnaps };
+      };
+
+      const unbatched = await runMode(false);
+      const batched = await runMode(true);
+      renderer.dispose();
+
+      let maxPosDiff = 0;
+      let maxNormDiff = 0;
+      for (let i = 0; i < unbatched.posSnaps.length; i++) {
+        for (let k = 0; k < unbatched.posSnaps[i]!.length; k++) {
+          maxPosDiff = Math.max(maxPosDiff, Math.abs(unbatched.posSnaps[i]![k]! - batched.posSnaps[i]![k]!));
+          maxNormDiff = Math.max(maxNormDiff, Math.abs(unbatched.normSnaps[i]![k]! - batched.normSnaps[i]![k]!));
+        }
+      }
+
+      return {
+        gpuErrors,
+        unbatchedSubmits: unbatched.submitCount,
+        batchedSubmits: batched.submitCount,
+        maxPosDiff,
+        maxNormDiff,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.unbatchedSubmits).toBeGreaterThanOrEqual(5);
+    expect(res.batchedSubmits).toBe(1);
+    expect(res.maxPosDiff).toBeLessThan(1e-6);
+    expect(res.maxNormDiff).toBeLessThan(1e-5);
+  });
+
+  test('skips redundant renderExport for embedded-only bodies while keeping readPositions() and diagnostics exact', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      renderer.setSize(400, 300, false);
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      const gpuErrors: string[] = [];
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const world = await Nedo.createWorld({
+        device: dev,
+        precision: 'fp32',
+        fixedDt: 1 / 240,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: false },
+      });
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+
+      const cage = Nedo.createTetSphere({ radius: 0.14, resolution: 3, center: [0, 0.55, 0] });
+      const sb = world.addSoftBody({
+        positions: cage.positions,
+        tetrahedra: cage.tetrahedra,
+        material: Nedo.SoftBodyPresets.jelly,
+        renderExport: false,
+      });
+
+      const vis = new THREE.SphereGeometry(0.13, 12, 10);
+      vis.translate(0, 0.55, 0);
+      const emb = Nedo.computeBarycentricEmbedding(
+        new Float32Array(vis.getAttribute('position').array),
+        cage.positions,
+        cage.tetrahedra,
+      );
+      const mesh = new THREE.Mesh(vis, new THREE.MeshStandardMaterial());
+      const scene = new THREE.Scene();
+      scene.add(mesh);
+      const cam = new THREE.PerspectiveCamera(45, 400 / 300, 0.1, 50);
+      cam.position.set(0, 1, 3);
+      renderer.render(scene, cam);
+
+      const binding = NedoThree.createThreeBinding({
+        renderer,
+        world,
+        body: sb,
+        mesh,
+        embedding: emb,
+        normalMode: 'cofactor',
+      });
+
+      // Compare against CPU reference to ensure readPositions() returns exact live posMass even with renderExport=false
+      const cpuWorld = await Nedo.createWorld({
+        backend: 'cpu-ref',
+        precision: 'fp32',
+        fixedDt: 1 / 240,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: false },
+      });
+      cpuWorld.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+      const cpuSb = cpuWorld.addSoftBody({
+        positions: cage.positions,
+        tetrahedra: cage.tetrahedra,
+        material: Nedo.SoftBodyPresets.jelly,
+      });
+
+      const exportDisabledInitially = !sb.renderExportEnabled;
+      world.step(15);
+      binding.update();
+      cpuWorld.step(15);
+
+      const gpuPos = await sb.readPositions();
+      const cpuPos = await cpuSb.readPositions();
+      let maxErr = 0;
+      for (let i = 0; i < cpuPos.length; i++) {
+        maxErr = Math.max(maxErr, Math.abs(gpuPos[i]! - cpuPos[i]!));
+      }
+
+      // Re-enabling renderExport must restore packedPos updates cleanly
+      sb.setRenderExportEnabled(true);
+      const exportEnabledAfterToggle = sb.renderExportEnabled;
+      world.step(5);
+      cpuWorld.step(5);
+      const gpuPosAfter = await sb.readPositions();
+      const cpuPosAfter = await cpuSb.readPositions();
+      let maxErrAfter = 0;
+      for (let i = 0; i < cpuPosAfter.length; i++) {
+        maxErrAfter = Math.max(maxErrAfter, Math.abs(gpuPosAfter[i]! - cpuPosAfter[i]!));
+      }
+
+      const diag = await world.readDiagnostics();
+      await dev.queue.onSubmittedWorkDone();
+      binding.dispose();
+      world.dispose();
+      cpuWorld.dispose();
+      renderer.dispose();
+
+      return {
+        gpuErrors,
+        exportDisabledInitially,
+        exportEnabledAfterToggle,
+        maxErr,
+        maxErrAfter,
+        nanDetected: diag.nanDetected,
+        invertedTets: diag.invertedTetCount,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.invertedTets).toBe(0);
+    expect(res.exportDisabledInitially).toBe(true);
+    expect(res.exportEnabledAfterToggle).toBe(true);
+    expect(res.maxErr).toBeLessThan(2e-4);
+    expect(res.maxErrAfter).toBeLessThan(2e-4);
+  });
+
+  test('auto-updates Three.js boundingSphere from non-blocking GPU bodyAabbs for safe frustum culling', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const canvas = document.getElementById('canvas-webgpu') as HTMLCanvasElement;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      renderer.setSize(400, 300, false);
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      const gpuErrors: string[] = [];
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      const world = await Nedo.createWorld({
+        device: dev,
+        precision: 'fp32',
+        fixedDt: 1 / 120,
+        solverIterations: 4,
+        contact: { dat: true, selfContact: false },
+      });
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+
+      const box = Nedo.createTetBox({ size: [0.2, 0.2, 0.2], cells: [2, 2, 2], center: [0, 2.0, 0] });
+      const sb = world.addSoftBody({
+        positions: box.positions,
+        tetrahedra: box.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+      });
+
+      const geom = NedoThree.createGeometryFromTetMesh(box.positions, box.tetrahedra);
+      const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial());
+      const scene = new THREE.Scene();
+      scene.add(mesh);
+      const cam = new THREE.PerspectiveCamera(45, 400 / 300, 0.1, 50);
+      cam.position.set(0, 1.5, 4);
+      renderer.render(scene, cam);
+
+      const binding = NedoThree.createThreeBinding({
+        renderer,
+        world,
+        body: sb,
+        mesh,
+        disableFrustumCulling: false,
+      });
+      const syncGroup = NedoThree.createThreeSyncGroup({
+        renderer,
+        world,
+        bindings: [binding],
+        autoUpdateBounds: true,
+        boundsUpdateInterval: 1,
+        boundsPadding: 0.05,
+      });
+
+      // Step enough for the box to fall > 0.6 m while letting async GPU-AABB readbacks complete
+      for (let f = 0; f < 30; f++) {
+        syncGroup.stepAndSync(2);
+        await dev.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 4));
+      }
+
+      const pos = await sb.readPositions();
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let i = 0; i < pos.length; i += 3) {
+        if (pos[i]! < minX) minX = pos[i]!;
+        if (pos[i + 1]! < minY) minY = pos[i + 1]!;
+        if (pos[i + 2]! < minZ) minZ = pos[i + 2]!;
+        if (pos[i]! > maxX) maxX = pos[i]!;
+        if (pos[i + 1]! > maxY) maxY = pos[i + 1]!;
+        if (pos[i + 2]! > maxZ) maxZ = pos[i + 2]!;
+      }
+      const trueCy = 0.5 * (minY + maxY);
+      const bs = geom.boundingSphere;
+
+      let maxOutside = 0;
+      if (bs) {
+        for (let i = 0; i < pos.length; i += 3) {
+          const d = Math.hypot(pos[i]! - bs.center.x, pos[i + 1]! - bs.center.y, pos[i + 2]! - bs.center.z);
+          if (d - bs.radius > maxOutside) maxOutside = d - bs.radius;
+        }
+      }
+
+      const frustumCulled = mesh.frustumCulled;
+      syncGroup.dispose();
+      binding.dispose();
+      world.dispose();
+      renderer.dispose();
+
+      return {
+        gpuErrors,
+        frustumCulled,
+        hasSphere: Boolean(bs),
+        sphereCy: bs?.center.y ?? 0,
+        sphereRadius: bs?.radius ?? 0,
+        trueCy,
+        maxOutside,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.frustumCulled).toBe(true);
+    expect(res.hasSphere).toBe(true);
+    expect(res.trueCy).toBeLessThan(1.4);
+    expect(Math.abs(res.sphereCy - res.trueCy)).toBeLessThan(0.15);
+    expect(res.sphereRadius).toBeGreaterThan(0.15);
+    expect(res.maxOutside).toBeLessThan(0.02);
+  });
 });

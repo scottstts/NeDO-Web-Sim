@@ -7,7 +7,7 @@
  * MeshStandardNodeMaterial, custom TSL NodeMaterial) and automatic shadow maps!
  */
 
-import { BufferAttribute, BufferGeometry, type Mesh, type Object3D } from 'three';
+import { BufferAttribute, BufferGeometry, Sphere, type Mesh, type Object3D } from 'three';
 import type {
   ClothBody,
   DeformableBody,
@@ -77,6 +77,66 @@ export interface ThreeBinding {
   dispose(): void;
 }
 
+interface PreparedDirectSync {
+  skin: GpuSkinResources | null;
+  threePosBuf: GPUBuffer | null;
+  threeNormBuf: GPUBuffer | null;
+  posByteLen: number;
+  renderVertCount: number;
+  body: DeformableBody;
+}
+
+interface InternalThreeBinding extends ThreeBinding {
+  _prepareDirectSync(): PreparedDirectSync | null;
+}
+
+export interface ThreeSyncGroupOptions {
+  /** Three.js WebGPURenderer or WebGLRenderer instance. */
+  renderer: ThreeRendererLike;
+  /** NeDO simulation World. */
+  world: World;
+  /** Initial deformable body bindings to manage. */
+  bindings?: readonly ThreeBinding[];
+  /** Initial rigid body bindings to manage. */
+  rigidBindings?: readonly ThreeRigidBinding[];
+  /**
+   * Periodically sync tight GPU world AABBs (`bodyAabbs`) into each binding's `geometry.boundingSphere`
+   * via a non-blocking single-in-flight readback so `mesh.frustumCulled = true` tracks moving and
+   * deforming bodies with zero CPU-GPU stalls. Default: false.
+   */
+  autoUpdateBounds?: boolean;
+  /** Frames between non-blocking AABB readbacks when `autoUpdateBounds: true`. Default: 2. */
+  boundsUpdateInterval?: number;
+  /** Extra padding (meters) added to `geometry.boundingSphere.radius`. Default: 0.05. */
+  boundsPadding?: number;
+}
+
+export interface ThreeSyncGroup {
+  readonly bindings: readonly ThreeBinding[];
+  readonly rigidBindings: readonly ThreeRigidBinding[];
+  /** Add a deformable or rigid Three.js binding to this sync group. */
+  add(binding: ThreeBinding | ThreeRigidBinding): void;
+  /** Remove a deformable or rigid Three.js binding from this sync group. */
+  remove(binding: ThreeBinding | ThreeRigidBinding): void;
+  /**
+   * Advance the world by `frameDt` (fixed-step accumulator) AND synchronize all bindings
+   * inside ONE single `GPUCommandEncoder` + ONE `queue.submit()`.
+   * Returns the number of simulation substeps executed.
+   */
+  advanceAndSync(frameDt: number): number;
+  /**
+   * Step the world by `substeps` AND synchronize all bindings inside ONE single
+   * `GPUCommandEncoder` + ONE `queue.submit()`.
+   */
+  stepAndSync(substeps?: number): void;
+  /**
+   * Synchronize all bindings (without stepping the world) inside ONE single
+   * `GPUCommandEncoder` and ONE shared GPU compute pass for all skinned meshes.
+   */
+  sync(encoder?: GPUCommandEncoder): void;
+  /** Releases group tracking (does not dispose the underlying World or individual bindings). */
+  dispose(): void;
+}
 interface GpuSkinResources {
   uniformBuf: GPUBuffer;
   restNormBuf: GPUBuffer | null;
@@ -197,6 +257,11 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   }
 
   const nedoWorld = world as NedoWorld;
+  let registeredConsumerKind: 'embedded' | 'direct' | null = null;
+  if (mode === 'webgpu-direct') {
+    registeredConsumerKind = embedding ? 'embedded' : 'direct';
+    nedoWorld._registerThreeBindingConsumer(body, registeredConsumerKind);
+  }
 
   // Prepare GPU skinning buffers if renderToSim or barycentric embedding is used in webgpu-direct mode
   function ensureGpuSkin(): GpuSkinResources | null {
@@ -385,35 +450,61 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     posAttr.needsUpdate = true;
   }
 
-  return {
+  const prepScratch: PreparedDirectSync = {
+    skin: null,
+    threePosBuf: null,
+    threeNormBuf: null,
+    posByteLen: renderVertCount * 12,
+    renderVertCount,
+    body,
+  };
+
+  function prepareDirectSync(): PreparedDirectSync | null {
+    if (disposed || body.isDisposed || world.isDisposed) return null;
+    if (mode !== 'webgpu-direct' || !world.device) return null;
+    const posByteLen = renderVertCount * 12;
+    const threePosBuf = getOrCreateThreeAttributeBuffer(renderer, posAttr, posByteLen);
+    const threeNormBuf =
+      syncNormals && normAttr
+        ? getOrCreateThreeAttributeBuffer(renderer, normAttr, posByteLen)
+        : null;
+    if (!threePosBuf) {
+      if (!warnedFallback) {
+        warnedFallback = true;
+        console.warn(
+          '[nedo-web-sim/three] Could not access Three.js WebGPU vertex buffer; falling back to async staging readback.',
+        );
+      }
+      if (registeredConsumerKind) {
+        nedoWorld._unregisterThreeBindingConsumer(body, registeredConsumerKind);
+        registeredConsumerKind = null;
+      }
+      mode = 'webgl-async-ring';
+      readback = new AsyncReadbackBridge({ world, body, includeNormals: syncNormals && !embedding });
+      return null;
+    }
+    prepScratch.skin = ensureGpuSkin();
+    prepScratch.threePosBuf = threePosBuf;
+    prepScratch.threeNormBuf = threeNormBuf;
+    prepScratch.posByteLen = posByteLen;
+    return prepScratch;
+  }
+
+  const binding: InternalThreeBinding = {
     get mode() { return mode; },
     body,
     mesh,
+
+    _prepareDirectSync: prepareDirectSync,
 
     update(externalEncoder?: GPUCommandEncoder) {
       if (disposed || body.isDisposed || world.isDisposed) return;
 
       if (mode === 'webgpu-direct' && world.device) {
-        const posByteLen = renderVertCount * 12;
-        const threePosBuf = getOrCreateThreeAttributeBuffer(renderer, posAttr, posByteLen);
-        const threeNormBuf =
-          syncNormals && normAttr
-            ? getOrCreateThreeAttributeBuffer(renderer, normAttr, posByteLen)
-            : null;
-
-        if (!threePosBuf) {
-          // Graceful automatic fallback if Three.js backend layout changed
-          if (!warnedFallback) {
-            warnedFallback = true;
-            console.warn(
-              '[nedo-web-sim/three] Could not access Three.js WebGPU vertex buffer; falling back to async staging readback.',
-            );
-          }
-          mode = 'webgl-async-ring';
-          readback = new AsyncReadbackBridge({ world, body, includeNormals: syncNormals && !embedding });
-        } else {
+        const prep = prepareDirectSync();
+        if (prep && prep.threePosBuf) {
           const enc = externalEncoder ?? world.device.createCommandEncoder({ label: 'nedo-three-sync' });
-          const skin = ensureGpuSkin();
+          const { skin, threePosBuf, threeNormBuf, posByteLen } = prep;
 
           if (skin && nedoWorld._gpuBackend) {
             const gpu = nedoWorld._gpuBackend;
@@ -493,9 +584,280 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
       if (disposed) return;
       disposed = true;
       unsubRebuild();
+      if (registeredConsumerKind) {
+        nedoWorld._unregisterThreeBindingConsumer(body, registeredConsumerKind);
+        registeredConsumerKind = null;
+      }
       readback?.dispose();
       readback = null;
       destroyGpuSkin();
+    },
+  };
+  return binding;
+}
+
+function isDeformableBinding(b: ThreeBinding | ThreeRigidBinding): b is ThreeBinding {
+  return 'mesh' in b;
+}
+
+/**
+ * Create a batched Three.js synchronization group that merges `world.step`/`advance`,
+ * GPU barycentric/remap skinning across all managed meshes, vertex/normal buffer copies,
+ * and optional non-blocking GPU-AABB frustum-culling bounds updates into **one**
+ * `GPUCommandEncoder` and **one** `queue.submit()` per frame.
+ */
+export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncGroup {
+  const { renderer, world } = options;
+  const nedoWorld = world as NedoWorld;
+  const bindingsList: ThreeBinding[] = options.bindings ? [...options.bindings] : [];
+  const rigidList: ThreeRigidBinding[] = options.rigidBindings ? [...options.rigidBindings] : [];
+  const autoUpdateBounds = options.autoUpdateBounds ?? false;
+  const boundsUpdateInterval = Math.max(1, Math.floor(options.boundsUpdateInterval ?? 2));
+  const boundsPadding = Math.max(0, options.boundsPadding ?? 0.05);
+
+  const rendererDevice = getWebGPUDevice(renderer);
+  const sharedWebGPU = Boolean(
+    rendererDevice && world.device && rendererDevice === world.device && world.backend === 'webgpu',
+  );
+
+  // Pre-allocated scratch collections for zero per-frame allocations
+  const directPreps: PreparedDirectSync[] = [];
+  const fallbackBindings: ThreeBinding[] = [];
+  const aabbIndexByBodyId = new Map<number, number>();
+  let framesSinceBounds = boundsUpdateInterval;
+  let disposed = false;
+
+  const applyBoundsFromAabbs = (bodyIds: number[], aabbs: Float32Array) => {
+    if (disposed) return;
+    aabbIndexByBodyId.clear();
+    for (let i = 0; i < bodyIds.length; i++) {
+      aabbIndexByBodyId.set(bodyIds[i], i);
+    }
+    for (let i = 0; i < bindingsList.length; i++) {
+      const b = bindingsList[i];
+      if (b.body.isDisposed) continue;
+      const idx = aabbIndexByBodyId.get(b.body.id);
+      if (idx === undefined) continue;
+      const o = idx * 6;
+      const minX = aabbs[o], minY = aabbs[o + 1], minZ = aabbs[o + 2];
+      const maxX = aabbs[o + 3], maxY = aabbs[o + 4], maxZ = aabbs[o + 5];
+      if (!Number.isFinite(minX + minY + minZ + maxX + maxY + maxZ)) continue;
+      const cx = 0.5 * (minX + maxX);
+      const cy = 0.5 * (minY + maxY);
+      const cz = 0.5 * (minZ + maxZ);
+      const hx = Math.max(0, maxX - cx);
+      const hy = Math.max(0, maxY - cy);
+      const hz = Math.max(0, maxZ - cz);
+      const radius = Math.hypot(hx, hy, hz) + boundsPadding;
+      const geom = b.mesh.geometry as BufferGeometry;
+      if (!geom.boundingSphere) {
+        geom.boundingSphere = new Sphere();
+      }
+      geom.boundingSphere.center.set(cx, cy, cz);
+      geom.boundingSphere.radius = radius;
+    }
+  };
+
+  function encodeAllDirectBindings(encoder: GPUCommandEncoder): void {
+    directPreps.length = 0;
+    fallbackBindings.length = 0;
+    let anySkin = false;
+    let anyRecomputeNormals = false;
+
+    for (let i = 0; i < bindingsList.length; i++) {
+      const b = bindingsList[i] as InternalThreeBinding;
+      if (b.mode === 'webgpu-direct' && typeof b._prepareDirectSync === 'function') {
+        const prep = b._prepareDirectSync();
+        if (prep && prep.threePosBuf) {
+          directPreps.push(prep);
+          if (prep.skin) {
+            anySkin = true;
+            if (prep.threeNormBuf && prep.skin.mode === 1 && prep.skin.normBindGroup && prep.skin.numVisTris > 0) {
+              anyRecomputeNormals = true;
+            }
+          }
+          continue;
+        }
+      }
+      fallbackBindings.push(b);
+    }
+
+    const gpu = nedoWorld._gpuBackend;
+    if (anySkin && gpu) {
+      // ONE shared compute pass for all GPU-skinned visual meshes!
+      const pass = encoder.beginComputePass({ label: 'nedo-three-skin-batch' });
+      pass.setPipeline(gpu.skinPipeline);
+      for (let i = 0; i < directPreps.length; i++) {
+        const prep = directPreps[i];
+        const skin = prep.skin;
+        if (!skin) continue;
+        pass.setBindGroup(0, skin.bindGroup);
+        pass.dispatchWorkgroups(Math.ceil(prep.renderVertCount / 64));
+      }
+      if (anyRecomputeNormals) {
+        const np = gpu.skinNormalPipelines;
+        for (let i = 0; i < directPreps.length; i++) {
+          const prep = directPreps[i];
+          const skin = prep.skin;
+          if (!skin || !prep.threeNormBuf || skin.mode !== 1 || !skin.normBindGroup || skin.numVisTris <= 0) continue;
+          const vertWg = Math.ceil(prep.renderVertCount / 64);
+          pass.setBindGroup(0, skin.normBindGroup);
+          pass.setPipeline(np.zero);
+          pass.dispatchWorkgroups(vertWg);
+          pass.setPipeline(np.accum);
+          pass.dispatchWorkgroups(Math.ceil(skin.numVisTris / 64));
+          pass.setPipeline(np.normalize);
+          pass.dispatchWorkgroups(vertWg);
+        }
+      }
+      pass.end();
+    }
+
+    // Batch all GPU-to-GPU copies into the same encoder
+    for (let i = 0; i < directPreps.length; i++) {
+      const prep = directPreps[i];
+      const { skin, threePosBuf, threeNormBuf, posByteLen, body } = prep;
+      if (!threePosBuf) continue;
+      if (skin) {
+        encoder.copyBufferToBuffer(skin.outPosBuf, 0, threePosBuf, 0, posByteLen);
+        if (threeNormBuf && (skin.mode === 0 || skin.mode === 2 || (skin.mode === 1 && skin.normBindGroup))) {
+          encoder.copyBufferToBuffer(skin.outNormBuf, 0, threeNormBuf, 0, posByteLen);
+        }
+      } else {
+        const posView = body.getPositionBufferView();
+        const copyBytes = Math.min(posView.byteLength, posByteLen);
+        encoder.copyBufferToBuffer(posView.buffer, posView.byteOffset, threePosBuf, 0, copyBytes);
+        if (threeNormBuf) {
+          const normView = body.getNormalBufferView();
+          encoder.copyBufferToBuffer(normView.buffer, normView.byteOffset, threeNormBuf, 0, copyBytes);
+        }
+      }
+    }
+  }
+
+  function flushNonDirectAndRigid(): void {
+    for (let i = 0; i < fallbackBindings.length; i++) {
+      fallbackBindings[i].update();
+    }
+    for (let i = 0; i < rigidList.length; i++) {
+      rigidList[i].update();
+    }
+    if (autoUpdateBounds && !sharedWebGPU) {
+      framesSinceBounds++;
+      if (framesSinceBounds >= boundsUpdateInterval) {
+        framesSinceBounds = 0;
+        for (let i = 0; i < bindingsList.length; i++) {
+          const geom = bindingsList[i].mesh.geometry as BufferGeometry;
+          geom.computeBoundingSphere();
+          if (geom.boundingSphere) geom.boundingSphere.radius += boundsPadding;
+        }
+      }
+    }
+  }
+
+  const sync = (externalEncoder?: GPUCommandEncoder): void => {
+    if (disposed || world.isDisposed) return;
+    if (sharedWebGPU && world.device) {
+      const enc = externalEncoder ?? world.device.createCommandEncoder({ label: 'nedo-three-sync-batch' });
+      encodeAllDirectBindings(enc);
+      let aabbMeta: { numBodies: number; bodyIds: number[] } | null = null;
+      if (autoUpdateBounds && nedoWorld._gpuBackend) {
+        framesSinceBounds++;
+        if (framesSinceBounds >= boundsUpdateInterval) {
+          aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
+          if (aabbMeta) framesSinceBounds = 0;
+        }
+      }
+      if (!externalEncoder) {
+        world.device.queue.submit([enc.finish()]);
+      }
+      if (aabbMeta && nedoWorld._gpuBackend) {
+        nedoWorld._gpuBackend.finishBodyAabbsPollAsync(aabbMeta, applyBoundsFromAabbs);
+      }
+      flushNonDirectAndRigid();
+      return;
+    }
+    for (let i = 0; i < bindingsList.length; i++) {
+      bindingsList[i].update(externalEncoder);
+    }
+    fallbackBindings.length = 0;
+    flushNonDirectAndRigid();
+  };
+
+  const stepAndSync = (substeps = 1): void => {
+    if (disposed || world.isDisposed) return;
+    if (substeps <= 0) {
+      sync();
+      return;
+    }
+    if (sharedWebGPU && world.device && nedoWorld._gpuBackend) {
+      let remaining = substeps;
+      if (remaining > 16) {
+        world.step(remaining - 16);
+        remaining = 16;
+      }
+      const enc = world.device.createCommandEncoder({ label: 'nedo-step-and-sync' });
+      const postStep = nedoWorld._encodeStepIntoWithMonitoring(enc, remaining);
+      encodeAllDirectBindings(enc);
+      let aabbMeta: { numBodies: number; bodyIds: number[] } | null = null;
+      if (autoUpdateBounds) {
+        framesSinceBounds++;
+        if (framesSinceBounds >= boundsUpdateInterval) {
+          aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
+          if (aabbMeta) framesSinceBounds = 0;
+        }
+      }
+      world.device.queue.submit([enc.finish()]);
+      postStep();
+      if (aabbMeta) {
+        nedoWorld._gpuBackend.finishBodyAabbsPollAsync(aabbMeta, applyBoundsFromAabbs);
+      }
+      flushNonDirectAndRigid();
+      return;
+    }
+    world.step(substeps);
+    sync();
+  };
+
+  return {
+    get bindings() { return bindingsList; },
+    get rigidBindings() { return rigidList; },
+    add(b: ThreeBinding | ThreeRigidBinding) {
+      if (disposed) return;
+      if (isDeformableBinding(b)) {
+        if (!bindingsList.includes(b)) bindingsList.push(b);
+      } else {
+        if (!rigidList.includes(b)) rigidList.push(b);
+      }
+    },
+    remove(b: ThreeBinding | ThreeRigidBinding) {
+      if (isDeformableBinding(b)) {
+        const idx = bindingsList.indexOf(b);
+        if (idx >= 0) bindingsList.splice(idx, 1);
+      } else {
+        const idx = rigidList.indexOf(b);
+        if (idx >= 0) rigidList.splice(idx, 1);
+      }
+    },
+    advanceAndSync(frameDt: number): number {
+      if (disposed || world.isDisposed) return 0;
+      const substeps = nedoWorld._consumeFrameSubsteps(frameDt);
+      if (substeps > 0) {
+        stepAndSync(substeps);
+      } else {
+        sync();
+      }
+      return substeps;
+    },
+    stepAndSync,
+    sync,
+    dispose() {
+      disposed = true;
+      bindingsList.length = 0;
+      rigidList.length = 0;
+      directPreps.length = 0;
+      fallbackBindings.length = 0;
+      aabbIndexByBodyId.clear();
     },
   };
 }

@@ -1246,19 +1246,37 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
         bindings.push(NedoThree.createThreeBinding({ renderer, world: wRen, body, mesh }));
       }
 
+      const syncGroup = NedoThree.createThreeSyncGroup({
+        renderer,
+        world: wRen,
+        bindings,
+        autoUpdateBounds: true,
+      });
+
       // Warmup 5 rendered frames
       for (let f = 0; f < 5; f++) {
-        wRen.step(5);
-        for (const b of bindings) b.update();
+        syncGroup.stepAndSync(5);
         renderer.render(scene, camera);
       }
       await dev.queue.onSubmittedWorkDone();
 
-      const frameTimes: number[] = [];
+      const frameTimesUnbatched: number[] = [];
       for (let f = 0; f < 20; f++) {
         const tf0 = performance.now();
         wRen.step(5);
         for (const b of bindings) b.update();
+        renderer.render(scene, camera);
+        await dev.queue.onSubmittedWorkDone();
+        frameTimesUnbatched.push(performance.now() - tf0);
+      }
+      frameTimesUnbatched.sort((a, b) => a - b);
+      const unbatchedP50 = frameTimesUnbatched[Math.floor(frameTimesUnbatched.length * 0.5)];
+      const unbatchedP95 = frameTimesUnbatched[Math.floor(frameTimesUnbatched.length * 0.95)];
+
+      const frameTimes: number[] = [];
+      for (let f = 0; f < 20; f++) {
+        const tf0 = performance.now();
+        syncGroup.stepAndSync(5);
         renderer.render(scene, camera);
         await dev.queue.onSubmittedWorkDone();
         frameTimes.push(performance.now() - tf0);
@@ -1268,6 +1286,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const renderP95 = frameTimes[Math.floor(frameTimes.length * 0.95)];
       const renStats = wRen.getStats();
 
+      syncGroup.dispose();
       for (const b of bindings) b.dispose();
       wRen.dispose();
       renderer.dispose();
@@ -1280,6 +1299,8 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
           bodies: renStats.bodyCount,
           simVerts: renStats.vertexCount,
           bindings: bindings.length,
+          unbatchedP50Ms: Number(unbatchedP50.toFixed(2)),
+          unbatchedP95Ms: Number(unbatchedP95.toFixed(2)),
           frameP50Ms: Number(renderP50.toFixed(2)),
           frameP95Ms: Number(renderP95.toFixed(2)),
         },

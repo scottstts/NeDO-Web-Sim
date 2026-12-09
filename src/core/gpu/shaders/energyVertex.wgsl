@@ -205,7 +205,7 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   var total = (m * vParams.invDt2) * (x - inert) - m * gVec - extForce[i].xyz;
 
   if (vParams.bodyContactStiffness > 0.0 && vParams.numColliders > 0u) {
-    let bIdx = (flags >> 16u) & 0x1fffu;
+    let bIdx = (flags >> 16u) & 0x0fffu;
     let cullBase = bIdx * CULL_STRIDE;
     let cullCount = bodyCull[cullBase];
     if (cullCount != 0u) {

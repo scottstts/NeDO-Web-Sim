@@ -70,7 +70,7 @@ fn tet_snh_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Optional rotation-invariant Rayleigh strain-rate damping:
   //   dE = 0.5 * (F^T F - F_prev^T F_prev)  (exact 0 under rigid translation or rotation!)
   //   P_visc = (beta / dt) * F * (2 * mu * dE + lam * tr(dE) * I)
-  let bodyIdx = (flags0 >> 16u) & 0x1fffu;
+  let bodyIdx = (flags0 >> 16u) & 0x0fffu;
   let beta = bodyParams[bodyIdx].x;
   if (beta > 0.0) {
     let px0 = posMass[ids.x].xyz;

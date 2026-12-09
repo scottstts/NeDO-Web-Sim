@@ -126,7 +126,7 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((flags & 0x80000000u) == 0u || (flags & 0x20000000u) != 0u) { return; }
   let allowSelf = (flags & 0x40000000u) != 0u;
   let vInactive = (flags & 0x8000u) != 0u;
-  let vBody = (flags >> 16u) & 0x1fffu;
+  let vBody = (flags >> 16u) & 0x0fffu;
 
   let bodyMetaBase = (params.hashCells + 2u) * 2u;
   if (hashOffsets[bodyMetaBase + vBody * 2u + 1u] == 0u) { return; }

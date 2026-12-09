@@ -25,7 +25,7 @@ fn apply_broadphase_wake(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flags = bitcast<u32>(cur.w);
   // Skip padding/disabled vertices or already-active vertices
   if ((flags & 0x20000000u) != 0u || (flags & 0x8000u) == 0u) { return; }
-  let bIdx = (flags >> 16u) & 0x1fffu;
+  let bIdx = (flags >> 16u) & 0x0fffu;
   if (wakeSticky[bIdx] != 0u) {
     let newFlags = flags & (~0x8000u);
     candPin[i] = vec4<f32>(cur.xyz, bitcast<f32>(newFlags));

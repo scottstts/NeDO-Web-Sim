@@ -310,7 +310,7 @@ export async function getCorePipelinesAsync(
     ]);
     const expLayout = mkBgl(device, 'bgl-export', [
       'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage',
-      'storage', 'storage', 'storage',
+      'storage', 'storage', 'storage', 'read-only-storage',
     ]);
     const patchLayout = mkBgl(device, 'bgl-vertexPatch', [
       'uniform', 'read-only-storage', 'storage', 'storage', 'storage', 'storage',

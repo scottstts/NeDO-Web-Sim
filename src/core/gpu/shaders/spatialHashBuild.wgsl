@@ -57,7 +57,7 @@ fn hash_centers_extent(
     if (params.primKind == 0u) {
       let va = candPin[primsU32[p * 4u]];
       let flags = bitcast<u32>(va.w);
-      let bIdx = (flags >> 16u) & 0x1fffu;
+      let bIdx = (flags >> 16u) & 0x0fffu;
       let needsHash = offsetsOut[bodyMetaBase + bIdx * 2u + 1u];
       skip = ((flags & 0x20000000u) != 0u) || (needsHash == 0u);
       if (!skip) {
@@ -71,7 +71,7 @@ fn hash_centers_extent(
     } else {
       let va = candPin[primsU32[p * 2u]];
       let flags = bitcast<u32>(va.w);
-      let bIdx = (flags >> 16u) & 0x1fffu;
+      let bIdx = (flags >> 16u) & 0x0fffu;
       let needsHash = offsetsOut[bodyMetaBase + bIdx * 2u + 1u];
       skip = ((flags & 0x20000000u) != 0u) || (needsHash == 0u);
       if (!skip) {

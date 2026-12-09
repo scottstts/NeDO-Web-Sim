@@ -135,7 +135,7 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Analytic collider anti-tunneling DAT truncation (per-body culled & mask-filtered)
   let dLenSq = dot(d, d);
   if (!isPinned && dLenSq > 0.0 && params.numColliders > 0u) {
-    let bIdx = (flags >> 16u) & 0x1fffu;
+    let bIdx = (flags >> 16u) & 0x0fffu;
     let cullBase = bIdx * CULL_STRIDE;
     let cullCount = bodyCull[cullBase];
     let minGap = 1e-5;

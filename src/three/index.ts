@@ -7,10 +7,13 @@
 export {
   createThreeBinding,
   createThreeRigidBinding,
+  createThreeSyncGroup,
   createGeometryFromCloth,
   createGeometryFromTetMesh,
   type ThreeBinding,
   type ThreeRigidBinding,
+  type ThreeSyncGroup,
+  type ThreeSyncGroupOptions,
   type ThreeBindingMode,
   type ThreeBindingOptions,
 } from './ThreeBinding.ts';

@@ -124,7 +124,7 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cVec = candPin[i];
   let flags = bitcast<u32>(cVec.w);
   if ((flags & 0x8000u) != 0u) { return; }
-  let bIdx = (flags >> 16u) & 0x1fffu;
+  let bIdx = (flags >> 16u) & 0x0fffu;
   let bFilter = bodyCull[bIdx * 32u + 1u];
   let cFilter = params.collisionFilter;
   if ((((bFilter & 0xffffu) & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & (bFilter >> 16u)) == 0u)) {
