@@ -1132,8 +1132,91 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
         },
       });
 
-      // Drop directly onto the thin peg tip and track minimum distance from orb COM to the peg segment
+      const surfTris = (() => {
+        const faceCounts = new Map<string, [number, number, number]>();
+        const addF = (a: number, b: number, c: number) => {
+          const key = [a, b, c].sort((x, y) => x - y).join(',');
+          if (faceCounts.has(key)) faceCounts.delete(key);
+          else faceCounts.set(key, [a, b, c]);
+        };
+        const tets = sphere.tetrahedra;
+        for (let t = 0; t < tets.length; t += 4) {
+          const i0 = tets[t]!, i1 = tets[t + 1]!, i2 = tets[t + 2]!, i3 = tets[t + 3]!;
+          addF(i0, i2, i1); addF(i0, i1, i3); addF(i1, i2, i3); addF(i2, i0, i3);
+        }
+        return Array.from(faceCounts.values());
+      })();
+
+      const triSegMinDist = (
+        ax: number, ay: number, az: number,
+        bx: number, by: number, bz: number,
+        cx: number, cy: number, cz: number,
+        s0y: number, s1y: number,
+      ): number => {
+        const abx = bx - ax, aby = by - ay, abz = bz - az;
+        const acx = cx - ax, acy = cy - ay, acz = cz - az;
+        const nx = aby * acz - abz * acy;
+        const ny = abz * acx - abx * acz;
+        const nz = abx * acy - aby * acx;
+        const areaSq = nx * nx + ny * ny + nz * nz;
+        const sdY = s1y - s0y;
+        if (areaSq > 1e-14 && Math.abs(ny * sdY) > 1e-10) {
+          const tHit = (nx * ax + ny * (ay - s0y) + nz * az) / (ny * sdY);
+          if (tHit >= 0 && tHit <= 1) {
+            const hy = s0y + tHit * sdY;
+            const px = -ax, py = hy - ay, pz = -az;
+            const v = ((py * acz - pz * acy) * nx + (pz * acx - px * acz) * ny + (px * acy - py * acx) * nz) / areaSq;
+            const w = ((aby * pz - abz * py) * nx + (abz * px - abx * pz) * ny + (abx * py - aby * px) * nz) / areaSq;
+            if (v >= 0 && w >= 0 && 1 - v - w >= 0) return 0;
+          }
+        }
+        const edges: Array<[number, number, number, number, number, number]> = [
+          [ax, ay, az, bx, by, bz], [bx, by, bz, cx, cy, cz], [cx, cy, cz, ax, ay, az],
+        ];
+        const ptTriD2 = (py: number) => {
+          if (areaSq > 1e-14) {
+            const rx = -ax, ry = py - ay, rz = -az;
+            const v = ((ry * acz - rz * acy) * nx + (rz * acx - rx * acz) * ny + (rx * acy - ry * acx) * nz) / areaSq;
+            const w = ((aby * rz - abz * ry) * nx + (abz * rx - abx * rz) * ny + (abx * ry - aby * rx) * nz) / areaSq;
+            if (v >= 0 && w >= 0 && 1 - v - w >= 0) {
+              const qx = ax + v * abx + w * acx, qy = ay + v * aby + w * acy, qz = az + v * abz + w * acz;
+              return qx * qx + (qy - py) * (qy - py) + qz * qz;
+            }
+          }
+          let best = Infinity;
+          for (const [p0x, p0y, p0z, p1x, p1y, p1z] of edges) {
+            const ex = p1x - p0x, ey = p1y - p0y, ez = p1z - p0z;
+            const l2 = ex * ex + ey * ey + ez * ez;
+            const t = l2 > 1e-14 ? Math.max(0, Math.min(1, (-p0x * ex + (py - p0y) * ey - p0z * ez) / l2)) : 0;
+            const dx = p0x + t * ex, dy = p0y + t * ey - py, dz = p0z + t * ez;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) best = d2;
+          }
+          return best;
+        };
+        let bestD2 = Math.min(ptTriD2(s0y), ptTriD2(s1y));
+        for (const [p0x, p0y, p0z, p1x, p1y, p1z] of edges) {
+          const dx = p1x - p0x, dy = p1y - p0y, dz = p1z - p0z;
+          const a = dx * dx + dy * dy + dz * dz;
+          const e = sdY * sdY;
+          const f = sdY * (p0y - s0y);
+          const c = p0x * dx + (p0y - s0y) * dy + p0z * dz;
+          const b = dy * sdY;
+          const denom = a * e - b * b;
+          let s = denom > 1e-12 ? Math.max(0, Math.min(1, (b * f - c * e) / denom)) : 0;
+          let t = (b * s + f) / e;
+          if (t < 0) { t = 0; s = a > 1e-12 ? Math.max(0, Math.min(1, -c / a)) : 0; }
+          else if (t > 1) { t = 1; s = a > 1e-12 ? Math.max(0, Math.min(1, (b - c) / a)) : 0; }
+          const qx = p0x + s * dx, qy = p0y + s * dy - (s0y + t * sdY), qz = p0z + s * dz;
+          const d2 = qx * qx + qy * qy + qz * qz;
+          if (d2 < bestD2) bestD2 = d2;
+        }
+        return Math.sqrt(Math.max(0, bestD2));
+      };
+
+      // Drop directly onto the thin peg tip and track minimum COM and surface-triangle clearance
       let minComDistToPeg = Infinity;
+      let minSurfaceTriDistToPegAxis = Infinity;
       for (let k = 0; k < 12; k++) {
         world.step(20);
         const pos = await orb.readPositions();
@@ -1148,6 +1231,15 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
         const clY = Math.max(0.05, Math.min(pegTopY, avgY));
         const d = Math.hypot(avgX, avgY - clY, avgZ);
         if (d < minComDistToPeg) minComDistToPeg = d;
+        for (const [i0, i1, i2] of surfTris) {
+          const td = triSegMinDist(
+            pos[i0 * 3]!, pos[i0 * 3 + 1]!, pos[i0 * 3 + 2]!,
+            pos[i1 * 3]!, pos[i1 * 3 + 1]!, pos[i1 * 3 + 2]!,
+            pos[i2 * 3]!, pos[i2 * 3 + 1]!, pos[i2 * 3 + 2]!,
+            0.05, pegTopY,
+          );
+          if (td < minSurfaceTriDistToPegAxis) minSurfaceTriDistToPegAxis = td;
+        }
       }
       const diag = await world.readDiagnostics();
       await world.device!.queue.onSubmittedWorkDone();
@@ -1158,6 +1250,7 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
         nanDetected: diag.nanDetected,
         invertedTets: diag.invertedTetCount,
         minComDistToPeg,
+        minSurfaceTriDistToPegAxis,
       };
     });
 
@@ -1166,6 +1259,8 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.invertedTets).toBe(0);
     // Sphere center (r=0.058) must stay strictly outside the peg tip (r=0.012); never skewered!
     expect(res.minComDistToPeg, 'coarse orb must not be skewered by thin peg tip').toBeGreaterThan(0.045);
+    // Direct surface-triangle clearance: no surface triangle ever intersects the peg axis or penetrates deep into the capsule
+    expect(res.minSurfaceTriDistToPegAxis, 'surface triangles must maintain clearance from peg capsule axis').toBeGreaterThan(0.009);
   });
 
   test('preserves sNaN-pattern collisionMask bits, pinned targets under analyticSurfaceContact (+ CPU parity), stale-export readPositions, disabled telemetry, and 0-substep AABB guard', async ({
@@ -1408,5 +1503,195 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.telDisabledContactCount, 'disabled body telemetry contactVertexCount must be 0').toBe(0);
     expect(res.zeroSubsteps).toBe(0);
     expect(res.sphereYAfterZeroSubstep, '0-substep sync must not overwrite boundingSphere with stale (0,0,0) AABB').toBeGreaterThan(1.5);
+  });
+
+  test('handles disabled fallback readback, external-encoder sync with autoUpdateBounds, sleeping stitch wake, and immediate disabled telemetry on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE, THREE_GPU } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas, antialias: false });
+      await renderer.init();
+      const dev = NedoThree.getWebGPUDevice(renderer)!;
+      dev.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // 1. Disabled binding falling back from webgpu-direct -> webgl-async-ring inside ThreeSyncGroup:
+      //    must NOT be locked out by lastSyncedDisabledEpoch before its completed async snapshot is consumed!
+      const fbWorld = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 120,
+        solverIterations: 4,
+        contact: { dat: false, selfContact: false },
+      });
+      const fbMeshData = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.2, 0] });
+      const fbBody = fbWorld.addCloth({
+        positions: fbMeshData.positions,
+        triangles: fbMeshData.triangles,
+        material: Nedo.ClothPresets.cotton,
+      });
+      fbWorld.step(1);
+
+      // Fake renderer wrapper that shares the WebGPU device (so createThreeBinding starts in 'webgpu-direct')
+      // but cannot expose attribute GPUBuffers (forcing fallback to 'webgl-async-ring' on first sync).
+      const fallbackRenderer = {
+        backend: {
+          device: dev,
+          get: () => undefined,
+          createAttribute: () => {},
+        },
+      };
+      const fbGeom = NedoThree.createGeometryFromCloth(fbMeshData.positions, fbMeshData.triangles);
+      const fbMesh = new THREE.Mesh(fbGeom, new THREE.MeshBasicMaterial());
+      const fbBinding = NedoThree.createThreeBinding({
+        renderer: fallbackRenderer as unknown as import('../../src/three/gpuBridge.ts').ThreeRendererLike,
+        world: fbWorld,
+        body: fbBody,
+        mesh: fbMesh,
+      });
+      const fbGroup = NedoThree.createThreeSyncGroup({
+        renderer: fallbackRenderer as unknown as import('../../src/three/gpuBridge.ts').ThreeRendererLike,
+        world: fbWorld,
+        bindings: [fbBinding],
+      });
+
+      // Reset body to Y = 1.75 m and disable immediately (pooled body parked at new pose)
+      const parkedPos = new Float32Array(fbMeshData.positions.length);
+      for (let i = 0; i < fbMeshData.vertexCount; i++) {
+        parkedPos[i * 3] = fbMeshData.positions[i * 3]!;
+        parkedPos[i * 3 + 1] = fbMeshData.positions[i * 3 + 1]! + 1.55;
+        parkedPos[i * 3 + 2] = fbMeshData.positions[i * 3 + 2]!;
+      }
+      fbBody.reset(parkedPos);
+      fbBody.setEnabled(false);
+
+      // Pump sync() across frames so fallback schedules and then consumes the completed async snapshot
+      for (let f = 0; f < 6; f++) {
+        fbGroup.sync();
+        await dev.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      const fbAttr = fbGeom.getAttribute('position') as InstanceType<typeof THREE.BufferAttribute>;
+      const fbSyncedY = fbAttr.getY(0);
+      const fbFinalMode = fbBinding.mode;
+      fbGroup.dispose();
+      fbBinding.dispose();
+      fbWorld.dispose();
+
+      // 2. External command encoder passed to ThreeSyncGroup.sync(externalEncoder) with autoUpdateBounds: true
+      //    must NOT call mapAsync() before the caller submits externalEncoder (which causes a WebGPU validation error).
+      const extWorld = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 120,
+        solverIterations: 4,
+        contact: { dat: false, selfContact: false },
+      });
+      extWorld.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+      const extBox = Nedo.createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [0, 0.5, 0] });
+      const extBody = extWorld.addSoftBody({
+        positions: extBox.positions,
+        tetrahedra: extBox.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+      });
+      const extGeom = NedoThree.createGeometryFromTetMesh(extBox.positions, extBox.tetrahedra);
+      const extMesh = new THREE.Mesh(extGeom, new THREE.MeshBasicMaterial());
+      const extBinding = NedoThree.createThreeBinding({
+        renderer,
+        world: extWorld,
+        body: extBody,
+        mesh: extMesh,
+        disableFrustumCulling: false,
+      });
+      const extGroup = NedoThree.createThreeSyncGroup({
+        renderer,
+        world: extWorld,
+        bindings: [extBinding],
+        autoUpdateBounds: true,
+        boundsUpdateInterval: 1,
+      });
+
+      // Step once so hasValidBodyAabbs === true, then use sync(externalEncoder) across 3 frames
+      extWorld.step(2);
+      for (let f = 0; f < 3; f++) {
+        const enc = dev.createCommandEncoder({ label: 'caller-ext-enc' });
+        extWorld.encodeStep(enc, 1);
+        extGroup.sync(enc);
+        dev.queue.submit([enc.finish()]);
+        await dev.queue.onSubmittedWorkDone();
+      }
+      // Also verify immediate readTelemetry() right after setEnabled(false) WITHOUT stepping!
+      extBody.applyImpulse([0, -2.0, 0]);
+      extWorld.step(2);
+      extBody.setEnabled(false);
+      const immediateDisabledTel = (await extWorld.readTelemetry()).find((t) => t.bodyId === extBody.id)!;
+
+      extGroup.dispose();
+      extBinding.dispose();
+      extWorld.dispose();
+
+      // 3. Stitched sleeping bodies on WebGPU: impulse on panelA must immediately wake panelB
+      //    and let panelB respond within 5 substeps (well before the 10-step sleep poll).
+      const stWorld = await Nedo.createWorld({
+        device: dev,
+        fixedDt: 1 / 200,
+        solverIterations: 4,
+        sleeping: {
+          enabled: true,
+          speedThreshold: 0.08,
+          quietTime: 0.03,
+        },
+        contact: { dat: false, selfContact: false },
+      });
+      stWorld.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8 });
+      const gA = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.005, 0] });
+      const gB = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0.21, 0.005, 0] });
+      const stMat = { ...Nedo.ClothPresets.cotton, dampingRate: 35.0 };
+      const stA = stWorld.addCloth({ positions: gA.positions, triangles: gA.triangles, material: stMat });
+      const stB = stWorld.addCloth({ positions: gB.positions, triangles: gB.triangles, material: stMat });
+      stWorld.addStitch({ bodyA: stA, vertexA: 2, bodyB: stB, edgeVertexB0: 0, edgeVertexB1: 3, ratio: 0.5, stiffness: 1200 });
+
+      for (let f = 0; f < 40; f++) {
+        stWorld.step(2);
+        await dev.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 4));
+        if (stA.isSleeping && stB.isSleeping) break;
+      }
+      const bothSlept = stA.isSleeping && stB.isSleeping;
+      const posBBefore = await stB.readPositions();
+      stA.applyImpulse([0, 4.0, 0]);
+      const bSleepingImmediatelyAfterImpulse = stB.isSleeping;
+      stWorld.step(5); // < 10-step GPU telemetry poll interval
+      const posBAfter = await stB.readPositions();
+      let maxDeltaB = 0;
+      for (let i = 0; i < posBBefore.length; i++) {
+        maxDeltaB = Math.max(maxDeltaB, Math.abs(posBAfter[i]! - posBBefore[i]!));
+      }
+      stWorld.dispose();
+      renderer.dispose();
+
+      return {
+        gpuErrors,
+        fbFinalMode,
+        fbSyncedY,
+        immediateDisabledMaxSpeed: immediateDisabledTel.maxSpeed,
+        immediateDisabledKE: immediateDisabledTel.kineticEnergy,
+        bothSlept,
+        bSleepingImmediatelyAfterImpulse,
+        maxDeltaB,
+      };
+    });
+
+    expect(res.gpuErrors, 'no WebGPU validation errors (including external-encoder sync with autoUpdateBounds)').toEqual([]);
+    expect(res.fbFinalMode).toBe('webgl-async-ring');
+    expect(res.fbSyncedY, 'disabled fallback binding must consume its async readback snapshot').toBeGreaterThan(1.5);
+    expect(res.immediateDisabledMaxSpeed, 'immediate readTelemetry() after setEnabled(false) must flush flags').toBe(0);
+    expect(res.immediateDisabledKE, 'immediate readTelemetry() after setEnabled(false) must zero KE').toBe(0);
+    expect(res.bothSlept).toBe(true);
+    expect(res.bSleepingImmediatelyAfterImpulse, 'stitched partner must wake immediately on impulse').toBe(false);
+    expect(res.maxDeltaB, 'woken stitched partner must move within first 5 substeps').toBeGreaterThan(1e-4);
   });
 });

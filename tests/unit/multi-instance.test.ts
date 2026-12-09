@@ -460,7 +460,97 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
       },
     });
 
+    const surfTris = (() => {
+      // Extract outward boundary faces (faces belonging to exactly 1 tetrahedron)
+      const faceCounts = new Map<string, [number, number, number]>();
+      const addF = (a: number, b: number, c: number) => {
+        const key = [a, b, c].sort((x, y) => x - y).join(',');
+        if (faceCounts.has(key)) faceCounts.delete(key);
+        else faceCounts.set(key, [a, b, c]);
+      };
+      const tets = sphere.tetrahedra;
+      for (let t = 0; t < tets.length; t += 4) {
+        const i0 = tets[t]!, i1 = tets[t + 1]!, i2 = tets[t + 2]!, i3 = tets[t + 3]!;
+        addF(i0, i2, i1); addF(i0, i1, i3); addF(i1, i2, i3); addF(i2, i0, i3);
+      }
+      return Array.from(faceCounts.values());
+    })();
+
+    const triSegMinDist = (
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      cx: number, cy: number, cz: number,
+      s0y: number, s1y: number,
+    ): number => {
+      // Exact ray-triangle check along vertical peg axis (x=0, z=0, y in [s0y, s1y])
+      // plus endpoint-to-triangle and edge-to-segment distance
+      const abx = bx - ax, aby = by - ay, abz = bz - az;
+      const acx = cx - ax, acy = cy - ay, acz = cz - az;
+      const nx = aby * acz - abz * acy;
+      const ny = abz * acx - abx * acz;
+      const nz = abx * acy - aby * acx;
+      const areaSq = nx * nx + ny * ny + nz * nz;
+      const sdY = s1y - s0y;
+      if (areaSq > 1e-14 && Math.abs(ny * sdY) > 1e-10) {
+        const tHit = (nx * ax + ny * (ay - s0y) + nz * az) / (ny * sdY);
+        if (tHit >= 0 && tHit <= 1) {
+          const hy = s0y + tHit * sdY;
+          const px = -ax, py = hy - ay, pz = -az;
+          const v = ((py * acz - pz * acy) * nx + (pz * acx - px * acz) * ny + (px * acy - py * acx) * nz) / areaSq;
+          const w = ((aby * pz - abz * py) * nx + (abz * px - abx * pz) * ny + (abx * py - aby * px) * nz) / areaSq;
+          if (v >= 0 && w >= 0 && 1 - v - w >= 0) return 0;
+        }
+      }
+      const ptTriD2 = (py: number) => {
+        if (areaSq > 1e-14) {
+          const rx = -ax, ry = py - ay, rz = -az;
+          const v = ((ry * acz - rz * acy) * nx + (rz * acx - rx * acz) * ny + (rx * acy - ry * acx) * nz) / areaSq;
+          const w = ((aby * rz - abz * ry) * nx + (abz * rx - abx * rz) * ny + (abx * ry - aby * rx) * nz) / areaSq;
+          const u = 1 - v - w;
+          if (u >= 0 && v >= 0 && w >= 0) {
+            const qx = ax + v * abx + w * acx, qy = ay + v * aby + w * acy, qz = az + v * abz + w * acz;
+            return qx * qx + (qy - py) * (qy - py) + qz * qz;
+          }
+        }
+        let best = Infinity;
+        const edges: Array<[number, number, number, number, number, number]> = [
+          [ax, ay, az, bx, by, bz], [bx, by, bz, cx, cy, cz], [cx, cy, cz, ax, ay, az],
+        ];
+        for (const [p0x, p0y, p0z, p1x, p1y, p1z] of edges) {
+          const ex = p1x - p0x, ey = p1y - p0y, ez = p1z - p0z;
+          const l2 = ex * ex + ey * ey + ez * ez;
+          const t = l2 > 1e-14 ? Math.max(0, Math.min(1, (-p0x * ex + (py - p0y) * ey - p0z * ez) / l2)) : 0;
+          const dx = p0x + t * ex, dy = p0y + t * ey - py, dz = p0z + t * ez;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < best) best = d2;
+        }
+        return best;
+      };
+      let bestD2 = Math.min(ptTriD2(s0y), ptTriD2(s1y));
+      const edges: Array<[number, number, number, number, number, number]> = [
+        [ax, ay, az, bx, by, bz], [bx, by, bz, cx, cy, cz], [cx, cy, cz, ax, ay, az],
+      ];
+      for (const [p0x, p0y, p0z, p1x, p1y, p1z] of edges) {
+        const dx = p1x - p0x, dy = p1y - p0y, dz = p1z - p0z;
+        const a = dx * dx + dy * dy + dz * dz;
+        const e = sdY * sdY;
+        const f = sdY * (p0y - s0y);
+        const c = p0x * dx + (p0y - s0y) * dy + p0z * dz;
+        const b = dy * sdY;
+        const denom = a * e - b * b;
+        let s = denom > 1e-12 ? Math.max(0, Math.min(1, (b * f - c * e) / denom)) : 0;
+        let t = (b * s + f) / e;
+        if (t < 0) { t = 0; s = a > 1e-12 ? Math.max(0, Math.min(1, -c / a)) : 0; }
+        else if (t > 1) { t = 1; s = a > 1e-12 ? Math.max(0, Math.min(1, (b - c) / a)) : 0; }
+        const qx = p0x + s * dx, qy = p0y + s * dy - (s0y + t * sdY), qz = p0z + s * dz;
+        const d2 = qx * qx + qy * qy + qz * qz;
+        if (d2 < bestD2) bestD2 = d2;
+      }
+      return Math.sqrt(Math.max(0, bestD2));
+    };
+
     let minComDistToPeg = Infinity;
+    let minSurfaceTriDistToPegAxis = Infinity;
     for (let k = 0; k < 8; k++) {
       world.step(12);
       const pos = await orb.readPositions();
@@ -475,9 +565,21 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
       const clY = Math.max(0.05, Math.min(pegTopY, avgY));
       const d = Math.hypot(avgX, avgY - clY, avgZ);
       if (d < minComDistToPeg) minComDistToPeg = d;
+
+      for (const [i0, i1, i2] of surfTris) {
+        const td = triSegMinDist(
+          pos[i0 * 3]!, pos[i0 * 3 + 1]!, pos[i0 * 3 + 2]!,
+          pos[i1 * 3]!, pos[i1 * 3 + 1]!, pos[i1 * 3 + 2]!,
+          pos[i2 * 3]!, pos[i2 * 3 + 1]!, pos[i2 * 3 + 2]!,
+          0.05, pegTopY,
+        );
+        if (td < minSurfaceTriDistToPegAxis) minSurfaceTriDistToPegAxis = td;
+      }
     }
 
     expect(minComDistToPeg).toBeGreaterThan(0.045);
+    // Direct surface-triangle clearance check: no surface triangle ever intersects the peg axis or penetrates deep into the capsule
+    expect(minSurfaceTriDistToPegAxis).toBeGreaterThan(pegR * 0.75);
     world.dispose();
   });
 
@@ -545,6 +647,84 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
     world.step(12);
     expect(panelB.isSleeping).toBe(false);
     expect(panelA.isSleeping).toBe(false);
+
+    world.dispose();
+  });
+
+  it('transitively wakes all connected groups in a sleeping stitched assembly on impulse, wake(), and disabling a stitched partner', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 200,
+      solverIterations: 4,
+      sleeping: {
+        enabled: true,
+        speedThreshold: 0.08,
+        quietTime: 0.02, // 4 substeps
+      },
+      contact: {
+        dat: false,
+        selfContact: false,
+      },
+    });
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.9 });
+
+    // 3 cloth panels in distinct solver groups chained via stitches: A <-> B <-> C
+    const gA = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.003, 0] });
+    const gB = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0.21, 0.003, 0] });
+    const gC = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0.42, 0.003, 0] });
+    const gFar = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [2.0, 0.003, 0] });
+
+    const mat = { ...ClothPresets.cotton, dampingRate: 40.0 };
+    const panelA = world.addCloth({ positions: gA.positions, triangles: gA.triangles, material: mat });
+    const panelB = world.addCloth({ positions: gB.positions, triangles: gB.triangles, material: mat });
+    const panelC = world.addCloth({ positions: gC.positions, triangles: gC.triangles, material: mat });
+    const panelFar = world.addCloth({ positions: gFar.positions, triangles: gFar.triangles, material: mat });
+
+    world.addStitch({ bodyA: panelA, vertexA: 2, bodyB: panelB, edgeVertexB0: 0, edgeVertexB1: 3, ratio: 0.5, stiffness: 800 });
+    world.addStitch({ bodyA: panelB, vertexA: 2, bodyB: panelC, edgeVertexB0: 0, edgeVertexB1: 3, ratio: 0.5, stiffness: 800 });
+
+    // Let all 4 panels settle and go to sleep
+    for (let s = 0; s < 40; s++) {
+      world.step(1);
+      if (panelA.isSleeping && panelB.isSleeping && panelC.isSleeping && panelFar.isSleeping) break;
+    }
+    expect(panelA.isSleeping).toBe(true);
+    expect(panelB.isSleeping).toBe(true);
+    expect(panelC.isSleeping).toBe(true);
+    expect(panelFar.isSleeping).toBe(true);
+
+    // 1. Applying an impulse to panelA must IMMEDIATELY wake the entire stitched chain (A, B, C)
+    //    before any substep or sleep poll runs, while keeping unrelated panelFar asleep.
+    //    (0.2m x 0.2m cotton panel mass is ~0.008 kg, so 0.01 N·s gives ~1.25 m/s upward velocity.)
+    const posBBefore = await panelB.readPositions();
+    panelA.applyImpulse([0, 0.01, 0]);
+    expect(panelA.isSleeping).toBe(false);
+    expect(panelB.isSleeping).toBe(false);
+    expect(panelC.isSleeping).toBe(false);
+    expect(panelFar.isSleeping).toBe(true);
+
+    // On the very next substep, panelB must already be active and pulled by the stitch
+    world.step(1);
+    const posBAfter1 = await panelB.readPositions();
+    let maxDeltaB = 0;
+    for (let i = 0; i < posBBefore.length; i++) {
+      maxDeltaB = Math.max(maxDeltaB, Math.abs(posBAfter1[i]! - posBBefore[i]!));
+    }
+    expect(maxDeltaB).toBeGreaterThan(1e-5);
+
+    // Put them back to sleep and test disabling a stitched partner
+    for (let s = 0; s < 100; s++) {
+      world.step(1);
+      if (panelA.isSleeping && panelB.isSleeping && panelC.isSleeping) break;
+    }
+    expect(panelA.isSleeping).toBe(true);
+    expect(panelB.isSleeping).toBe(true);
+    expect(panelC.isSleeping).toBe(true);
+
+    panelA.setEnabled(false);
+    expect(panelB.isSleeping).toBe(false);
+    expect(panelC.isSleeping).toBe(false);
+    expect(panelFar.isSleeping).toBe(true);
 
     world.dispose();
   });

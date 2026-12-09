@@ -477,6 +477,8 @@ export class NedoWorld implements World {
   private sleepGroupMaxScratch = new Float32Array(8);
   private sleepGroupForceScratch = new Uint8Array(8);
   private sleepGroupEnabledScratch = new Uint8Array(8);
+  private wakeVisitedScratch = new Uint8Array(8);
+  private wakeQueueScratch = new Int32Array(8);
   private packedSurfFaces3 = new Uint32Array(0);
   private packedSurfEdges = new Uint32Array(0);
   private packedRestPos = new Float32Array(0);
@@ -801,24 +803,89 @@ export class NedoWorld implements World {
   }
 
   private wakeGroup(groupId: number): void {
-    if (groupId >= 0) {
+    if (groupId < 0) return;
+
+    // Fast path when no stitches exist (zero extra scans)
+    if (this.stitches.length === 0) {
       while (this.groupWakeEpoch.length <= groupId) this.groupWakeEpoch.push(0);
       this.groupWakeEpoch[groupId] = (this.groupWakeEpoch[groupId] + 1) >>> 0;
-    }
-    if (groupId >= 0 && groupId < this.groupSleeping.length) {
-      const wasSleeping = this.groupSleeping[groupId];
-      this.groupSleeping[groupId] = false;
-      this.groupQuietTime[groupId] = 0;
-      if (wasSleeping) {
-        for (let i = 0; i < this.bodies.length; i++) {
-          const b = this.bodies[i];
-          if (b.solverGroup === groupId) {
-            b.flagsDirty = true;
-            if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+      if (groupId < this.groupSleeping.length) {
+        const wasSleeping = this.groupSleeping[groupId];
+        this.groupSleeping[groupId] = false;
+        this.groupQuietTime[groupId] = 0;
+        if (wasSleeping) {
+          for (let i = 0; i < this.bodies.length; i++) {
+            const b = this.bodies[i];
+            if (b.solverGroup === groupId) {
+              b.flagsDirty = true;
+              if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+            }
           }
+          this.bodyFlagsDirty = true;
         }
-        this.bodyFlagsDirty = true;
       }
+      return;
+    }
+
+    // Transitively wake all solver groups connected through active enabled stitches
+    let maxG = Math.max(groupId, this.packedNumGroups - 1, this.groupSleeping.length - 1);
+    for (let s = 0; s < this.stitches.length; s++) {
+      const st = this.stitches[s];
+      if (st.bodyA.solverGroup > maxG) maxG = st.bodyA.solverGroup;
+      if (st.bodyB.solverGroup > maxG) maxG = st.bodyB.solverGroup;
+    }
+    const numG = maxG + 1;
+    if (this.wakeVisitedScratch.length < numG) {
+      const cap = Math.max(numG, this.wakeVisitedScratch.length * 2);
+      this.wakeVisitedScratch = new Uint8Array(cap);
+      this.wakeQueueScratch = new Int32Array(cap);
+    }
+    const visited = this.wakeVisitedScratch;
+    const queue = this.wakeQueueScratch;
+    visited.fill(0, 0, numG);
+
+    let head = 0;
+    let tail = 0;
+    visited[groupId] = 1;
+    queue[tail++] = groupId;
+
+    while (head < tail) {
+      const curG = queue[head++];
+      for (let s = 0; s < this.stitches.length; s++) {
+        const st = this.stitches[s];
+        if (!st.enabled || st.stiffness <= 0 || !st.bodyA.enabled || !st.bodyB.enabled) continue;
+        const gA = st.bodyA.solverGroup;
+        const gB = st.bodyB.solverGroup;
+        if (gA === curG && gB >= 0 && visited[gB] === 0) {
+          visited[gB] = 1;
+          queue[tail++] = gB;
+        } else if (gB === curG && gA >= 0 && visited[gA] === 0) {
+          visited[gA] = 1;
+          queue[tail++] = gA;
+        }
+      }
+    }
+
+    while (this.groupWakeEpoch.length < numG) this.groupWakeEpoch.push(0);
+    let anyWokenFromSleep = false;
+    for (let k = 0; k < tail; k++) {
+      const g = queue[k];
+      this.groupWakeEpoch[g] = (this.groupWakeEpoch[g] + 1) >>> 0;
+      if (g < this.groupSleeping.length) {
+        if (this.groupSleeping[g]) anyWokenFromSleep = true;
+        this.groupSleeping[g] = false;
+        this.groupQuietTime[g] = 0;
+      }
+    }
+    if (anyWokenFromSleep) {
+      for (let i = 0; i < this.bodies.length; i++) {
+        const b = this.bodies[i];
+        if (b.solverGroup >= 0 && b.solverGroup < numG && visited[b.solverGroup] !== 0) {
+          b.flagsDirty = true;
+          if (this.cpuState && b.hasLiveState) this.syncCpuBodyFlags(b);
+        }
+      }
+      this.bodyFlagsDirty = true;
     }
   }
 
@@ -1414,6 +1481,16 @@ export class NedoWorld implements World {
         } else if (world.sleepingCfg.enabled) {
           rec.wakeNeighborsPending = true;
           if (world.cpuState) world.wakeCpuNeighborsOf(rec);
+          // Wake any enabled stitch-connected assembly that may have been supported by this body
+          for (let s = 0; s < world.stitches.length; s++) {
+            const st = world.stitches[s];
+            if (!st.enabled || st.stiffness <= 0) continue;
+            if (st.bodyA === rec && st.bodyB.enabled) {
+              world.wakeGroup(st.bodyB.solverGroup);
+            } else if (st.bodyB === rec && st.bodyA.enabled) {
+              world.wakeGroup(st.bodyA.solverGroup);
+            }
+          }
         }
         world.gpu?.invalidateContactSnapshot();
         if (world.cpuState) {
@@ -5055,8 +5132,16 @@ export class NedoWorld implements World {
     if (this.bodies.length === 0) return [];
     this.ensureTopologyBuilt();
     if (this.gpu && this.device) {
-      // Ensure latest collider poses are synced before evaluating contact telemetry
-      if (this.collidersDirty) {
+      // Ensure latest collider poses, disabled/active flags, filters, materials, and patches
+      // are flushed to GPU before evaluating telemetry (matches cpu-ref behavior without stepping).
+      if (
+        this.collidersDirty ||
+        this.bodyFlagsDirty ||
+        this.filtersDirty ||
+        this.materialDirty ||
+        this.pendingPatchCount > 0 ||
+        this.pendingRangeImpulses.length > 0
+      ) {
         const enc = this.device.createCommandEncoder({ label: 'nedo-telemetry-sync' });
         this.syncDynamicStateToBackend(enc);
         this.device.queue.submit([enc.finish()]);

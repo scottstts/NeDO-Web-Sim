@@ -241,12 +241,17 @@ export interface ContactOptions {
   /** Collider contact barrier stiffness. Default: 1000. */
   bodyContactStiffness?: number;
   /**
-   * Evaluate exact surface-triangle / edge analytic SDF contacts and DAT truncation against
-   * non-plane analytic colliders (`capsule`, `sphere`, `box`, `cylinder`) in addition to vertex contacts
-   * across both `'webgpu'` and `'cpu-ref'` backends (`< 1e-4` parity).
-   * Prevents thin bars, rods, pegs, and small spheres from skewering through the interior of coarse
-   * cloth or tetrahedral surface triangles, using smooth C¹ vertex-collar weighting and exempting
-   * pinned vertices so driven pin targets remain exact. Skips infinite planes (convexity guarantees vertex optimality).
+   * Evaluate surface-triangle / edge analytic SDF contacts and DAT truncation against
+   * non-plane analytic colliders in addition to vertex contacts across both `'webgpu'` and
+   * `'cpu-ref'` backends (`< 1e-4` parity):
+   * - `capsule` and `sphere`: exact analytic triangle–segment and triangle–point closest-point
+   *   contact & DAT truncation (with smooth C¹ vertex-collar weighting and pinned-vertex DAT
+   *   exemption), preventing thin rods, bars, pegs, and small spheres from skewering coarse triangles.
+   * - `box` and `cylinder`: 4-point face sampling (3 edge midpoints + triangle centroid) engaged
+   *   only when an edge/corner/rim pokes deeper into a triangle than its vertices; sub-edge-sized
+   *   `box`/`cylinder` colliders can still pass between sample points (use `capsule`/`sphere` or
+   *   finer surface tessellation for very thin obstacles).
+   * - `plane`: skipped automatically (convexity guarantees vertex optimality).
    * Default: `false` (upstream vertex-only parity baseline).
    */
   analyticSurfaceContact?: boolean;

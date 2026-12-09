@@ -103,6 +103,9 @@ export interface ThreeSyncGroupOptions {
    * Periodically sync tight GPU world AABBs (`bodyAabbs`) into each enabled binding's `geometry.boundingSphere`
    * via a non-blocking single-in-flight readback (once at least one substep has executed at the body's current
    * lifecycle epoch) so `mesh.frustumCulled = true` tracks moving and deforming bodies with zero CPU-GPU stalls.
+   * Runs automatically on `advanceAndSync()`, `stepAndSync()`, and `sync()` without an external encoder;
+   * skipped when passing a caller-owned `externalEncoder` to `sync(encoder)` (since `mapAsync` cannot safely
+   * begin before the caller submits `encoder`).
    * Default: false.
    */
   autoUpdateBounds?: boolean;
@@ -133,7 +136,10 @@ export interface ThreeSyncGroup {
   /**
    * Synchronize all bindings (without stepping the world) inside ONE single
    * `GPUCommandEncoder` and ONE shared GPU compute pass for all active skinned meshes
-   * (automatically skipping redundant skinning and buffer copies for settled disabled pooled bodies).
+   * (automatically skipping redundant GPU skinning and buffer copies for settled disabled
+   * `'webgpu-direct'` pooled bodies once their disabled epoch has been encoded).
+   * Note: when passing an external `encoder`, `autoUpdateBounds` GPU readback is skipped
+   * for that call so the staging buffer is never mapped before you submit `encoder`.
    */
   sync(encoder?: GPUCommandEncoder): void;
   /** Releases group tracking (does not dispose the underlying World or individual bindings). */
@@ -694,18 +700,26 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
 
     for (let i = 0; i < bindingsList.length; i++) {
       const b = bindingsList[i] as InternalThreeBinding;
-      if (!b.body.isEnabled) {
-        const curEpoch = nedoWorld._getBodyStateEpoch(b.body.id);
-        if (lastSyncedDisabledEpoch.get(b) === curEpoch) {
+      if (b.body.isDisposed) {
+        lastSyncedDisabledEpoch.delete(b);
+        continue;
+      }
+      const isEnabled = b.body.isEnabled;
+      let disabledEpoch = -1;
+      if (!isEnabled) {
+        disabledEpoch = nedoWorld._getBodyStateEpoch(b.body.id);
+        if (b.mode === 'webgpu-direct' && lastSyncedDisabledEpoch.get(b) === disabledEpoch) {
           continue;
         }
-        lastSyncedDisabledEpoch.set(b, curEpoch);
       } else {
         lastSyncedDisabledEpoch.delete(b);
       }
       if (b.mode === 'webgpu-direct' && typeof b._prepareDirectSync === 'function') {
         const prep = b._prepareDirectSync();
         if (prep && prep.threePosBuf) {
+          if (!isEnabled) {
+            lastSyncedDisabledEpoch.set(b, disabledEpoch);
+          }
           directPreps.push(prep);
           if (prep.skin) {
             anySkin = true;
@@ -798,7 +812,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
       const enc = externalEncoder ?? world.device.createCommandEncoder({ label: 'nedo-three-sync-batch' });
       encodeAllDirectBindings(enc);
       let aabbMeta: { numBodies: number; bodyIds: number[]; topologyEpoch: number } | null = null;
-      if (autoUpdateBounds && nedoWorld._gpuBackend) {
+      if (!externalEncoder && autoUpdateBounds && nedoWorld._gpuBackend) {
         framesSinceBounds++;
         if (framesSinceBounds >= boundsUpdateInterval) {
           aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
@@ -875,6 +889,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
     },
     remove(b: ThreeBinding | ThreeRigidBinding) {
       if (isDeformableBinding(b)) {
+        lastSyncedDisabledEpoch.delete(b);
         const idx = bindingsList.indexOf(b);
         if (idx >= 0) bindingsList.splice(idx, 1);
       } else {
