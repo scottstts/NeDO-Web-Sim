@@ -1,6 +1,6 @@
 {
   "name": "nedo-web-sim",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "WebGPU-native deformable, rigid-body, and articulated physics simulation library powered by the Neural Deformable Optimizer (NeDO / NeDORigid) for Three.js, WebGPU, and WebGL.",
   "license": "Apache-2.0",
   "keywords": [
