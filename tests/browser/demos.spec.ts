@@ -348,20 +348,20 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       const E0 = 6 * 0.5 * 9.81 * 1.45; // all 6 links horizontal at ROOT_Y = 1.45 m
       const PE_REST = [0, 1, 2, 3, 4, 5].reduce((acc, i) => acc + 0.5 * 9.81 * (1.45 - (0.1 + 0.2 * i)), 0);
 
-      await waitSim(0.55); // released from horizontal: by now the free end has fallen well below the pivot
-      const falling = await snapshot();
-      expect(falling.rigid[5].position[1], 'chain tip has swung down (m)').toBeLessThan(1.2);
+      await waitSim(0.55); // hangs naturally straight down from rest without a big drop
+      const hanging = await snapshot();
+      expect(hanging.rigid[5].position[1], 'chain tip hangs naturally down (m)').toBeLessThan(0.5);
       if (captureDir) await page.screenshot({ path: `${captureDir}/mecanique-mobile.png` });
 
-      let prevE = mobileEnergy(falling.rigid).total;
+      let prevE = mobileEnergy(hanging.rigid).total;
       let maxE = prevE;
       let maxEnergyJump = 0;
-      let worstGap = maxAnchorGap(falling.rigid, 0.1);
-      expectHealthy(falling, 'mobile initial swing');
-      expect(prevE, 'mobile initial energy <= E0').toBeLessThanOrEqual(E0 + 0.1);
+      let worstGap = maxAnchorGap(hanging.rigid, 0.1);
+      expectHealthy(hanging, 'mobile initial drape');
+      expect(prevE - PE_REST, 'mobile starts calmly near vertical rest (J)').toBeLessThan(0.5);
 
-      // Sample across 8 seconds of free damped swinging: no unprompted energy spikes, steady dissipation
-      for (const targetT of [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 8.0]) {
+      // Sample across 3 seconds of natural resting drape: no phantom energy spikes, tight joint anchors
+      for (const targetT of [1.2, 2.0, 3.0]) {
         await waitSim(targetT);
         const s = await snapshot();
         expectHealthy(s, `mobile t=${targetT}s`);
@@ -372,29 +372,29 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         prevE = e;
       }
       const settledMobile = await snapshot();
-      expectHealthy(settledMobile, 'mobile damped');
+      expectHealthy(settledMobile, 'mobile settled');
       expect(settledMobile.syncSynced, 'mobile readback sync active').toBeGreaterThan(0);
       expect(settledMobile.study).toBe('mobile');
       expect(settledMobile.stats).toMatchObject({ rigidBodyCount: 6, jointCount: 6 });
       expect(settledMobile.modes.length).toBe(2);
-      expect(worstGap, 'revolute anchor gap across 8 s swing (m)').toBeLessThan(5e-3);
-      expect(maxE, 'mobile peak energy never exceeds release energy').toBeLessThanOrEqual(E0 + 0.1);
+      expect(worstGap, 'revolute anchor gap while hanging (m)').toBeLessThan(5e-3);
+      expect(maxE, 'mobile energy stays near rest').toBeLessThanOrEqual(PE_REST + 0.5);
       expect(maxEnergyJump, 'mobile has no unprompted energy spikes (J)').toBeLessThan(0.15);
-      // Excess energy above vertical rest must damp down substantially (no perpetual swing / auto-kick)
-      const excessInit = E0 - PE_REST;
-      const excessAfter = mobileEnergy(settledMobile.rigid).total - PE_REST;
-      expect(excessAfter / excessInit, 'mobile excess energy decays by >= 65% over 8 s').toBeLessThan(0.35);
 
-      // Explicit Impulse button/hook cleanly adds energy while staying well below E0
+      // Explicit Impulse button/hook cleanly adds energy, then damps naturally without spikes
       const eBeforeImpulse = mobileEnergy(settledMobile.rigid).total;
       await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.impulse());
-      await waitSim(settledMobile.simTime + 0.6);
+      await waitSim(settledMobile.simTime + 0.5);
       const afterImpulse = await snapshot();
       expectHealthy(afterImpulse, 'mobile after impulse');
       const eAfterImpulse = mobileEnergy(afterImpulse.rigid).total;
       expect(eAfterImpulse - eBeforeImpulse, 'explicit Impulse adds mechanical energy (J)').toBeGreaterThan(0.3);
       expect(eAfterImpulse, 'energy after Impulse stays below release energy').toBeLessThan(E0);
       expect(maxAnchorGap(afterImpulse.rigid, 0.1), 'revolute anchor gap after impulse (m)').toBeLessThan(5e-3);
+      await waitSim(afterImpulse.simTime + 2.5);
+      const dampedAfterImpulse = await snapshot();
+      expectHealthy(dampedAfterImpulse, 'mobile damped after impulse');
+      expect(mobileEnergy(dampedAfterImpulse.rigid).total, 'impulse swing damps down').toBeLessThan(eAfterImpulse);
 
       // Interactive pointer grab on the chain: lift the free end sideways/up, verify clean hold, then release to drop
       const beforeGrab = await snapshot();

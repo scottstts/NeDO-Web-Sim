@@ -13,6 +13,7 @@ import {
   createClothGrid,
   type ClothBody,
   type GrabHandle,
+  type QuatTuple,
   type RigidBody,
   type Vec3Tuple,
 } from '../../src/index.ts';
@@ -42,6 +43,8 @@ const HINGE_LIMIT = 1.75;
 const BODY_HALF_X = 0.064; // bar body between the two hinge collars
 const BEAM_Y = 1.75;
 const IMPULSE_BUDGET = 6; // J, upper bound on the work one impulse can do (see `preStep`)
+/** Initial link orientation: −90° around +Z so local +X hangs straight down (−Y) without a drop. */
+const HANG_QUAT: QuatTuple = [0, 0, -Math.SQRT1_2, Math.SQRT1_2];
 /** Portal posts stand outside the chain's 1.2 m reach (plus finial). */
 const POST_X = 1.42;
 /** Pointer-hold tether centroid: 2 mm outside the link's +Y collision box plus contact barrier. */
@@ -159,12 +162,13 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
 
   world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6, label: 'bench' });
 
-  // ── six-link alternating-axis revolute chain, released from horizontal ────
+  // ── six-link alternating-axis revolute chain, hanging naturally down ──────
   const links: RigidBody[] = [];
   const linkVisuals: THREE.Group[] = [];
   for (let i = 0; i < LINKS; i++) {
     const link = world.addRigidBody({
-      position: [HX + 2 * HX * i, ROOT_Y, 0],
+      position: [0, ROOT_Y - (2 * i + 1) * HX, 0],
+      rotation: HANG_QUAT,
       density: 1000,
       angularDamping: 0.16,
       shapes: [{ type: 'box', halfExtents: [HX, HY, HY] }],
@@ -194,18 +198,32 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   buildMount(mount);
   kit.addStatic(mount.build(slots, 'mount'));
 
-  // ── silk pennants: top row clamped to the link, everything else free ──────
+  // ── silk pennants: top row clamped to the hanging link, naturally draping down ──
+  // Under HANG_QUAT (−90° around Z), local (lx, ly, lz) maps to world (ly, −lx, lz).
+  // Rotating the flat cloth grid by HANG_QUAT aligns row 0 exactly with the vertical clamp rod at
+  // x = CLAMP_Y (−0.031 m) with zero initial stretch so the silk drapes smoothly down under gravity.
   const clothMeshes: { body: ClothBody; triangles: Uint32Array }[] = [];
   RIBBON_LINKS.forEach((li, k) => {
-    const cx = HX + 2 * HX * li;
+    const linkY = ROOT_Y - (2 * li + 1) * HX;
     const grid = createClothGrid({
       width: RIBBON_W,
       height: RIBBON_H,
       segmentsX: RIBBON_SX,
       segmentsY: RIBBON_SY,
-      center: [cx, ROOT_Y + CLAMP_Y - RIBBON_H / 2, 0],
+      center: [0, 0, 0],
       orientation: 'xy',
     });
+    // Map local cloth (u along clamp, v downward from clamp) into HANG_QUAT world coordinates:
+    // row 0 has gridY = +RIBBON_H / 2 → sits at x = CLAMP_Y, y = linkY - gridX
+    for (let vi = 0; vi < grid.vertexCount; vi++) {
+      const gx = grid.positions[vi * 3];
+      const gy = grid.positions[vi * 3 + 1];
+      const gz = grid.positions[vi * 3 + 2];
+      const distFromClamp = RIBBON_H / 2 - gy; // 0 at clamped row 0 → RIBBON_H at free hem
+      grid.positions[vi * 3] = CLAMP_Y - distFromClamp;
+      grid.positions[vi * 3 + 1] = linkY - gx;
+      grid.positions[vi * 3 + 2] = gz;
+    }
     const cloth = world.addCloth({
       positions: grid.positions,
       triangles: grid.triangles,
@@ -296,12 +314,13 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   const tetherRest = new Float32Array(LINKS * 3 * 3);
   const tetherTris = new Uint32Array(LINKS * 3);
   for (let i = 0; i < LINKS; i++) {
-    const cx = HX + 2 * HX * i;
+    const linkY = ROOT_Y - (2 * i + 1) * HX;
     for (let c = 0; c < 3; c++) {
       const vi = i * 3 + c;
       tetherTris[vi] = vi;
-      tetherRest[vi * 3] = cx + holdOffsets[c][0];
-      tetherRest[vi * 3 + 1] = ROOT_Y + holdOffsets[c][1];
+      // Under HANG_QUAT (−90° around Z), local (lx, ly, lz) maps to world (ly, −lx, lz)
+      tetherRest[vi * 3] = holdOffsets[c][1];
+      tetherRest[vi * 3 + 1] = linkY - holdOffsets[c][0];
       tetherRest[vi * 3 + 2] = holdOffsets[c][2];
     }
   }
@@ -403,7 +422,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
   return {
     id: 'mobile',
     world,
-    view: { position: [1.0, 0.95, 3.85], target: [0.14, 0.82, 0], minDistance: 1.6, maxDistance: 7 },
+    view: { position: [0.95, 0.92, 3.85], target: [0, 0.82, 0], minDistance: 1.6, maxDistance: 7 },
     rigidBindings: kit.rigidBindings,
     softVisuals: kit.softVisuals,
     clothMeshes,
