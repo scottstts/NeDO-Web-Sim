@@ -14,14 +14,14 @@ A reusable, production-quality, web-native deformable, rigid-body, and articulat
   - Newton-derived separating-plane **Displacement-Aware Truncation (DAT)** with GPU-resident conditional `dispatchWorkgroupsIndirect` spatial-hash refresh and single-compute-pass multi-substep execution (zero CPU-GPU stalls in the inner loop)
   - Static & kinematic analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`) and **GPU Flat-BVH Triangle Mesh (`trimesh`)** colliders
   - Enhanced interactive constraints: single-vertex, spatial-radius patch, or barycentric-weighted `grab()` with `maxForce` cap and velocity `damping`, bulk `setExternalForces()` / `setVertexForces()`, garment edge stitches (`addStitch()`), per-body heterogeneous `solverGroup` normalization, pinned/kinematic vertices, and optional automatic `sleeping` / `wake()`
-  - Asynchronous parallel shader pipeline compilation with per-`GPUDevice` caching (`warmPipelines()`), fused propose/DAT-init/commit kernels, 4-vertex vectorized (`vec4<f32>`) GNN compute kernels with universal **FP32** baseline and optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
+  - Asynchronous parallel shader pipeline compilation with per-`GPUDevice` caching (`warmPipelines()`), fused propose/DAT-init/commit and single-workgroup reduction kernels, and vectorized GNN compute kernels (`vec4<f32>` / `vec4<f16>`) across both deformable (`NeDO`) and rigid (`NeDORigid`) solvers — universal **FP32** baseline plus optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
   - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding` with `'recompute'` or zero-atomic O(V) `'cofactor'` normals), surface attachment sockets (`createTetSurfaceSocket` / `createClothSurfaceSocket` / `sampleSurfaceSocket`), compact GPU body telemetry (`world.readTelemetry()`), and per-body async readback streams (`body.createReadbackStream()`)
   - **Articulated Rigid Bodies & Two-Way Rigid–Deformable Coupling (`NeDORigid`)**: opt-in via `createWorld({ rigid: true | RigidOptions })` (lazy-loaded `.nedw` v2 checkpoint):
     - Compound `sphere`, `box`, and `capsule` rigid bodies with automatic parallel-axis mass/COM/inertia calculation, exponential `angularDamping`, `RigidBody.reset()`, and 16-bit `collisionGroup` / `collisionMask` pair filtering
     - Plain-penalty articulation joints (`fixed`, `ball`, `revolute`, `prismatic`, `distance`) with PD drives, angle/distance limits, live `setTargetPosition()` / `setTargetVelocity()`, and `collideConnected` control
     - Full GPU dynamic **rigid–rigid contact manifolds** across all 6 primitive pairs (including SAT + Sutherland–Hodgman 4-point box–box clipping and piecewise-quadratic capsule–box) plus dynamic rigid bodies against static/kinematic analytic `plane`, `sphere`, `capsule`, `box`, and `cylinder` colliders, with indirect GPU dispatch and automatic `2×` overflow buffer growth
     - Two-way rigid ↔ cloth/soft-body contact coupling + DAT anti-tunneling truncation + two-way particle–rigid-body `addAttachment()` springs, all inside a single shared `GPUComputePassEncoder`
-- **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 params, plus lazy-loaded `nedo-rigid-pr8`, 455,048 params — Apache-2.0) in compact binary `.nedw` v1/v2 format with CRC32 verification.
+- **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 params; lazy-loaded `nedo-rigid-pr8`, 455,048 params; optional local-frame `nedo-deformable-local-pr8`, 113,380 params — all Apache-2.0) in compact binary `.nedw` v1/v2 FP32 & FP16 formats with CRC32 verification.
 
 ---
 
@@ -40,7 +40,7 @@ npm install nedo-web-sim
 | `nedo-web-sim` | Core `World`, `createWorld`, `probeCapabilities`, material presets, procedural mesh builders, validation/welding/embedding utilities | None |
 | `nedo-web-sim/three` | `createThreeBinding`, `createThreeRigidBinding`, `getWebGPUDevice`, `createGeometryFromCloth`, `createGeometryFromTetMesh` | `three` (optional peer) |
 | `nedo-web-sim/webgl` | `AsyncReadbackBridge`, `createWebGLReadbackBridge` (triple-buffered non-blocking `MAP_READ` ring for raw WebGL / Canvas) | None |
-| `nedo-web-sim/weights` | `loadDefaultWeights('fp32' \| 'f16')`, `loadRigidWeights('fp32' \| 'fp16')`, and bundled `.nedw` URLs | None |
+| `nedo-web-sim/weights` | `loadDefaultWeights('fp32' \| 'fp16')`, `loadRigidWeights('fp32' \| 'fp16')`, `loadLocalDeformableWeights('fp32' \| 'fp16')`, and bundled `.nedw` URLs | None |
 | `nedo-web-sim/testing` | CPU reference solver, GNN forward reference, triangle-triangle intersection & inverted-tet diagnostics | None |
 
 ---
@@ -103,10 +103,11 @@ renderer.setAnimationLoop((now) => {
 });
 ```
 
-#### Production Best Practices (Used in [Atelier Nocturne](examples/atelier/main.ts) & [Gelée](examples/gelee/main.ts))
+#### Production Best Practices (Used in [Atelier Nocturne](examples/atelier/main.ts), [Gelée](examples/gelee/main.ts) & [Mécanique](examples/mecanique/main.ts))
 - **Compact convex soft bodies**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and enable opt-in `sleeping` so settled scenes use 0% GPU compute until disturbed.
 - **High-res embedded visual skins**: bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (default `normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `normalMode: 'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts).
 - **Kinematic colliders vs. stationary scenes**: call `world.advance(dt)` / `world.step(n)` when colliders are stationary (1 GPU compute pass for all `n` substeps); when moving colliders every substep, pose colliders and call `world.step(1)` per substep so the GPU pipelines substep `s` while the CPU poses substep `s+1`.
+- **Rigid & coupled scenes**: use `precision: 'auto'` (activates `shader-f16` `vec4<f16>` kernels + FP16 weights for both `NeDO` and `NeDORigid` when supported), pre-warm `world.warmPipelines(['rigid', ...])`, and keep `contact: { selfContact: true }` enabled on attached cloth so swinging fabrics do not self-intersect.
 - **Interactive controls & picking**: use bulk `body.setExternalForces(buf)` for wind/field forces, a single damped force-capped patch `body.grab(vertex, target, { stiffness, radius, maxForce, damping })` for pointer drags, `body.createReadbackStream()` for non-blocking pick snapshots, and `world.readTelemetry()` for compact 80-byte/body gameplay state.
 
 ### 2. Three.js `WebGLRenderer` (Headless WebGPU + Async Ring Bridge)
@@ -188,32 +189,117 @@ device.queue.submit([encoder.finish()]);
 
 ### 4. Rigid Bodies, Articulations & Two-Way Coupling (`NeDORigid`)
 
-Pass `rigid: true` (or a `RigidOptions` object) to `createWorld()` to enable rigid bodies, joints, rigid–rigid contacts, and two-way rigid–deformable coupling:
+Pass `rigid: true` (or a `RigidOptions` object) to `createWorld()` to lazy-load `NeDORigid` alongside the deformable solver. Both solvers share a single `GPUComputePassEncoder` per frame, and `precision: 'auto'` automatically selects `shader-f16` `vec4<f16>` kernels and bundled FP16 weights for both when the adapter supports it:
 
 ```ts
 import * as THREE from 'three';
-import { createWorld } from 'nedo-web-sim';
-import { createThreeRigidBinding } from 'nedo-web-sim/three';
+import { WebGPURenderer } from 'three/webgpu';
+import { createWorld, createClothGrid, ClothPresets } from 'nedo-web-sim';
+import {
+  createThreeBinding,
+  createThreeRigidBinding,
+  createGeometryFromCloth,
+  getWebGPUDevice,
+} from 'nedo-web-sim/three';
+
+const renderer = new WebGPURenderer({ antialias: true });
+await renderer.init();
 
 const world = await createWorld({
+  device: getWebGPUDevice(renderer),
   fixedDt: 1 / 240,
-  rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0 },
+  solverIterations: 6, // deformable NeDO iterations/substep
+  precision: 'auto',   // uses shader-f16 vec4<f16> kernels for BOTH deformable & NeDORigid when supported
+  rigid: {
+    iterations: 10,    // NeDORigid iterations/substep (default: 10)
+    contactStiffness: 2e4,
+    contactDamping: 2.0,
+  },
 });
+await world.warmPipelines(['rigid', 'cloth', 'selfContact', 'skinning']);
 world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
 
-// Stack 5 dynamic boxes with full GPU rigid-rigid box-box manifolds
-const boxes = Array.from({ length: 5 }, (_, i) =>
-  world.addRigidBody({
-    position: [i % 2 === 0 ? 0.015 : -0.015, 0.14 + i * 0.288, 0],
-    density: 400,
-    shapes: [{ type: 'box', halfExtents: [0.22, 0.14, 0.22], friction: 0.7 }],
-  }),
-);
-const bindings = boxes.map((rb, i) => createThreeRigidBinding(rb, boxMeshes[i]));
+// 1. Dynamic rigid pendulum arm hung from the world via a PD-driven revolute joint
+const arm = world.addRigidBody({
+  position: [0, 1.0, 0],
+  density: 600,
+  angularDamping: 0.05,
+  shapes: [{ type: 'box', halfExtents: [0.04, 0.25, 0.04], friction: 0.6 }],
+});
+const hinge = world.addJoint({
+  type: 'revolute',
+  parent: null,              // anchor directly to the static world frame
+  child: arm,
+  parentAnchor: [0, 1.25, 0],
+  childAnchor: [0, 0.25, 0],
+  axis: [0, 0, 1],
+  limitLower: -1.2,
+  limitUpper: 1.2,
+  driveStiffness: 18,
+  driveDamping: 2.5,
+});
 
-// Synchronous zero-alloc sync in render loop (works on both WebGPURenderer & WebGLRenderer)
-world.advance(dt);
-for (const b of bindings) b.update();
+// 2. Two-way coupled silk pennant attached to the swinging rigid arm
+const clothData = createClothGrid({ width: 0.36, height: 0.26, segmentsX: 14, segmentsY: 10, center: [0.18, 0.88, 0] });
+const pennant = world.addCloth({
+  positions: clothData.positions,
+  triangles: clothData.triangles,
+  material: { ...ClothPresets.silk, strainDamping: 0.001 },
+});
+// Attach left edge vertices to the rigid arm (two-way force & torque transfer)
+for (let row = 0; row <= 10; row++) {
+  world.addAttachment({ body: arm, deformable: pennant, vertexIndex: row * 15, stiffness: 8e3, damping: 2.0 });
+}
+
+const armBinding = createThreeRigidBinding(arm, armMesh);
+const clothMesh = new THREE.Mesh(
+  createGeometryFromCloth(clothData.positions, clothData.triangles, clothData.uvs),
+  new THREE.MeshStandardMaterial({ color: 0xe11d48, side: THREE.DoubleSide }),
+);
+scene.add(clothMesh);
+const clothBinding = createThreeBinding({ renderer, world, body: pennant, mesh: clothMesh });
+
+// Render loop: live joint target updates (no topology rebuild) + synchronous zero-alloc bindings
+let prev = performance.now();
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  hinge.setTargetPosition(0.55 * Math.sin(now * 0.002));
+  if (world.advance(dt) > 0) {
+    armBinding.update();   // synchronous, zero-alloc (works on both WebGPURenderer & WebGLRenderer)
+    clothBinding.update(); // direct GPU-to-GPU copy on WebGPURenderer
+  }
+  renderer.render(scene, camera);
+});
+```
+
+### 5. Selecting Model Weights & Precision
+
+Deformable (`NeDO`) and rigid (`NeDORigid`) simulation use separate pretrained `.nedw` checkpoints, both selectable independently via `createWorld()` and `nedo-web-sim/weights`:
+
+```ts
+import { createWorld } from 'nedo-web-sim';
+import {
+  DEFAULT_WEIGHTS_FP16_URL,
+  LOCAL_DEFORMABLE_WEIGHTS_FP16_URL,
+  RIGID_WEIGHTS_FP16_URL,
+} from 'nedo-web-sim/weights';
+
+// Default behavior:
+// - `weights` omits -> bundled `nedo-2026-12-05` (113,574 params, 444 KiB FP32 / 222 KiB FP16)
+// - `rigid` omits   -> zero rigid weights downloaded
+// - `rigid: true`   -> lazy-loads `nedo-rigid-pr8` (455,048 params, 1.74 MiB FP32 / 889 KiB FP16)
+// - `precision`     -> `'fp32'` (default), `'f16'`, or `'auto'` (applies to BOTH solvers + bundled downloads)
+const world = await createWorld({
+  precision: 'auto',
+  // Optional: swap the deformable checkpoint (e.g. PR #8 local-frame model or your own .nedw URL/ArrayBuffer)
+  weights: LOCAL_DEFORMABLE_WEIGHTS_FP16_URL, // or DEFAULT_WEIGHTS_FP16_URL
+  rigid: {
+    // Optional: override the rigid checkpoint (must be a `.nedw` v2 checkpoint with modelKind === 'rigid')
+    weights: RIGID_WEIGHTS_FP16_URL,
+    iterations: 10,
+  },
+});
 ```
 
 ---
@@ -226,10 +312,10 @@ All API quantities use **SI units** in a **right-handed Cartesian** frame: meter
 
 | Preset | `density` (kg/m²) | `triKe` (N/m) | `triKa` (N/m) | `edgeKe` (N·m) | `friction` | `dampingRate` (1/s) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ClothPresets.silk` | `0.12` | `8.0` | `16.0` | `2e-4` | `0.35` | `0.2` |
-| `ClothPresets.cotton` | `0.20` | `10.0` | `20.0` | `1e-3` | `0.60` | `0.2` |
-| `ClothPresets.denim` | `0.40` | `25.0` | `50.0` | `3e-3` | `0.75` | `0.4` |
-| `ClothPresets.canvas` | `0.50` | `40.0` | `80.0` | `5e-3` | `0.70` | `0.5` |
+| `ClothPresets.silk` | `0.12` | `8.0` | `16.0` | `1e-4` | `0.35` | `0.2` |
+| `ClothPresets.cotton` | `0.20` | `10.0` | `20.0` | `3e-4` | `0.60` | `0.2` |
+| `ClothPresets.denim` | `0.40` | `25.0` | `50.0` | `1.5e-3` | `0.75` | `0.4` |
+| `ClothPresets.canvas` | `0.50` | `40.0` | `80.0` | `3e-3` | `0.70` | `0.5` |
 
 ### Soft-Body Presets (`SoftBodyPresets`)
 
@@ -263,37 +349,37 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.743 ms** | **114.7 FPS** | **1.91×** | 0 |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.487 ms** | **134.5 FPS** | **2.24×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.488 ms** | **134.4 FPS** | **2.24×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.218 ms** | **164.2 FPS** | **2.74×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.155 ms** | **173.2 FPS** | **2.89×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.968 ms** | **206.5 FPS** | **3.44×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,484 / 81,135 | **2.695 ms** | **74.2 FPS** | **1.24×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,908 / 82,490 | **2.472 ms** | **80.9 FPS** | **1.35×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **7.183 ms** | **27.8 FPS** | **0.46×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **5.153 ms** | **38.8 FPS** | **0.65×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 436 / 1,583 | **1.612 ms** | **124.1 FPS** | **2.07×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 423 / 1,542 | **1.380 ms** | **144.9 FPS** | **2.42×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 429 / 1,566 | **1.373 ms** | **145.6 FPS** | **2.43×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 434 / 1,586 | **1.130 ms** | **177.0 FPS** | **2.95×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.107 ms** | **180.7 FPS** | **3.01×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.852 ms** | **234.8 FPS** | **3.91×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 27,287 / 83,827 | **2.768 ms** | **72.2 FPS** | **1.20×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,848 / 82,407 | **2.128 ms** | **94.0 FPS** | **1.57×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 138,760 / 316,178 | **7.452 ms** | **26.8 FPS** | **0.45×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 138,760 / 316,178 | **5.533 ms** | **36.1 FPS** | **0.60×** | 0 |
 
 ### NeDORigid, Articulation & Coupled Rigid–Soft Benchmarks (`npm run bench`, Apple M5 / Chrome 158 WebGPU, FP32)
 
 | Workload | Rigid Bodies / Joints | Soft Verts | Timestep | Iterations | Active Rigid Contacts | ms / substep | Effective 60 Hz FPS | Real-Time Factor | Inverted Tets / Overflow |
 | --- | --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **2.706 ms** | **92.4 FPS** (4 substeps/frame) | **1.54×** | 0 / 0 |
-| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **2.881 ms** | **86.8 FPS** (4 substeps/frame) | **1.45×** | 0 / 0 |
-| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 64 | **3.282 ms** | **76.2 FPS** (4 substeps/frame) | **1.27×** | 0 / 0 |
-| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **4.538 ms** | **44.1 FPS** (5 substeps/frame) | **0.73×** | 0 / 0 |
+| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **0.942 ms** | **265.5 FPS** (4 substeps/frame) | **4.42×** | 0 / 0 |
+| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **0.987 ms** | **253.4 FPS** (4 substeps/frame) | **4.22×** | 0 / 0 |
+| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 65 | **1.031 ms** | **242.5 FPS** (4 substeps/frame) | **4.04×** | 0 / 0 |
+| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **2.342 ms** | **85.4 FPS** (5 substeps/frame) | **1.42×** | 0 / 0 |
 
 ### Full Rendered Showcase Benchmarks (`npm run bench`, Three.js `WebGPURenderer` @ 1280×800)
 
 | Showcase | Sim Mesh | Visual Mesh / Bindings | Precision | Rendered Frame (p50 / p95) | Physics ms / substep | Effective 60 Hz Physics FPS | Real-Time Factor | Inverted Tets |
 | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 1,358 v / 2,624 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.7 ms** (60 Hz vsync) | **1.607 ms** | **124.5 FPS** | **2.07×** | 0 |
-| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 16.7 ms** (60 Hz vsync) | **1.482 ms** | **135.0 FPS** | **2.25×** | 0 |
+| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.8 ms** (60.3 FPS) | **1.692 ms** | **118.2 FPS** | **1.97×** | 0 |
+| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 16.7 ms** (60.1 FPS) | **1.593 ms** | **125.5 FPS** | **2.09×** | 0 |
 
-- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`12.1 ms`** cold core compilation (`+12.6 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.5 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
-- **72,361-Vertex Barycentric GPU Skinning**: **`0.200 ms/frame`** with `normalMode: 'recompute'` vs. **`0.052 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.8× faster**).
-- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.80 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
-- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`31.82 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
+- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`11.2 ms`** cold core compilation (`+3.0 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
+- **72,361-Vertex Barycentric GPU Skinning**: **`0.155 ms/frame`** with `normalMode: 'recompute'` vs. **`0.052 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.0× faster**).
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `8.93 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`28.62 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 
@@ -329,12 +415,14 @@ npm run bench
 npm run verify:pkg
 ```
 
-### Reproducing `.nedw` Weights from Upstream Checkpoint
+### Reproducing `.nedw` Weights from Upstream Checkpoints
 
-The bundled weights (`assets/weights/nedo-2026-12-05.{fp32,fp16}.nedw`) are deterministically converted from upstream `zhojyu/nedo` checkpoint `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`) using our dependency-free stdlib Python converter:
+The bundled deformable weights (`assets/weights/nedo-2026-12-05.{fp32,fp16}.nedw`) are deterministically converted from upstream `zhojyu/nedo` checkpoint `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`) using our dependency-free stdlib Python converter, and the Newton Neural PR #8 rigid / local-deformable checkpoints (`nedo-rigid-pr8.{fp32,fp16}.nedw`, `nedo-deformable-local-pr8.{fp32,fp16}.nedw`) are converted via `scripts/convert-newton-checkpoint.py`:
 
 ```bash
 python3 scripts/convert-checkpoint.py /path/to/2026-12-05.pt --out-dir assets/weights
+python3 scripts/convert-newton-checkpoint.py convert rigid /path/to/nedo_rigid.pt --out-dir assets/weights
+python3 scripts/convert-newton-checkpoint.py convert deformable-local /path/to/nedo_deformable.pt --out-dir assets/weights
 ```
 
 ---
