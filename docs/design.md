@@ -605,7 +605,7 @@ nedo-web-sim/
 ├── examples/                           # Three.js WebGPURenderer interactive showcases
 │   ├── atelier/                        # Welded shirt (weld + renderToSim) on a kinematic dress form
 │   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
-│   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, pendulum + silk, weight + cushion
+│   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, grabbable pendulum + silk, weight + cushion
 │   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
 │   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures
@@ -646,7 +646,7 @@ nedo-web-sim/
 - Build 3 independent integration showcases (evolved from the initial bare/WebGPU/WebGL smoke demos, while all three renderer paths remain verified in `tests/browser/`):
   1. `examples/atelier/` (Welded cloth shirt with `renderToSim`, kinematic dress form, wind, interactive grab)
   2. `examples/gelee/` (Graded-stiffness Neo-Hookean tet desserts with barycentric visual skinning, sleeping, PBR transmission)
-  3. `examples/mecanique/` (`NeDORigid` PD-driven gripper + soft ball, revolute pendulum + self-contacting silk pennant, weight on soft cushion + capsule chain)
+  3. `examples/mecanique/` (`NeDORigid` PD-driven gripper + soft ball, grabbable revolute pendulum + self-contacting silk pennants, grabbable weight on soft cushion)
 - Configure npm library build (Vite library mode + `vite-plugin-dts` / `tsc` declarations, strict `package.json` `exports`, optional `three` peer dependency) and verify installation from `npm pack` tarball.
 - **Gate 3A:** All 3 demos run cleanly; dynamic add/remove/reset/dispose + simulated WebGPU `device.lost` recovery tested with zero resource leaks.
 

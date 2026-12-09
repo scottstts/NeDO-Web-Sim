@@ -396,6 +396,29 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       expect(eAfterImpulse, 'energy after Impulse stays below release energy').toBeLessThan(E0);
       expect(maxAnchorGap(afterImpulse.rigid, 0.1), 'revolute anchor gap after impulse (m)').toBeLessThan(5e-3);
 
+      // Interactive pointer grab on the chain: lift the free end sideways/up, verify clean hold, then release to drop
+      const beforeGrab = await snapshot();
+      const chainHold = await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.grabPoint());
+      expect(chainHold).not.toBeNull();
+      await page.mouse.move(chainHold!.x, chainHold!.y);
+      await page.mouse.down();
+      for (let i = 1; i <= 12; i++) {
+        await page.mouse.move(chainHold!.x + i * 18, chainHold!.y - i * 14);
+        await page.waitForTimeout(45);
+      }
+      await page.waitForTimeout(600);
+      const heldChain = await snapshot();
+      expectHealthy(heldChain, 'mobile during pointer grab');
+      expect(await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.grabbing())).toBe(true);
+      expect(heldChain.rigid[5].position[1] - beforeGrab.rigid[5].position[1], 'chain tip lifted by pointer (m)').toBeGreaterThan(0.15);
+      expect(maxAnchorGap(heldChain.rigid, 0.1), 'revolute anchor gap during pointer grab (m)').toBeLessThan(6e-3);
+      await page.mouse.up();
+      await page.waitForTimeout(1000);
+      const droppedChain = await snapshot();
+      expectHealthy(droppedChain, 'mobile after pointer release');
+      expect(await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.grabbing())).toBe(false);
+      expect(maxAnchorGap(droppedChain.rigid, 0.1), 'revolute anchor gap after pointer release (m)').toBeLessThan(5e-3);
+
       // 4c. Cushion: weight sinks into a big soft cushion and can be picked up with the pointer
       await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.setStudy('cushion'));
       await waitReady();

@@ -286,8 +286,8 @@ async function main(): Promise<void> {
     canvas.style.cursor = 'grabbing';
     camera.getWorldDirection(camDir);
     dragPlane.setFromNormalAndCoplanarPoint(camDir, hits[0].point);
-    g.anchor(dragOffset).sub(hits[0].point); // keeps the hold point where it is at the moment of the pick
-    g.begin();
+    g.anchor(dragOffset, hits[0]).sub(hits[0].point); // keeps the hold point where it is at the moment of the pick
+    g.begin(hits[0]);
   }, { capture: true });
   canvas.addEventListener('pointermove', (ev) => {
     const g = study?.grab;
@@ -516,7 +516,7 @@ async function main(): Promise<void> {
       device.queue.submit([enc.finish()]);
     }
 
-    const idle = (now - lastInteraction) / 1000 > 6;
+    const idle = dragPointer < 0 && (now - lastInteraction) / 1000 > 6;
     controls.autoRotate = idle;
     controls.autoRotateSpeed = 0.35 * Math.sin(now * 0.00008);
     controls.update(dt);

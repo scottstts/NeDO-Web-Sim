@@ -106,13 +106,13 @@ export class SoftVisual {
   }
 }
 
-/** A rigid body the pointer can take hold of (see `main.ts` pointer handling). */
+/** A rigid body (or articulated chain) the pointer can take hold of (see `main.ts` pointer handling). */
 export interface StudyGrab {
   /** Visual roots to ray-pick against. */
   readonly targets: readonly THREE.Object3D[];
-  /** World position of the hold point as currently shown. */
-  anchor(out: THREE.Vector3): THREE.Vector3;
-  begin(): void;
+  /** World position of the hold point as currently shown (for the picked hit, or default target when omitted). */
+  anchor(out: THREE.Vector3, hit?: THREE.Intersection): THREE.Vector3;
+  begin(hit?: THREE.Intersection): void;
   /** Desired world position of the hold point; must not allocate. */
   move(target: THREE.Vector3): void;
   end(): void;
