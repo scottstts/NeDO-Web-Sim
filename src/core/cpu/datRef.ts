@@ -518,9 +518,127 @@ function clipVertex(
   if (t < fractions[vid]) fractions[vid] = t;
 }
 
+export interface CpuTetDatGuard {
+  /** Tetrahedra as vertex-index quadruples. */
+  tets: Uint32Array;
+  /** Row-major Dm_inv per tet, 9 floats each (same layout as the GPU tetData rows). */
+  tetDmInv: Float32Array;
+  /** Minimum protected Jacobian ratio J = det(F). */
+  minJacobian: number;
+}
+
+function det3(
+  ax: number, ay: number, az: number,
+  bx: number, by: number, bz: number,
+  cx: number, cy: number, cz: number,
+): number {
+  return ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+}
+
+/**
+ * CPU mirror of `datTruncateTet.wgsl`: exact cubic J(s) = det(F(current + s * disp))
+ * truncation with the same two-threshold hysteresis, Bernstein early-out, and
+ * critical-point monotone bisection. Min-reduces the safe fraction into all four
+ * vertices of each tet, exactly like the GPU atomicMin. Without this the CPU
+ * reference had no tet-inversion truncation at all (only the soft energy barrier),
+ * so CPU and GPU diverged structurally whenever the guard engaged.
+ */
+export function applyTetDatTruncationCpu(
+  fractions: Float32Array,
+  current: Float32Array,
+  disp: Float32Array,
+  guard: CpuTetDatGuard,
+  gamma: number,
+): void {
+  const { tets, tetDmInv, minJacobian: jMin } = guard;
+  const jFloor = Math.max(0.005, jMin * 0.1);
+  const numTets = tets.length / 4;
+  for (let t = 0; t < numTets; t++) {
+    const i0 = tets[t * 4], i1 = tets[t * 4 + 1], i2 = tets[t * 4 + 2], i3 = tets[t * 4 + 3];
+    const x0 = current[i0 * 3], y0 = current[i0 * 3 + 1], z0 = current[i0 * 3 + 2];
+    const a0x = current[i1 * 3] - x0, a0y = current[i1 * 3 + 1] - y0, a0z = current[i1 * 3 + 2] - z0;
+    const b0x = current[i2 * 3] - x0, b0y = current[i2 * 3 + 1] - y0, b0z = current[i2 * 3 + 2] - z0;
+    const c0x = current[i3 * 3] - x0, c0y = current[i3 * 3 + 1] - y0, c0z = current[i3 * 3 + 2] - z0;
+    const d0x = disp[i0 * 3], d0y = disp[i0 * 3 + 1], d0z = disp[i0 * 3 + 2];
+    const dax = disp[i1 * 3] - d0x, day = disp[i1 * 3 + 1] - d0y, daz = disp[i1 * 3 + 2] - d0z;
+    const dbx = disp[i2 * 3] - d0x, dby = disp[i2 * 3 + 1] - d0y, dbz = disp[i2 * 3 + 2] - d0z;
+    const dcx = disp[i3 * 3] - d0x, dcy = disp[i3 * 3 + 1] - d0y, dcz = disp[i3 * 3 + 2] - d0z;
+    if (dax * dax + day * day + daz * daz + dbx * dbx + dby * dby + dbz * dbz + dcx * dcx + dcy * dcy + dcz * dcz < 1e-24) {
+      continue;
+    }
+    const m = t * 9;
+    const invRestDet6 = det3(
+      tetDmInv[m], tetDmInv[m + 1], tetDmInv[m + 2],
+      tetDmInv[m + 3], tetDmInv[m + 4], tetDmInv[m + 5],
+      tetDmInv[m + 6], tetDmInv[m + 7], tetDmInv[m + 8],
+    );
+    if (!(invRestDet6 > 0)) continue;
+
+    const k0 = det3(a0x, a0y, a0z, b0x, b0y, b0z, c0x, c0y, c0z) * invRestDet6;
+    // Already inverted / severely collapsed: let the soft barrier pop it back freely.
+    if (k0 <= jFloor) continue;
+    const k1 = (det3(dax, day, daz, b0x, b0y, b0z, c0x, c0y, c0z)
+      + det3(a0x, a0y, a0z, dbx, dby, dbz, c0x, c0y, c0z)
+      + det3(a0x, a0y, a0z, b0x, b0y, b0z, dcx, dcy, dcz)) * invRestDet6;
+    const k2 = (det3(dax, day, daz, dbx, dby, dbz, c0x, c0y, c0z)
+      + det3(dax, day, daz, b0x, b0y, b0z, dcx, dcy, dcz)
+      + det3(a0x, a0y, a0z, dbx, dby, dbz, dcx, dcy, dcz)) * invRestDet6;
+    const k3 = det3(dax, day, daz, dbx, dby, dbz, dcx, dcy, dcz) * invRestDet6;
+
+    const targetJ = k0 > jMin + 1e-4 ? jMin : jFloor;
+    const bz1 = k0 + k1 / 3;
+    const bz2 = k0 + (2 * k1) / 3 + k2 / 3;
+    const bz3 = k0 + k1 + k2 + k3;
+    if (Math.min(k0, bz1, bz2, bz3) >= targetJ) continue;
+
+    const evalCubic = (s: number): number => ((k3 * s + k2) * s + k1) * s + k0;
+    const pts = [0];
+    const qa = 3 * k3, qb = 2 * k2, qc = k1;
+    let rA = -1, rB = -1;
+    if (Math.abs(qa) > 1e-12) {
+      const disc = qb * qb - 4 * qa * qc;
+      if (disc >= 0) {
+        const sq = Math.sqrt(disc);
+        const inv2a = 0.5 / qa;
+        const t1 = (-qb - sq) * inv2a;
+        const t2 = (-qb + sq) * inv2a;
+        rA = Math.min(t1, t2);
+        rB = Math.max(t1, t2);
+      }
+    } else if (Math.abs(qb) > 1e-12) {
+      rA = -qc / qb;
+    }
+    if (rA > 1e-6 && rA < 1 - 1e-6) pts.push(rA);
+    if (rB > 1e-6 && rB < 1 - 1e-6 && rB > rA + 1e-6) pts.push(rB);
+    pts.push(1);
+
+    let tSafe = 1;
+    for (let sIdx = 0; sIdx + 1 < pts.length; sIdx++) {
+      const u0 = pts[sIdx], u1 = pts[sIdx + 1];
+      if (evalCubic(u1) < targetJ) {
+        let lo = u0, hi = u1;
+        for (let it = 0; it < 12; it++) {
+          const mid = 0.5 * (lo + hi);
+          if (evalCubic(mid) >= targetJ) lo = mid;
+          else hi = mid;
+        }
+        tSafe = Math.max(0, Math.min(1, lo * gamma));
+        break;
+      }
+    }
+    if (tSafe < 1) {
+      if (tSafe < fractions[i0]) fractions[i0] = tSafe;
+      if (tSafe < fractions[i1]) fractions[i1] = tSafe;
+      if (tSafe < fractions[i2]) fractions[i2] = tSafe;
+      if (tSafe < fractions[i3]) fractions[i3] = tSafe;
+    }
+  }
+}
+
 /**
  * Exact VT + EE separating-plane DAT projection + snapshot sphere budget matching upstream
- * `nedo/collision/{dat,separators}.py`.
+ * `nedo/collision/{dat,separators}.py`, plus Tet-DAT inversion truncation mirroring
+ * `datTruncateTet.wgsl` when `tetGuard` is given (GPU parity).
  * Modifies `current` in place and returns whether a contact snapshot refresh is needed.
  */
 export function datProjectCpu(
@@ -533,6 +651,7 @@ export function datProjectCpu(
   gamma: number,
   budgetRadius: number,
   colliderClip?: (vid: number, cx: number, cy: number, cz: number, dx: number, dy: number, dz: number) => number,
+  tetGuard?: CpuTetDatGuard | null,
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -548,6 +667,10 @@ export function datProjectCpu(
       tMin = colliderClip(i, current[o], current[o + 1], current[o + 2], dx, dy, dz);
     }
     fractions[i] = tMin;
+  }
+
+  if (tetGuard && tetGuard.tets.length > 0) {
+    applyTetDatTruncationCpu(fractions, current, disp, tetGuard, gamma);
   }
 
   if (snapshot) {

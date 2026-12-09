@@ -424,7 +424,32 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
       world.step(240); // 0.8s recovery
       const diagEnd = await world.readDiagnostics();
       const endPos = await body.readPositions();
-      const endR = Math.hypot(endPos[outerV * 3], endPos[outerV * 3 + 1] - 0.2, endPos[outerV * 3 + 2]);
+      // Measure recovery relative to the body's own centroid, not the fixed spawn
+      // center: this is a free body in zero gravity, and the learned optimizer does
+      // not exactly conserve linear momentum through the violent dent recovery, so
+      // the recovered sphere drifts as a rigid body (measured 0.041 m by step 240 on
+      // SwiftShader, with min J = 0.9996, i.e. shape fully recovered). A fixed-center
+      // radius conflates that translation with dent depth: it read 0.042 (apparent
+      // stuck dent) on GPU and 0.123 (apparent overshoot) on CPU-ref for the same
+      // fully recovered shape, purely from opposite drift directions.
+      const centroidOf = (p: Float32Array): [number, number, number] => {
+        let cx = 0, cy = 0, cz = 0;
+        const n = p.length / 3;
+        for (let i = 0; i < n; i++) { cx += p[i * 3]; cy += p[i * 3 + 1]; cz += p[i * 3 + 2]; }
+        return [cx / n, cy / n, cz / n];
+      };
+      const restC = centroidOf(sphere.positions);
+      const endC = centroidOf(endPos);
+      const restRelR = Math.hypot(
+        sphere.positions[outerV * 3] - restC[0],
+        sphere.positions[outerV * 3 + 1] - restC[1],
+        sphere.positions[outerV * 3 + 2] - restC[2],
+      );
+      const endRelR = Math.hypot(
+        endPos[outerV * 3] - endC[0],
+        endPos[outerV * 3 + 1] - endC[1],
+        endPos[outerV * 3 + 2] - endC[2],
+      );
 
       world.dispose();
       return {
@@ -433,7 +458,8 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
         endInverted: diagEnd.invertedTetCount,
         nanDetected: diagEnd.nanDetected,
         bestR,
-        endR,
+        restRelR,
+        endRelR,
       };
     });
 
@@ -441,7 +467,9 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
     expect(res.nanDetected).toBe(false);
     expect(res.startInverted).toBeGreaterThan(0);
     expect(res.endInverted).toBe(0);
-    // Vertex must pop back out to > 90% of its rest radius (not stuck dented inward!)
-    expect(res.endR).toBeGreaterThan(res.bestR * 0.9);
+    // Vertex must pop back out to > 90% of its rest radius relative to the body
+    // centroid (not stuck dented inward), without wild overshoot either.
+    expect(res.endRelR).toBeGreaterThan(res.restRelR * 0.9);
+    expect(res.endRelR).toBeLessThan(res.restRelR * 1.1);
   });
 });

@@ -36,6 +36,7 @@ import {
   detectSelfContactPairsCpu,
   evalSelfContactGradientsCpu,
   type CpuContactSnapshot,
+  type CpuTetDatGuard,
 } from './datRef.ts';
 
 export interface CpuAnalyticCollider {
@@ -369,6 +370,13 @@ export function stepCpuReference(
     state.eeExcluded !== undefined &&
     (state.surfFaces.length > 0 || state.surfEdges.length > 0);
   const budgetR = hasSurface && exactRefresh ? 0.5 * datGamma * queryRadius : 0.0;
+  // Tet-DAT inversion truncation, mirroring the GPU datTruncateTet pass (predict + every
+  // solver iteration, only when DAT is enabled). Previously CPU had no counterpart, so the
+  // guard changed GPU trajectories with no CPU equivalent.
+  const tetGuard: CpuTetDatGuard | null =
+    cfg.tetInversionGuard && state.tets.length > 0
+      ? { tets: state.tets, tetDmInv: state.tetDmInv, minJacobian: cfg.tetMinJacobian ?? 0.05 }
+      : null;
 
   const refreshSnapshot = (refPositions: Float32Array): void => {
     if (!hasSurface) return;
@@ -472,6 +480,7 @@ export function stepCpuReference(
         datGamma,
         budgetR,
         colliderClip,
+        tetGuard,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
@@ -696,6 +705,7 @@ export function stepCpuReference(
         datGamma,
         budgetR,
         colliderClip,
+        tetGuard,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
