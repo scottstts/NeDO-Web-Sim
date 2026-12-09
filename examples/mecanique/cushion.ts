@@ -21,9 +21,9 @@ import { StudyKit, createStudyWorld, type Study, type StudyContext, type StudyGr
 // ── datums (metres) ────────────────────────────────────────────────────────────
 const PAD_SIZE: Vec3Tuple = [0.44, 0.12, 0.44];
 const PAD_CENTER: Vec3Tuple = [0, 0.064, 0];
-const PAD_CELLS = [8, 3, 8] as const;
+const PAD_CELLS = [16, 4, 16] as const;
 const PAD_CORNER_R = 0.045;
-const SKIN_INFLATE = 0.002; // closes the contact-barrier stand-off (see grasp.ts)
+const SKIN_INFLATE = 0.003; // closes the 5 mm contact-barrier stand-off (see grasp.ts)
 const PIPING_Y = -0.014; // piping line, relative to the cushion centre
 const WEIGHT_HALF: Vec3Tuple = [0.05, 0.04, 0.05];
 const WEIGHT_MASS = 1.2; // kg
@@ -33,15 +33,15 @@ const WEIGHT_DRAW = 0.3; // how far the block draws in from shoulder to crown
 const KNOB_Y = 0.075;
 /** Half-extent of the play area: invisible planes keep the weight and cushion on the bench. */
 const BOUNDS = 0.52;
-const CARRY_MIN_Y = 0.1;
+const CARRY_MIN_Y = 0.135;
 const CARRY_MAX_Y = 0.75;
 
 /** Measured: a 1.2 kg weight sinks ~2 cm into this foam and stays put; 0 inverted tets under misuse. */
 const PAD_PHYSICS: SoftBodyMaterial = {
   density: 300,
-  youngModulus: 8e3,
+  youngModulus: 6.5e3,
   poissonRatio: 0.3,
-  friction: 0.7,
+  friction: 0.55,
   lameShift: false,
   strainDamping: 0.003,
 };
@@ -136,7 +136,7 @@ function pipingGeometry(): THREE.BufferGeometry {
 export async function buildCushion(ctx: StudyContext): Promise<Study> {
   const world = await createStudyWorld(ctx, {
     fixedDt: 1 / 300,
-    bodyContactRadius: 0.004,
+    bodyContactRadius: 0.005,
     bodyContactStiffness: 1e4,
     rigidContactStiffness: 2e4,
   });
@@ -150,7 +150,7 @@ export async function buildCushion(ctx: StudyContext): Promise<Study> {
     world.addCollider({ type: 'plane', normal: [nx, 0, nz], offset: -BOUNDS, friction: 0.3, label: 'bound' });
   }
 
-  // ── cushion: 8×3×8 tet cage under a pillowed, piped cover ─────────────────
+  // ── cushion: 16×4×16 tet cage under a pillowed, piped cover ───────────────
   const cage = createTetBox({ size: PAD_SIZE, cells: PAD_CELLS, center: PAD_CENTER });
   const pad = kit.addSoftSkin({
     cage,
@@ -165,7 +165,8 @@ export async function buildCushion(ctx: StudyContext): Promise<Study> {
   const weight = world.addRigidBody({
     position: WEIGHT_START,
     mass: WEIGHT_MASS,
-    shapes: [{ type: 'box', halfExtents: WEIGHT_HALF, friction: 0.6 }],
+    angularDamping: 0.25,
+    shapes: [{ type: 'box', halfExtents: WEIGHT_HALF, friction: 0.22 }],
     label: 'proof-weight',
   });
   const wa = new Assembly();

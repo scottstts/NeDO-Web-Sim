@@ -174,9 +174,9 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         rigidStats: () => { rigidBodyCount: number; jointCount: number };
         diagnostics: () => Promise<{ invertedTetCount: number; nanDetected: boolean; contactOverflowCount: number }>;
         bindingModes: () => string[];
-        bodyTelemetry: () => Promise<Array<{ centerOfMass: Vec3 }>>;
+        bodyTelemetry: () => Promise<Array<{ centerOfMass: Vec3; aabbMax: Vec3 }>>;
         rigidStates: () => Promise<Array<{ label?: string; position: Vec3; rotation: Quat; linearVelocity: Vec3; angularVelocity: Vec3 }>>;
-        telemetry: () => { fps: number; realTimeFactor: number; substepCap: number };
+        telemetry: () => { fps: number; realTimeFactor: number; substepCap: number; tetCount?: number };
         syncStats: () => { synced: number; sumAbsGap: number; delay: number };
         gpuErrors: string[];
         nanResets: () => number;
@@ -210,26 +210,29 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
           const diag = await m.diagnostics();
           const sync = m.syncStats();
           const c = document.querySelector('canvas') as HTMLCanvasElement | null;
-          return {
-            hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
-            study: m.study,
-            simTime: m.simTime(),
-            stats: m.rigidStats(),
-            modes: m.bindingModes(),
-            nanDetected: diag.nanDetected,
-            invertedTetCount: diag.invertedTetCount,
-            contactOverflowCount: diag.contactOverflowCount,
-            gpuErrors: m.gpuErrors.slice(),
-            nanResets: m.nanResets(),
-            com: (await m.bodyTelemetry()).map((b) => b.centerOfMass),
-            rigid: await m.rigidStates(),
-            fps: m.telemetry().fps,
-            realTimeFactor: m.telemetry().realTimeFactor,
-            substepCap: m.telemetry().substepCap,
-            syncSynced: sync.synced,
-            meanSyncGapMs: sync.synced > 0 ? (1000 * sync.sumAbsGap) / sync.synced : 0,
-            stats_text: document.getElementById('stats')?.textContent ?? '',
-          };
+            const bodyTel = await m.bodyTelemetry();
+            return {
+              hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
+              study: m.study,
+              simTime: m.simTime(),
+              stats: m.rigidStats(),
+              modes: m.bindingModes(),
+              nanDetected: diag.nanDetected,
+              invertedTetCount: diag.invertedTetCount,
+              contactOverflowCount: diag.contactOverflowCount,
+              gpuErrors: m.gpuErrors.slice(),
+              nanResets: m.nanResets(),
+              com: bodyTel.map((b) => b.centerOfMass),
+              aabbMax: bodyTel.map((b) => b.aabbMax),
+              rigid: await m.rigidStates(),
+              fps: m.telemetry().fps,
+              realTimeFactor: m.telemetry().realTimeFactor,
+              substepCap: m.telemetry().substepCap,
+              tetCount: m.telemetry().tetCount ?? 0,
+              syncSynced: sync.synced,
+              meanSyncGapMs: sync.synced > 0 ? (1000 * sync.sumAbsGap) / sync.synced : 0,
+              stats_text: document.getElementById('stats')?.textContent ?? '',
+            };
         });
       const qRot = (q: Quat, v: Vec3): Vec3 => {
         const tx = 2 * (q[1] * v[2] - q[2] * v[1]);
@@ -396,6 +399,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       expect(cushion.syncSynced, 'cushion readback sync active').toBeGreaterThan(0);
       expect(cushion.study).toBe('cushion');
       expect(cushion.stats).toMatchObject({ rigidBodyCount: 1, jointCount: 0 });
+      expect(cushion.tetCount, 'cushion uses refined tet cage (>= 5000 tets)').toBeGreaterThanOrEqual(5000);
       expect(cushion.modes.length).toBe(2); // cover + piping, both skinned by the cushion's cage
       const weight = cushion.rigid.find((b) => b.label === 'proof-weight')!;
       // resting in the cushion: an undeformed 0.124 m cushion would hold the weight's centre at ~0.168 m
@@ -403,19 +407,30 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       expect(weight.position[1]).toBeGreaterThan(0.11);
       expect(Math.hypot(...weight.angularVelocity), 'weight at rest (rad/s)').toBeLessThan(0.5);
 
-      // pick the weight up by its knob with the pointer, carry it, let go
+      // drag sideways across the cushion (stress-testing tilt/friction) then lift straight up:
+      // the weight must lift cleanly without hooking or dragging the cushion up with it
       const hold = await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.grabPoint());
       expect(hold).not.toBeNull();
       await page.mouse.move(hold!.x, hold!.y + 14); // just under the knob, on the weight's body
       await page.mouse.down();
-      for (let i = 1; i <= 12; i++) {
-        await page.mouse.move(hold!.x, hold!.y + 14 - i * 14);
-        await page.waitForTimeout(40);
+      for (let i = 1; i <= 8; i++) {
+        await page.mouse.move(hold!.x - i * 16, hold!.y + 14 + i * 3);
+        await page.waitForTimeout(45);
       }
-      await page.waitForTimeout(1500);
+      let peakPadMaxY = cushion.aabbMax[0][1];
+      for (let i = 1; i <= 14; i++) {
+        await page.mouse.move(hold!.x - 128, hold!.y + 38 - i * 16);
+        await page.waitForTimeout(50);
+        const mid = await read();
+        peakPadMaxY = Math.max(peakPadMaxY, mid.aabbMax[0][1]);
+      }
+      await page.waitForTimeout(1200);
       const carried = await snapshot();
+      peakPadMaxY = Math.max(peakPadMaxY, carried.aabbMax[0][1]);
+      expectHealthy(carried, 'cushion during pointer lift');
       expect(await page.evaluate(() => (window as unknown as { __mecanique: MecaniqueHook }).__mecanique.grabbing())).toBe(true);
       expect(carried.rigid[0].position[1] - weight.position[1], 'weight lifted by the pointer (m)').toBeGreaterThan(0.08);
+      expect(peakPadMaxY, 'cushion stays down and is not dragged up by the weight (m)').toBeLessThan(0.15);
       await page.mouse.up();
       await page.waitForTimeout(2500);
       const released = await snapshot();
