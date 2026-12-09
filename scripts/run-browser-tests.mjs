@@ -11,6 +11,7 @@ const specs = [
   'tests/browser/webgpu-rigid.spec.ts',
   'tests/browser/webgpu-physics.spec.ts',
   'tests/browser/webgpu-contracts.spec.ts',
+  'tests/browser/webgpu-scaling.spec.ts',
   'tests/browser/webgpu-three.spec.ts',
   'tests/browser/demos.spec.ts',
 ];

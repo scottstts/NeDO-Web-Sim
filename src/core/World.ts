@@ -835,7 +835,6 @@ export class NedoWorld implements World {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0 || this.rigidBodies.length > 0) return false;
     if (
       this.topologyDirty ||
-      this.bodyFlagsDirty ||
       this.extForceDirty ||
       this.materialDirty ||
       this.collidersDirty ||
@@ -1623,6 +1622,22 @@ export class NedoWorld implements World {
         const posBytes = vertCount * 12;
         const velBytes = vertCount * 16;
 
+        // Register direct export consumer so packedPos/packedNormU32 stay live; if this body
+        // previously skipped export (e.g. embedded-only), refresh packed buffers immediately
+        // so an immediate scheduleReadback() before the next step() sees current GPU state.
+        const wasExportActive = world.isBodyRenderExportActive(rec);
+        rec.directRenderRefs++;
+        const nowExportActive = world.isBodyRenderExportActive(rec);
+        if (nowExportActive !== wasExportActive) {
+          rec.flagsDirty = true;
+          world.bodyFlagsDirty = true;
+        }
+        if (!wasExportActive && rec.hasLiveState && world.gpu && world.device && world.gpu.hasTopology) {
+          const enc = world.device.createCommandEncoder({ label: 'nedo-stream-init-export' });
+          world.gpu.encodeRenderExport(enc, true);
+          world.device.queue.submit([enc.finish()]);
+        }
+
         interface StreamSlot {
           posBuf: GPUBuffer;
           velBuf: GPUBuffer | null;
@@ -1783,6 +1798,12 @@ export class NedoWorld implements World {
           dispose() {
             if (streamDisposed) return;
             streamDisposed = true;
+            const prevExport = world.isBodyRenderExportActive(rec);
+            rec.directRenderRefs = Math.max(0, rec.directRenderRefs - 1);
+            if (!rec.disposed && world.isBodyRenderExportActive(rec) !== prevExport) {
+              rec.flagsDirty = true;
+              world.bodyFlagsDirty = true;
+            }
             for (const s of slots) {
               if (!s.busy) {
                 s.posBuf.destroy();

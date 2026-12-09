@@ -204,7 +204,8 @@ To run reliably across Apple Silicon (Metal/Dawn), NVIDIA/AMD/Intel (D3D12/Vulka
   - **F16** (`shader-f16`): `4×12` register-tiled GEMM (`@workgroup_size(8, 16)`, `BM = 64` vertices/workgroup, `BK = 12`, padded `sW[12×25]` `vec4<f16>` staging) for linear projections while keeping all LayerNorm statistics, residuals, GELU/SiLU/tanh activations, pooling, and outputs strictly in FP32.
 - **16-byte aligned `vec4<f32>` simulation buffers** (zero WGSL `vec3` stride bugs, 128-bit coalesced loads):
   - `posMass[N]`: `xyz = x_curr`, `w = mass`
-  - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..15 = groupId`, `bits 16..29 = bodyId`, `bit 30 = selfContactEnabled`, `bit 31 = isSurf`)
+  - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..14 = groupId (up to 16,383 groups)`, `bit 15 = isInactive (sleeping/disabled)`, `bits 16..27 = bodyId (up to 4,095 bodies)`, `bit 28 = skipExport`, `bit 29 = isDisabled`, `bit 30 = selfContactEnabled`, `bit 31 = isSurf`)
+  - **64-vertex aligned, solver-group-contiguous packing**: on WebGPU, every body is aligned to a 64-vertex boundary and bodies are packed contiguously by `solverGroup` (`groupRanges[g] = (startVert, spanVerts)`), keeping 64-thread workgroups warp-uniform in `bodyIdx`, `solverGroup`, and `isInactive` flags with zero cross-body divergence.
   - `velPrev[N]` / `velCurr[N]`: `xyz = velocity`, `w = damping_or_pad`
   - `inertial[N]`: `xyz = x_inertial`, `w = 0`
   - `gradBuf[N]`: `xyz = gradient` (written deterministically for elasticity; `atomic<u32>` overlay for dynamic contacts)
@@ -226,34 +227,41 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 [Host] queue.writeBuffer(frameUniforms, colliderTransforms, pinTargets, forces)
 [GPU CommandEncoder]
   For each substep (1..maxSubsteps):
-    1. predict_step            -> inertial, adaptive target (respecting pins)
+    0. reduce_body_aabbs + cull_body_broadphase (+ apply_broadphase_wake when sleeping)
+       -> tight per-body world AABBs, swept analytic collider culling (up to 30/body + overflow fallback),
+          mask-aware inter-body overlap -> spatial-hash participation & immediate GPU sleep auto-wake
+    1. predict_step            -> inertial, adaptive target (respecting pins & active-mask sleep)
     2. If DAT enabled:
-         cond_detect_contacts  -> indirect dispatch (first step or refresh flag)
+         cond_detect_contacts  -> indirect dispatch (bypassed completely if 0 bodies need spatial hash)
          dat_project_init      -> up to 3 indirect-gated DAT passes on target
     3. For each solver iteration (0..K-1):
-         a. eval_elasticity_elements  (cloth stretch + bend; tet SNH) -> corner grads
-         b. eval_vertex_grad          (inertia + gravity + extForce + analytic colliders
+         a. eval_elasticity_elements  (cloth stretch + bend; tet SNH) -> corner grads (skip inactive)
+         b. eval_vertex_grad          (inertia + gravity + extForce + culled analytic colliders
                                        + gather corner grads) -> gradBuf
          c. eval_springs_and_contacts (stitches/grabs + indirect VT/EE contact & friction)
-         d. nn_reduce                 (mask pinned, per-group peak & sum_sq; single-WG fused for V<=4096, G<=8)
-         e. nn_encode                 (finalize group RMS, 9D features, 9->96->96 + norm1 -> h0, v)
+         d. nn_reduce                 (mask pinned/inactive, per-group peak & sum_sq; 1-WG/group
+                                       `nn_reduce_per_group` for maxGroupSpan<=16384, zero atomics, any numGroups)
+         e. nn_encode                 (finalize group RMS, 9D features, 9->96->96 + norm1 -> h0, v;
+                                       workgroup early-exit for sleeping/disabled bodies)
          f. nn_graph_update           (CSR neighbor mean, proj + norm2 + 96->384->96 GELU
-                                       + out_norm, direction head, workgroup pool partials)
+                                       + out_norm, direction head, workgroup pool partials;
+                                       workgroup early-exit for sleeping/disabled bodies)
          g. nn_finish                 (finalize group pool, scale_head, update log_scale,
                                        proposal = cand + exp(log_scale) * dir, apply pins)
          h. If DAT enabled:
-              dat_init -> dat_prim_bounds -> indirect dat_vt & dat_ee -> dat_analytic_sdf
+              dat_init -> dat_prim_bounds -> indirect dat_vt & dat_ee -> dat_analytic_sdf (culled)
               -> dat_apply_commit (commits x_cand, updates history.last_update = accepted dx,
                                    sets refreshFlag + indirect args if sphere budget exceeded)
-              -> indirect_detect_contacts (0 workgroups if refreshFlag == 0!)
+              -> indirect_detect_contacts (0 workgroups if refreshFlag == 0 or anyNeedsHash == 0!)
             Else:
               commit_iteration        (commits x_cand, updates history)
     4. finalize_step           -> prevVel = vel; vel = (cand - pos) / dt; pos = cand
   [End substeps]
-  5. render_export_and_normals -> maps sim pos -> render pos (1:1, seam-split, or tet barycentric)
-                                  + computes smooth GPU vertex normals + optional AABB reduction
-  6. [Three.js WebGPU adapter] copyBufferToBuffer(renderPos -> threePosBuf, renderNorm -> threeNormBuf)
-     [WebGL adapter]           copyBufferToBuffer(renderPos -> ringStagingBuf[slot]) (if slot free)
+  5. render_export_and_normals -> skips packedPos/atomic face normals for embedded-only/disabled/sleeping bodies
+                                  while keeping NaN, maxSpeed, and tet-inversion diagnostics exact
+  6. [ThreeSyncGroup WebGPU]   -> 1 shared compute pass for all GPU-skinned bindings + batched buffer copies
+                                  + optional non-blocking bodyAabbs readback for frustum-culling boundingSphere
+     [WebGL adapter]           -> copyBufferToBuffer(renderPos -> ringStagingBuf[slot]) (if slot free)
 [Host] device.queue.submit([encoder.finish()])
 ```
 
@@ -264,7 +272,8 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 - **Adaptive Spatial Hash (`2,048` vs `32,768` cells) & Fused Face+Edge Scan**:
   - Small/medium scenes (`<= 2,048` total surface primitives) automatically select the `16×16×7` (`2,048`-cell) hash tier and scan BOTH face and edge histograms simultaneously in **1 dispatch** (`scan_single_2048`).
   - Larger scenes (`> 2,048` primitives) select the `32×32×31` (`32,768`-cell) tier and scan both histograms in **3 fused dispatches** (`wgId.y = 0, 1`).
-  - Per-body `selfContact: false` skips intra-body VT/EE pairs in `query_vt`/`query_ee` while preserving inter-body collisions; scenes with no self-contacting or multi-body surface pairs bypass the spatial hash completely.
+  - **Scale-Safe Mixed-Scale Hashing & Broadphase Skipping**: `spatialHashBuild.wgsl` caps cell extent at `max(queryRadius * 8.0, 0.12)` and routes oversized coarse triangles/edges to the dedicated oversized bucket so coarse curtains never inflate `cellSize` for fine soft bodies. Per-body AABB overlap + `collisionGroup`/`collisionMask` broadphase (`bodyAabbReduce.wgsl` + `bodyBroadphaseCull.wgsl`) skips separated `selfContact: false`/sleeping bodies from spatial-hash insertion/query and zeros all indirect hash/contact dispatches when zero bodies require spatial hashing.
+  - Per-body `selfContact: false` skips intra-body VT/EE pairs in `query_vt`/`query_ee` while preserving inter-body collisions.
   - `contact.refreshMode: 'substep'` runs 1 broadphase build per substep + 1 predict DAT sweep and skips per-iteration conditional broadphase dispatches (vs. `'dat-exact'` default).
 - **Spatially Sorted Query + Direct Pair Emission + Explicit Overflow Reporting**:
   - `query_ee` traverses edges in spatially sorted `hashOrder` order (`tid -> e0`) so SIMDgroups share buckets and deduplicates undirected pairs via `row > tid` (skipping ~13 of 27 neighbor buckets with `end <= tid + 1`). Both `query_vt` and `query_ee` perform sequential packed-AABB rejection before fetching `surfFaces`/`surfEdges`/`candPin`, then run exact distance tests ahead of binary-search `k`-ring topological filtering.
@@ -276,8 +285,9 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
   - For every analytic collider (`plane`, `sphere`, `capsule`, `box`, `cylinder`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
 - **GPU Telemetry & Zero-Atomic Cofactor Skinning**:
   - `bodyTelemetry.wgsl` runs 1 workgroup per body to reduce center of mass, total mass, mean velocity, kinetic energy, max speed, world AABB, contact vertex count, grounded mass fraction, and total contact load into an 80-byte-per-body persistent staging buffer (`world.readTelemetry()`).
-  - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72,361-vertex barycentric skinning from `0.155 ms` to `0.052 ms/frame` on Apple M5 WebGPU.
-  - Opt-in `WorldOptions.sleeping` monitors per-body max speeds asynchronously without stalling the GPU queue and skips compute dispatches once all bodies sleep, waking immediately on forces, impulses, pins, grabs, collider motion, gravity changes, or resets.
+  - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72,361-vertex barycentric skinning from `0.247 ms` to `0.053 ms/frame` on Apple M5 WebGPU.
+  - Opt-in `WorldOptions.sleeping` uses per-body GPU active-mask flags (`FLAG_INACTIVE` on `candPin.w`) so idle groups early-exit GNN/elasticity/contact workgroups while awake groups keep simulating, auto-waking sleepers immediately on GPU when an awake body's AABB overlaps them (`bodyBroadphaseWake.wgsl`), and waking on forces, impulses, pins, grabs, collider motion, gravity changes, or resets.
+  - `createThreeSyncGroup` (`src/three/ThreeBinding.ts`) batches `advance`/`step`, all GPU-skinned visual meshes (1 shared compute pass), all vertex/normal buffer copies, and optional non-blocking `bodyAabbs` readbacks (`autoUpdateBounds: true`) into 1 `GPUCommandEncoder` and 1 `queue.submit()`.
 
 ### 4.5 Precision Policy (`fp32` vs `f16`)
 
@@ -591,10 +601,11 @@ nedo-web-sim/
 │   │           ├── spatialHash{Build,QueryVt,QueryEe}.wgsl, prefixSum.wgsl, indirectCtrl.wgsl, condUtils.wgsl
 │   │           ├── dat{Init,TruncateVt,TruncateEe,TruncateTet,Commit}.wgsl
 │   │           ├── renderExport.wgsl, renderSkin.wgsl, skinNormals.wgsl, vertexPatch.wgsl, bodyTelemetry.wgsl
+│   │           ├── bodyAabbReduce.wgsl, bodyBroadphaseCull.wgsl, bodyBroadphaseWake.wgsl
 │   │           └── rigid*.wgsl         # Complete NeDORigid FP32/F16 NN, joints, manifolds, coupling & DAT
 │   ├── three/
 │   │   ├── index.ts                    # 'nedo-web-sim/three' subpath entry
-│   │   ├── ThreeBinding.ts             # WebGPURenderer, WebGLRenderer & ThreeRigidBinding
+│   │   ├── ThreeBinding.ts             # WebGPURenderer, WebGLRenderer, ThreeRigidBinding & ThreeSyncGroup
 │   │   └── gpuBridge.ts                # Encapsulated Three.js r187 GPUBuffer interop
 │   ├── webgl/
 │   │   └── index.ts                    # 'nedo-web-sim/webgl' async snapshot bridge

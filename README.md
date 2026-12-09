@@ -10,12 +10,13 @@ A reusable, production-quality, web-native deformable, rigid-body, and articulat
 - **Full NeDO physics & collision fidelity**:
   - Cloth 2D membrane stretching + dihedral bending (with optional rest angles) + rotation-invariant Rayleigh strain-rate damping (`strainDamping`)
   - Volumetric Stable Neo-Hookean tetrahedral soft bodies (Smith et al. 2018) with per-tet stiffness/density fields, rotation-invariant Rayleigh `strainDamping`, C¹ soft Jacobian barrier, and cubic-Bézier **Tet-DAT** anti-inversion truncation (`tetInversionGuard`)
-  - Adaptive GPU Spatial Hash (`2,048` small-scene 1-pass scan or `32,768` fused 3-level Blelloch scan) + Vertex-Triangle (VT) & Edge-Edge (EE) self/inter-body contact & IPC-style smoothed Coulomb friction, with per-body `selfContact`, per-body `contactRadius`, and `'dat-exact'` vs `'substep'` broadphase refresh modes
+  - Adaptive GPU Spatial Hash (`2,048` small-scene 1-pass scan or `32,768` fused 3-level Blelloch scan) with scale-safe extent capping, per-body GPU AABB broadphase (`bodyAabbReduce.wgsl` + `bodyBroadphaseCull.wgsl`) that skips separated `selfContact: false`/sleeping bodies (and bypasses the entire hash pass when zero bodies need it) and performs swept analytic collider culling + 16-bit `collisionGroup`/`collisionMask` filtering across deformables and colliders
   - Newton-derived separating-plane **Displacement-Aware Truncation (DAT)** with GPU-resident conditional `dispatchWorkgroupsIndirect` spatial-hash refresh and single-compute-pass multi-substep execution (zero CPU-GPU stalls in the inner loop)
-  - Static & kinematic analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`) and **GPU Flat-BVH Triangle Mesh (`trimesh`)** colliders
+  - Static & kinematic analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`) and **GPU Flat-BVH Triangle Mesh (`trimesh`)** colliders, all supporting 16-bit `collisionGroup` / `collisionMask` filtering
+  - **Multi-instance scaling & downstream pooling**: 64-vertex aligned, solver-group-contiguous GPU packing (`nn_reduce_per_group` supporting up to 16,384 simultaneous solver groups with zero atomics), per-body GPU active-mask sleeping with automatic AABB-overlap wake (`bodyBroadphaseWake.wgsl`), rebuild-free `body.setEnabled(false/true)` + descriptor `enabled: false`, and render-aware export skipping (`renderExport: false` / `setRenderExportEnabled()`, enabled automatically for barycentric-embedded-only soft bodies)
   - Enhanced interactive constraints: single-vertex, spatial-radius patch, or barycentric-weighted `grab()` with `maxForce` cap and velocity `damping`, bulk `setExternalForces()` / `setVertexForces()`, garment edge stitches (`addStitch()`), per-body heterogeneous `solverGroup` normalization, pinned/kinematic vertices, and optional automatic `sleeping` / `wake()`
   - Asynchronous parallel shader pipeline compilation with per-`GPUDevice` caching (`warmPipelines()`), fused propose/DAT-init/commit and single-workgroup reduction kernels, and vectorized GNN compute kernels (`vec4<f32>` / `vec4<f16>`) across both deformable (`NeDO`) and rigid (`NeDORigid`) solvers — universal **FP32** baseline plus optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
-  - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding` with `'recompute'` or zero-atomic O(V) `'cofactor'` normals), surface attachment sockets (`createTetSurfaceSocket` / `createClothSurfaceSocket` / `sampleSurfaceSocket`), compact GPU body telemetry (`world.readTelemetry()`), and per-body async readback streams (`body.createReadbackStream()`)
+  - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding` with `'recompute'` or zero-atomic O(V) `'cofactor'` normals), batched `createThreeSyncGroup()` (merges `advance`/`step`, all skinned visual meshes, buffer copies, and optional non-blocking GPU-AABB `boundingSphere` updates for frustum culling into **1** `GPUCommandEncoder` & **1** `queue.submit()`), surface attachment sockets (`createTetSurfaceSocket` / `createClothSurfaceSocket` / `sampleSurfaceSocket`), compact GPU body telemetry (`world.readTelemetry()`), and per-body async readback streams (`body.createReadbackStream()`)
   - **Articulated Rigid Bodies & Two-Way Rigid–Deformable Coupling (`NeDORigid`)**: opt-in via `createWorld({ rigid: true | RigidOptions })` (lazy-loaded `.nedw` v2 checkpoint):
     - Compound `sphere`, `box`, and `capsule` rigid bodies with automatic parallel-axis mass/COM/inertia calculation, exponential `angularDamping`, `RigidBody.reset()`, and 16-bit `collisionGroup` / `collisionMask` pair filtering
     - Plain-penalty articulation joints (`fixed`, `ball`, `revolute`, `prismatic`, `distance`) with PD drives, angle/distance limits, live `setTargetPosition()` / `setTargetVelocity()`, and `collideConnected` control
@@ -38,7 +39,7 @@ npm install nedo-web-sim
 | Import Path | Purpose | Dependencies |
 | --- | --- | --- |
 | `nedo-web-sim` | Core `World`, `createWorld`, `probeCapabilities`, material presets, procedural mesh builders, validation/welding/embedding utilities | None |
-| `nedo-web-sim/three` | `createThreeBinding`, `createThreeRigidBinding`, `getWebGPUDevice`, `createGeometryFromCloth`, `createGeometryFromTetMesh` | `three` (optional peer) |
+| `nedo-web-sim/three` | `createThreeBinding`, `createThreeRigidBinding`, `createThreeSyncGroup`, `getWebGPUDevice`, `createGeometryFromCloth`, `createGeometryFromTetMesh` | `three` (optional peer) |
 | `nedo-web-sim/webgl` | `AsyncReadbackBridge`, `createWebGLReadbackBridge` (triple-buffered non-blocking `MAP_READ` ring for raw WebGL / Canvas) | None |
 | `nedo-web-sim/weights` | `loadDefaultWeights('fp32' \| 'fp16')`, `loadRigidWeights('fp32' \| 'fp16')`, `loadLocalDeformableWeights('fp32' \| 'fp16')`, and bundled `.nedw` URLs | None |
 | `nedo-web-sim/testing` | CPU reference solver, GNN forward reference, triangle-triangle intersection & inverted-tet diagnostics | None |
@@ -104,8 +105,10 @@ renderer.setAnimationLoop((now) => {
 ```
 
 #### Production Best Practices (Used in [Atelier Nocturne](examples/atelier/main.ts), [Gelée](examples/gelee/main.ts) & [Mécanique](examples/mecanique/main.ts))
-- **Compact convex soft bodies**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and enable opt-in `sleeping` so settled scenes use 0% GPU compute until disturbed.
-- **High-res embedded visual skins**: bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (default `normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `normalMode: 'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts).
+- **Multi-instance scenes & pooling**: put all simultaneous cloth and soft-body instances in **one** shared `World` (never one `World` per object) so all vertices execute in one batched GNN forward pass per iteration; pre-allocate pooled bodies with `enabled: false` and toggle live with `body.setEnabled(true/false)` without topology rebuilds; enable `sleeping: { enabled: true }` so idle bodies enter per-body GPU active-mask sleep while awake bodies continue simulating (and auto-wake sleepers on AABB overlap); use `collisionGroup` / `collisionMask` on bodies and colliders to isolate layers.
+- **Batched Three.js frame sync & frustum culling**: for scenes with multiple `ThreeBinding` / `ThreeRigidBinding` instances, wrap them in `createThreeSyncGroup({ renderer, world, bindings, autoUpdateBounds: true })` and call `syncGroup.advanceAndSync(dt)` once per frame — this merges physics substeps, all GPU skinning passes, all vertex/normal buffer copies, and non-blocking GPU-AABB `boundingSphere` updates (allowing `mesh.frustumCulled = true`) into **1** `GPUCommandEncoder` and **1** `queue.submit()`.
+- **Compact convex soft bodies**: pass `selfContact: false` per body on `addSoftBody()` (keeps full inter-body collisions active while skipping redundant intra-body VT/EE broadphase work), combine with `contact: { refreshMode: 'substep', tetInversionGuard: true }`, and enable opt-in `sleeping`.
+- **High-res embedded visual skins**: bind a single `createThreeBinding({ renderer, world, body, mesh, embedding, syncNormals: true })` (default `normalMode: 'recompute'` for C¹ smooth mirror-glaze reflections; `normalMode: 'cofactor'` for zero-atomic O(V) normals at ~0.05 ms/frame on 72K verts). In `'webgpu-direct'` mode, embedded-only soft bodies automatically skip redundant packed position/normal export (`renderExport`), while `body.readPositions()` and diagnostics remain exact.
 - **Kinematic colliders vs. stationary scenes**: call `world.advance(dt)` / `world.step(n)` when colliders are stationary (1 GPU compute pass for all `n` substeps); when moving colliders every substep, pose colliders and call `world.step(1)` per substep so the GPU pipelines substep `s` while the CPU poses substep `s+1`.
 - **Rigid & coupled scenes**: use `precision: 'auto'` (activates `shader-f16` `vec4<f16>` kernels + FP16 weights for both `NeDO` and `NeDORigid` when supported), pre-warm `world.warmPipelines(['rigid', ...])`, and keep `contact: { selfContact: true }` enabled on attached cloth so swinging fabrics do not self-intersect.
 - **Interactive controls & picking**: use bulk `body.setExternalForces(buf)` for wind/field forces, a single damped force-capped patch `body.grab(vertex, target, { stiffness, radius, maxForce, damping })` for pointer drags, `body.createReadbackStream()` for non-blocking pick snapshots, and `world.readTelemetry()` for compact 80-byte/body gameplay state.
@@ -349,37 +352,48 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 436 / 1,583 | **1.612 ms** | **124.1 FPS** | **2.07×** | 0 |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 423 / 1,542 | **1.380 ms** | **144.9 FPS** | **2.42×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 429 / 1,566 | **1.373 ms** | **145.6 FPS** | **2.43×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 434 / 1,586 | **1.130 ms** | **177.0 FPS** | **2.95×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.107 ms** | **180.7 FPS** | **3.01×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.852 ms** | **234.8 FPS** | **3.91×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 27,287 / 83,827 | **2.768 ms** | **72.2 FPS** | **1.20×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,848 / 82,407 | **2.128 ms** | **94.0 FPS** | **1.57×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 138,760 / 316,178 | **7.452 ms** | **26.8 FPS** | **0.45×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 138,760 / 316,178 | **5.533 ms** | **36.1 FPS** | **0.60×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 436 / 1,583 | **2.005 ms** | **99.8 FPS** | **1.66×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 423 / 1,542 | **1.798 ms** | **111.2 FPS** | **1.85×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 429 / 1,566 | **1.683 ms** | **118.8 FPS** | **1.98×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 434 / 1,586 | **1.437 ms** | **139.2 FPS** | **2.32×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.318 ms** | **151.7 FPS** | **2.53×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **1.127 ms** | **177.5 FPS** | **2.96×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,561 / 81,390 | **3.458 ms** | **57.8 FPS** | **0.96×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,836 / 82,419 | **2.770 ms** | **72.2 FPS** | **1.20×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 138,764 / 316,186 | **9.482 ms** | **21.1 FPS** | **0.35×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 138,760 / 316,178 | **7.272 ms** | **27.5 FPS** | **0.46×** | 0 |
+
+### Realistic Downstream Multi-Instance & Render-Contention Benchmarks (`npm run bench`, Apple M5 / Chrome 158 WebGPU, `f16`)
+
+| Workload | Bodies / Colliders | Vertices | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Inverted Tets |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| **Crowded Level (24 bodies, 24 groups, all awake)** | 24 / 1 | 2,796 | 0 / 0 | **1.854 ms** | **107.9 FPS** | 0 |
+| **Crowded Level (24 bodies: 4 active + 20 sleeping)** | 24 / 1 | 2,796 | 0 / 0 | **1.062 ms** | **188.3 FPS** (**1.75×** vs all awake) | 0 |
+| **Multi-Character Cloth (8 capes, 97 colliders)** | 8 / 97 | 3,528 | 297 / 660 | **2.172 ms** | **92.1 FPS** | 0 |
+| **Mixed-Scale World (1 coarse curtain + 8 fine soft bodies)** | 9 / 1 | 1,121 | 0 / 0 | **1.582 ms** | **126.4 FPS** | 0 |
+
+- **Render + Sim Contention (12 embedded soft bodies + 4 cloths = 16 bindings, Three.js `WebGPURenderer` @ 1280×800 PBR + shadows, 5 substeps/frame)**: **`12.7 ms` p50 / `13.6 ms` p95** full rendered frame with `createThreeSyncGroup` (1 `queue.submit()` + `autoUpdateBounds: true`, vs `12.8 ms` p50 / `14.2 ms` p95 unbatched across 17 submits).
 
 ### NeDORigid, Articulation & Coupled Rigid–Soft Benchmarks (`npm run bench`, Apple M5 / Chrome 158 WebGPU, FP32)
 
 | Workload | Rigid Bodies / Joints | Soft Verts | Timestep | Iterations | Active Rigid Contacts | ms / substep | Effective 60 Hz FPS | Real-Time Factor | Inverted Tets / Overflow |
 | --- | --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **0.942 ms** | **265.5 FPS** (4 substeps/frame) | **4.42×** | 0 / 0 |
-| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **0.987 ms** | **253.4 FPS** (4 substeps/frame) | **4.22×** | 0 / 0 |
-| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 65 | **1.031 ms** | **242.5 FPS** (4 substeps/frame) | **4.04×** | 0 / 0 |
-| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **2.342 ms** | **85.4 FPS** (5 substeps/frame) | **1.42×** | 0 / 0 |
+| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **1.372 ms** | **182.3 FPS** (4 substeps/frame) | **3.04×** | 0 / 0 |
+| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **1.401 ms** | **178.5 FPS** (4 substeps/frame) | **2.97×** | 0 / 0 |
+| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 64 | **1.424 ms** | **175.5 FPS** (4 substeps/frame) | **2.93×** | 0 / 0 |
+| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **3.171 ms** | **63.1 FPS** (5 substeps/frame) | **1.05×** | 0 / 0 |
 
 ### Full Rendered Showcase Benchmarks (`npm run bench`, Three.js `WebGPURenderer` @ 1280×800)
 
 | Showcase | Sim Mesh | Visual Mesh / Bindings | Precision | Rendered Frame (p50 / p95) | Physics ms / substep | Effective 60 Hz Physics FPS | Real-Time Factor | Inverted Tets |
 | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.8 ms** (60.3 FPS) | **1.692 ms** | **118.2 FPS** | **1.97×** | 0 |
-| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 16.7 ms** (60.1 FPS) | **1.593 ms** | **125.5 FPS** | **2.09×** | 0 |
+| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.8 ms** (58.1 FPS) | **2.328 ms** | **85.9 FPS** | **1.43×** | 0 |
+| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 33.3 ms** (51.2 FPS) | **2.220 ms** | **90.1 FPS** | **1.50×** | 0 |
 
-- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`11.2 ms`** cold core compilation (`+3.0 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
-- **72,361-Vertex Barycentric GPU Skinning**: **`0.155 ms/frame`** with `normalMode: 'recompute'` vs. **`0.052 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.0× faster**).
-- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `8.93 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
-- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`28.62 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
+- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`12.7 ms`** cold core compilation (`+3.6 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
+- **72,361-Vertex Barycentric GPU Skinning**: **`0.247 ms/frame`** with `normalMode: 'recompute'` vs. **`0.053 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**4.7× faster**).
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `8.98 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.000 ms` p50 / `0.100 ms` p95** CPU encode time (`36.19 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 

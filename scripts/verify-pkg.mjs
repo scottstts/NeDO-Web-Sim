@@ -66,7 +66,11 @@ try {
     if (!welded.simPositions || !welded.simTriangles || !welded.renderToSim) {
       throw new Error('Unexpected weldSurfaceMesh result shape');
     }
-    const cloth = world.addCloth({ positions: welded.simPositions, triangles: welded.simTriangles, material: ClothPresets.cotton, pinnedVertices: [0, 2] });
+    const cloth = world.addCloth({ positions: welded.simPositions, triangles: welded.simTriangles, material: ClothPresets.cotton, pinnedVertices: [0, 2], collisionGroup: 1, collisionMask: 1, enabled: true, renderExport: true });
+    cloth.setEnabled(false);
+    cloth.setEnabled(true);
+    cloth.setRenderExportEnabled(false);
+    cloth.setRenderExportEnabled(true);
     cloth.setMaterial({ triKe: 42 });
     if (cloth.material.triKe !== 42) throw new Error('Live body.material getter did not update');
 
@@ -133,11 +137,14 @@ try {
     import {
       createThreeBinding,
       createThreeRigidBinding,
+      createThreeSyncGroup,
       createGeometryFromCloth,
       createGeometryFromTetMesh,
       getWebGPUDevice,
       type ThreeBindingOptions,
       type ThreeRigidBinding,
+      type ThreeSyncGroup,
+      type ThreeSyncGroupOptions,
     } from 'nedo-web-sim/three';
     import { loadDefaultWeights, loadRigidWeights, loadLocalDeformableWeights } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
@@ -158,6 +165,8 @@ try {
       AttachmentHandle,
       ThreeBindingOptions,
       ThreeRigidBinding,
+      ThreeSyncGroup,
+      ThreeSyncGroupOptions,
       typeof createWorld,
       typeof weldSurfaceMesh,
       typeof createTetSurfaceSocket,
@@ -167,6 +176,7 @@ try {
       typeof SoftBodyPresets.firmGel,
       typeof createThreeBinding,
       typeof createThreeRigidBinding,
+      typeof createThreeSyncGroup,
       typeof createGeometryFromCloth,
       typeof createGeometryFromTetMesh,
       typeof getWebGPUDevice,
