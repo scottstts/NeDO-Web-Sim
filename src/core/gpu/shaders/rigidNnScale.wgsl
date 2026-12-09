@@ -1,5 +1,8 @@
 // NeDORigid Stage 3 GNN: scale_head(192 -> 192 -> 2) per group + log_reciprocal/original response.
-// @workgroup_size(48): 1 group per workgroup.
+// @workgroup_size(192): 1 group per workgroup (6 exact 32-wide SIMDgroups), 1 channel per thread.
+// scale0 uses transposed [192, 192] weights; scale2 uses row-major [2, 192] with cooperative tree reduction.
+// Zeroes rigidPool in-place after loading to eliminate a separate clear pass.
+// Shared memory: sPool[192] + sHid[192] = 1,536 bytes.
 // Storage buffers: 3 (<= 8 WebGPU baseline limit).
 
 struct RigidNnParams {
@@ -21,7 +24,6 @@ const W_SCALE2_B: u32 = 455046u;
 
 var<workgroup> sPool: array<f32, 192>;
 var<workgroup> sHid: array<f32, 192>;
-var<workgroup> sCtrl: array<f32, 2>;
 
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-clamp(x, -40.0, 40.0)));
@@ -31,67 +33,84 @@ fn is_finite_f32(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
 }
 
-@compute @workgroup_size(48)
+fn scale_delta(acc: f32, resp: u32) -> f32 {
+  if (resp == 1u) {
+    let mag = log(1.0 + log(1.0 + abs(acc)));
+    return select(-mag, mag, acc >= 0.0);
+  }
+  return 2.0 * tanh(clamp(acc * 0.5, -20.0, 20.0)) - 1.0;
+}
+
+@compute @workgroup_size(192)
 fn rigid_nn_scale(
   @builtin(workgroup_id) wgId: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let g = wgId.x;
   if (g >= params.numGroups) { return; }
-  let t = lid.x;
-  let c0 = t * 4u;
+  let t = lid.x; // 0..191
 
   let gs0 = rigidGroupState[g * 2u];
   let gs1 = rigidGroupState[g * 2u + 1u];
   let invSize = gs1.z;
-  let pBase = g * 192u + c0;
-  sPool[c0 + 0u] = rigidPool[pBase + 0u] * invSize;
-  sPool[c0 + 1u] = rigidPool[pBase + 1u] * invSize;
-  sPool[c0 + 2u] = rigidPool[pBase + 2u] * invSize;
-  sPool[c0 + 3u] = rigidPool[pBase + 3u] * invSize;
-  rigidPool[pBase + 0u] = 0.0;
-  rigidPool[pBase + 1u] = 0.0;
-  rigidPool[pBase + 2u] = 0.0;
-  rigidPool[pBase + 3u] = 0.0;
+  let pIdx = g * 192u + t;
+  sPool[t] = rigidPool[pIdx] * invSize;
+  rigidPool[pIdx] = 0.0;
   workgroupBarrier();
 
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_SCALE0_B + o];
-    let row = W_SCALE0_W + o * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sPool[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sPool[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sPool[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sPool[k + 3u], acc);
-    }
-    sHid[o] = silu(acc);
+  // scale_head.0 (192 -> 192, SiLU) (transposed [192, 192])
+  var a0 = rigidWeights[W_SCALE0_B + t];
+  var a1 = 0.0;
+  var a2 = 0.0;
+  var a3 = 0.0;
+  for (var k = 0u; k < 192u; k = k + 4u) {
+    let base = W_SCALE0_W + k * 192u + t;
+    a0 = fma(rigidWeights[base + 0u], sPool[k + 0u], a0);
+    a1 = fma(rigidWeights[base + 192u], sPool[k + 1u], a1);
+    a2 = fma(rigidWeights[base + 384u], sPool[k + 2u], a2);
+    a3 = fma(rigidWeights[base + 576u], sPool[k + 3u], a3);
+  }
+  let hid = silu((a0 + a1) + (a2 + a3));
+  workgroupBarrier();
+
+  // scale_head.2 (192 -> 2): cooperative 192-thread tree reduction (row-major [2, 192])
+  sPool[t] = rigidWeights[W_SCALE2_W + t] * hid;
+  sHid[t]  = rigidWeights[W_SCALE2_W + 192u + t] * hid;
+  workgroupBarrier();
+
+  if (t < 64u) {
+    sPool[t] = sPool[t] + sPool[t + 128u];
+    sHid[t]  = sHid[t]  + sHid[t + 128u];
   }
   workgroupBarrier();
-
-  if (t < 2u) {
-    var acc = rigidWeights[W_SCALE2_B + t];
-    let row = W_SCALE2_W + t * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sHid[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sHid[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sHid[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sHid[k + 3u], acc);
-    }
-    var delta = 0.0;
-    if (params.scaleResponse == 1u) {
-      let mag = log(1.0 + log(1.0 + abs(acc)));
-      delta = select(-mag, mag, acc >= 0.0);
-    } else {
-      delta = 2.0 * tanh(clamp(acc * 0.5, -20.0, 20.0)) - 1.0;
-    }
-    sCtrl[t] = delta;
+  if (t < 64u) {
+    sPool[t] = sPool[t] + sPool[t + 64u];
+    sHid[t]  = sHid[t]  + sHid[t + 64u];
+  }
+  workgroupBarrier();
+  if (t < 32u) {
+    sPool[t] = sPool[t] + sPool[t + 32u];
+    sHid[t]  = sHid[t]  + sHid[t + 32u];
+  }
+  workgroupBarrier();
+  if (t < 16u) {
+    sPool[t] = sPool[t] + sPool[t + 16u];
+    sHid[t]  = sHid[t]  + sHid[t + 16u];
+  }
+  workgroupBarrier();
+  if (t < 8u) {
+    sPool[t] = sPool[t] + sPool[t + 8u];
+    sHid[t]  = sHid[t]  + sHid[t + 8u];
   }
   workgroupBarrier();
 
   if (t == 0u) {
-    let newLin = gs0.x + sCtrl[0];
-    let newAng = gs0.y + sCtrl[1];
+    let acc0 = rigidWeights[W_SCALE2_B + 0u]
+      + sPool[0] + sPool[1] + sPool[2] + sPool[3] + sPool[4] + sPool[5] + sPool[6] + sPool[7];
+    let acc1 = rigidWeights[W_SCALE2_B + 1u]
+      + sHid[0] + sHid[1] + sHid[2] + sHid[3] + sHid[4] + sHid[5] + sHid[6] + sHid[7];
+    let newLin = gs0.x + scale_delta(acc0, params.scaleResponse);
+    let newAng = gs0.y + scale_delta(acc1, params.scaleResponse);
     let bad = select(0u, 1u, !(is_finite_f32(newLin) && is_finite_f32(newAng)));
     rigidGroupState[g * 2u + 1u] = vec4<f32>(newLin, newAng, invSize, bitcast<f32>(bad));
   }

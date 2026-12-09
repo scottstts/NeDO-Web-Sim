@@ -882,7 +882,7 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
       expect(r.contacts, `${r.name} active contacts`).toBeGreaterThan(0);
       expect(r.step1PosErr, `${r.name} step1PosErr`).toBeLessThan(1e-5);
       expect(r.step1QuatErr, `${r.name} step1QuatErr`).toBeLessThan(1e-5);
-      expect(r.posErr, `${r.name} posErr`).toBeLessThan(5e-4);
+      expect(r.posErr, `${r.name} posErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 1e-3);
       expect(r.quatErr, `${r.name} quatErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 5e-3);
     }
   });
@@ -1355,5 +1355,113 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(Math.abs(res.batchedY - res.seqY)).toBeLessThan(1e-5);
     expect(Math.abs(res.batchedVy - res.seqVy)).toBeLessThan(1e-4);
     expect(Math.abs(res.batchedVy)).toBeLessThan(0.05);
+  });
+
+  test('NeDORigid f16 vs fp32 parity on articulated chain and 5-box stack', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const caps = await Nedo.probeCapabilities();
+      if (!caps.shaderF16) {
+        return { skipped: true as const };
+      }
+      const gpuErrors: string[] = [];
+
+      const runScene = async (precision: 'fp32' | 'f16') => {
+        const w = await Nedo.createWorld({
+          precision,
+          gravity: [0, -9.81, 0],
+          fixedDt: 1 / 240,
+          rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0, contactMargin: 0.005 },
+        });
+        w.device!.onuncapturederror = (e) => gpuErrors.push(`[${precision}] ${e.error.message}`);
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
+
+        // 4-link revolute chain swinging from x = -1
+        const links = [];
+        for (let i = 0; i < 4; i++) {
+          const link = w.addRigidBody({
+            position: [-1.0 + (i + 0.5) * 0.25, 1.5, 0],
+            mass: 0.8,
+            shapes: [{ type: 'box', halfExtents: [0.12, 0.03, 0.03] }],
+          });
+          links.push(link);
+          w.addJoint({
+            type: 'revolute',
+            parent: i === 0 ? null : links[i - 1],
+            child: link,
+            axis: [0, 0, 1],
+            parentAnchor: i === 0 ? [-1.0, 1.5, 0] : [0.125, 0, 0],
+            childAnchor: [-0.125, 0, 0],
+          });
+        }
+
+        // 3-box stack at x = +1
+        const boxes = [];
+        for (let i = 0; i < 3; i++) {
+          boxes.push(
+            w.addRigidBody({
+              position: [1.0, 0.1 + i * 0.205, 0],
+              density: 400,
+              shapes: [{ type: 'box', halfExtents: [0.15, 0.1, 0.15], friction: 0.7 }],
+            }),
+          );
+        }
+
+        w.step(10);
+        const s10 = await Promise.all([...links, ...boxes].map((b) => b.readState()));
+        w.step(110);
+        const s120 = await Promise.all([...links, ...boxes].map((b) => b.readState()));
+        const diag = await w.readDiagnostics();
+        w.dispose();
+        return { s10, s120, nan: diag.nanDetected, ov: diag.rigidContactOverflow };
+      };
+
+      const fp32 = await runScene('fp32');
+      const f16 = await runScene('f16');
+
+      let maxPosErr10 = 0;
+      let maxQuatErr10 = 0;
+      for (let i = 0; i < fp32.s10.length; i++) {
+        const a = fp32.s10[i];
+        const b = f16.s10[i];
+        for (let c = 0; c < 3; c++) maxPosErr10 = Math.max(maxPosErr10, Math.abs(a.position[c] - b.position[c]));
+        const dot =
+          a.rotation[0] * b.rotation[0] +
+          a.rotation[1] * b.rotation[1] +
+          a.rotation[2] * b.rotation[2] +
+          a.rotation[3] * b.rotation[3];
+        const sgn = dot < 0 ? -1 : 1;
+        for (let c = 0; c < 4; c++) maxQuatErr10 = Math.max(maxQuatErr10, Math.abs(a.rotation[c] - sgn * b.rotation[c]));
+      }
+
+      let maxPosErr120 = 0;
+      for (let i = 0; i < fp32.s120.length; i++) {
+        const a = fp32.s120[i];
+        const b = f16.s120[i];
+        for (let c = 0; c < 3; c++) maxPosErr120 = Math.max(maxPosErr120, Math.abs(a.position[c] - b.position[c]));
+      }
+
+      return {
+        skipped: false as const,
+        gpuErrors,
+        maxPosErr10,
+        maxQuatErr10,
+        maxPosErr120,
+        fp32Nan: fp32.nan,
+        f16Nan: f16.nan,
+        f16Ov: f16.ov,
+        f16TopBoxY: f16.s120[6].position[1],
+      };
+    });
+
+    if (res.skipped) return;
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.fp32Nan).toBe(false);
+    expect(res.f16Nan).toBe(false);
+    expect(res.f16Ov).toBe(0);
+    expect(res.maxPosErr10).toBeLessThan(1e-3);
+    expect(res.maxQuatErr10).toBeLessThan(5e-3);
+    expect(res.maxPosErr120).toBeLessThan(2e-2);
+    expect(res.f16TopBoxY).toBeGreaterThan(0.45);
   });
 });

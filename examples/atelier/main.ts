@@ -580,25 +580,43 @@ async function main(): Promise<void> {
 
     if (stepsToRun > 0 || needsVisualSync) {
       needsVisualSync = false;
-      if (stepsToRun > 0) {
-        const tEnd = sceneTime + stepsToRun * FIXED_DT;
-        updateWind(tEnd);
-        if (Math.abs(turnSpeed) < 1e-6) {
-          // Stationary turntable: world.step(n) batches all substeps into ONE single GPU compute pass.
-          sceneTime = tEnd;
-          world.step(stepsToRun);
-        } else {
-          // Turning turntable: submit each kinematic substep immediately so the GPU pipelines
-          // substep s while CPU poses the 41 colliders for substep s+1.
-          for (let s = 0; s < stepsToRun; s++) {
-            sceneTime += FIXED_DT;
-            turnAngle += turnSpeed * FIXED_DT;
-            poseColliders(turnAngle);
-            world.step(1);
+      if (device) {
+        const enc = device.createCommandEncoder({ label: 'atelier-frame' });
+        if (stepsToRun > 0) {
+          const tEnd = sceneTime + stepsToRun * FIXED_DT;
+          updateWind(tEnd);
+          if (Math.abs(turnSpeed) < 1e-6) {
+            sceneTime = tEnd;
+            world.encodeStep(enc, stepsToRun);
+          } else {
+            for (let s = 0; s < stepsToRun; s++) {
+              sceneTime += FIXED_DT;
+              turnAngle += turnSpeed * FIXED_DT;
+              poseColliders(turnAngle);
+              world.encodeStep(enc, 1, { exportRender: s === stepsToRun - 1 });
+            }
           }
         }
+        for (const b of bindings) b.update(enc);
+        device.queue.submit([enc.finish()]);
+      } else {
+        if (stepsToRun > 0) {
+          const tEnd = sceneTime + stepsToRun * FIXED_DT;
+          updateWind(tEnd);
+          if (Math.abs(turnSpeed) < 1e-6) {
+            sceneTime = tEnd;
+            world.step(stepsToRun);
+          } else {
+            for (let s = 0; s < stepsToRun; s++) {
+              sceneTime += FIXED_DT;
+              turnAngle += turnSpeed * FIXED_DT;
+              poseColliders(turnAngle);
+              world.step(1);
+            }
+          }
+        }
+        for (const b of bindings) b.update();
       }
-      for (const b of bindings) b.update();
     }
     studio.turntable.rotation.y = turnAngle;
 
@@ -626,7 +644,7 @@ async function main(): Promise<void> {
         readbackStreams[i].scheduleReadback();
       }
     }
-    if (!diagInFlight && now - lastDiag > 500) {
+    if (!diagInFlight && now - lastDiag > 2000) {
       diagInFlight = true;
       lastDiag = now;
       void world

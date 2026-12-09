@@ -778,7 +778,7 @@ async function main(): Promise<void> {
           simClock += FIXED_DT;
           if (!autoJoltDone && simClock > 1.25) { autoJoltDone = true; jolt(); }
           applyKinematics(simClock);
-          world.encodeStep(enc, 1);
+          world.encodeStep(enc, 1, { exportRender: i === stepsToRun - 1 });
         }
         syncVisualKinematics();
         for (const d of desserts) d.binding.update(enc);
@@ -802,8 +802,8 @@ async function main(): Promise<void> {
     renderer.render(scene, camera);
 
     frame++;
-    refreshCache(frame % 8 === 0);
-    if (frame % 45 === 0) pollDiagnostics();
+    refreshCache(frame % 20 === 0);
+    if (frame % 120 === 0) pollDiagnostics();
     fpsFrames++;
     if (now - fpsTime > 500) {
       fps = (fpsFrames * 1000) / (now - fpsTime);

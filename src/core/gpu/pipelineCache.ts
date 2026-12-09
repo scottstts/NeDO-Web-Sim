@@ -58,11 +58,16 @@ import rigidNnStepStartWgsl from './shaders/rigidNnStepStart.wgsl?raw';
 import rigidNnTransportGradWgsl from './shaders/rigidNnTransportGrad.wgsl?raw';
 import rigidNnAccumSqWgsl from './shaders/rigidNnAccumSq.wgsl?raw';
 import rigidNnFeaturesWgsl from './shaders/rigidNnFeatures.wgsl?raw';
+import rigidNnPreSingleWgWgsl from './shaders/rigidNnPreSingleWg.wgsl?raw';
 import rigidNnEncodeWgsl from './shaders/rigidNnEncode.wgsl?raw';
+import rigidNnEncodeF16Wgsl from './shaders/rigidNnEncodeF16.wgsl?raw';
 import rigidNnUpdateWgsl from './shaders/rigidNnUpdate.wgsl?raw';
+import rigidNnUpdateF16Wgsl from './shaders/rigidNnUpdateF16.wgsl?raw';
 import rigidNnScaleWgsl from './shaders/rigidNnScale.wgsl?raw';
+import rigidNnScaleF16Wgsl from './shaders/rigidNnScaleF16.wgsl?raw';
 import rigidApplyWgsl from './shaders/rigidApply.wgsl?raw';
 import rigidCommitWgsl from './shaders/rigidCommit.wgsl?raw';
+import rigidApplyCommitSingleWgWgsl from './shaders/rigidApplyCommitSingleWg.wgsl?raw';
 import rigidFinalizeWgsl from './shaders/rigidFinalize.wgsl?raw';
 
 export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
@@ -82,6 +87,7 @@ export interface CorePipelines {
   pNnReducePeak: GPUComputePipeline;
   pNnReduceSq: GPUComputePipeline;
   pNnReduceFinalize: GPUComputePipeline;
+  pNnReduceSingleWg: GPUComputePipeline;
   pNnEncode: GPUComputePipeline;
   pNnUpdate: GPUComputePipeline;
   pNnScaleHead: GPUComputePipeline;
@@ -168,11 +174,13 @@ export interface RigidPipelines {
   pTransportGrad: GPUComputePipeline;
   pAccumSq: GPUComputePipeline;
   pBuildFeatures: GPUComputePipeline;
+  pPreSingleWg: GPUComputePipeline;
   pNnEncode: GPUComputePipeline;
   pNnUpdate: GPUComputePipeline;
   pNnScale: GPUComputePipeline;
   pApplyCheck: GPUComputePipeline;
   pCommitHistory: GPUComputePipeline;
+  pApplyCommitSingleWg: GPUComputePipeline;
   pFinalize: GPUComputePipeline;
 }
 
@@ -193,8 +201,10 @@ interface DeviceCacheEntry {
   skinningPromise?: Promise<SkinningPipelines>;
   telemetry?: TelemetryPipelines;
   telemetryPromise?: Promise<TelemetryPipelines>;
-  rigid?: RigidPipelines;
-  rigidPromise?: Promise<RigidPipelines>;
+  rigidFp32?: RigidPipelines;
+  rigidFp32Promise?: Promise<RigidPipelines>;
+  rigidF16?: RigidPipelines;
+  rigidF16Promise?: Promise<RigidPipelines>;
   modules: Map<string, GPUShaderModule>;
 }
 
@@ -312,6 +322,7 @@ export async function getCorePipelinesAsync(
       pNnReducePeak,
       pNnReduceSq,
       pNnReduceFinalize,
+      pNnReduceSingleWg,
       pNnEncode,
       pNnUpdate,
       pNnScaleHead,
@@ -334,6 +345,7 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_peak', nnRedLayout.pl),
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_sq', nnRedLayout.pl),
       mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_finalize', nnRedLayout.pl),
+      mkAsync(device, entry, 'nnReduce', nnReduceWgsl, 'nn_reduce_single_wg', nnRedLayout.pl),
       mkAsync(device, entry, encLabel, encCode, 'nn_encode'),
       mkAsync(device, entry, updLabel, updCode, 'nn_update'),
       mkAsync(device, entry, 'nnFinish', nnFinishWgsl, 'nn_scale_head'),
@@ -363,6 +375,7 @@ export async function getCorePipelinesAsync(
       pNnReducePeak,
       pNnReduceSq,
       pNnReduceFinalize,
+      pNnReduceSingleWg,
       pNnEncode,
       pNnUpdate,
       pNnScaleHead,
@@ -645,9 +658,13 @@ export async function getTelemetryPipelinesAsync(device: GPUDevice): Promise<Tel
   return entry.telemetryPromise;
 }
 
-export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
+export function getRigidPipelinesSync(
+  device: GPUDevice,
+  precision: 'fp32' | 'f16' = 'fp32',
+): RigidPipelines {
   const entry = getEntry(device);
-  if (entry.rigid) return entry.rigid;
+  const existing = precision === 'f16' ? entry.rigidF16 : entry.rigidFp32;
+  if (existing) return existing;
   const bpLayout = mkBgl(device, 'bgl-rigidBroadphase', [
     'uniform',
     'read-only-storage',
@@ -658,6 +675,12 @@ export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
     'storage',
     'storage',
   ]);
+  const encLabel = precision === 'f16' ? 'rigidNnEncodeF16' : 'rigidNnEncode';
+  const encCode = precision === 'f16' ? rigidNnEncodeF16Wgsl : rigidNnEncodeWgsl;
+  const updLabel = precision === 'f16' ? 'rigidNnUpdateF16' : 'rigidNnUpdate';
+  const updCode = precision === 'f16' ? rigidNnUpdateF16Wgsl : rigidNnUpdateWgsl;
+  const sclLabel = precision === 'f16' ? 'rigidNnScaleF16' : 'rigidNnScale';
+  const sclCode = precision === 'f16' ? rigidNnScaleF16Wgsl : rigidNnScaleWgsl;
   const built: RigidPipelines = {
     bglBroadphase: bpLayout.bgl,
     pPredict: mkSync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
@@ -680,22 +703,30 @@ export function getRigidPipelinesSync(device: GPUDevice): RigidPipelines {
     pTransportGrad: mkSync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
     pAccumSq: mkSync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
     pBuildFeatures: mkSync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
-    pNnEncode: mkSync(device, entry, 'rigidNnEncode', rigidNnEncodeWgsl, 'rigid_nn_encode'),
-    pNnUpdate: mkSync(device, entry, 'rigidNnUpdate', rigidNnUpdateWgsl, 'rigid_nn_update'),
-    pNnScale: mkSync(device, entry, 'rigidNnScale', rigidNnScaleWgsl, 'rigid_nn_scale'),
+    pPreSingleWg: mkSync(device, entry, 'rigidNnPreSingleWg', rigidNnPreSingleWgWgsl, 'rigid_pre_single_wg'),
+    pNnEncode: mkSync(device, entry, encLabel, encCode, 'rigid_nn_encode'),
+    pNnUpdate: mkSync(device, entry, updLabel, updCode, 'rigid_nn_update'),
+    pNnScale: mkSync(device, entry, sclLabel, sclCode, 'rigid_nn_scale'),
     pApplyCheck: mkSync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
     pCommitHistory: mkSync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
+    pApplyCommitSingleWg: mkSync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
     pFinalize: mkSync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
   };
-  entry.rigid = built;
+  if (precision === 'f16') entry.rigidF16 = built;
+  else entry.rigidFp32 = built;
   return built;
 }
 
-export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPipelines> {
+export async function getRigidPipelinesAsync(
+  device: GPUDevice,
+  precision: 'fp32' | 'f16' = 'fp32',
+): Promise<RigidPipelines> {
   const entry = getEntry(device);
-  if (entry.rigid) return entry.rigid;
-  if (entry.rigidPromise) return entry.rigidPromise;
-  entry.rigidPromise = (async () => {
+  const existing = precision === 'f16' ? entry.rigidF16 : entry.rigidFp32;
+  if (existing) return existing;
+  const inflight = precision === 'f16' ? entry.rigidF16Promise : entry.rigidFp32Promise;
+  if (inflight) return inflight;
+  const p = (async () => {
     const bpLayout = mkBgl(device, 'bgl-rigidBroadphase', [
       'uniform',
       'read-only-storage',
@@ -706,6 +737,12 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       'storage',
       'storage',
     ]);
+    const encLabel = precision === 'f16' ? 'rigidNnEncodeF16' : 'rigidNnEncode';
+    const encCode = precision === 'f16' ? rigidNnEncodeF16Wgsl : rigidNnEncodeWgsl;
+    const updLabel = precision === 'f16' ? 'rigidNnUpdateF16' : 'rigidNnUpdate';
+    const updCode = precision === 'f16' ? rigidNnUpdateF16Wgsl : rigidNnUpdateWgsl;
+    const sclLabel = precision === 'f16' ? 'rigidNnScaleF16' : 'rigidNnScale';
+    const sclCode = precision === 'f16' ? rigidNnScaleF16Wgsl : rigidNnScaleWgsl;
     const [
       pPredict,
       pJointAngles,
@@ -727,11 +764,13 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       pTransportGrad,
       pAccumSq,
       pBuildFeatures,
+      pPreSingleWg,
       pNnEncode,
       pNnUpdate,
       pNnScale,
       pApplyCheck,
       pCommitHistory,
+      pApplyCommitSingleWg,
       pFinalize,
     ] = await Promise.all([
       mkAsync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
@@ -754,14 +793,16 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       mkAsync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
       mkAsync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
       mkAsync(device, entry, 'rigidNnFeatures', rigidNnFeaturesWgsl, 'rigid_build_features'),
-      mkAsync(device, entry, 'rigidNnEncode', rigidNnEncodeWgsl, 'rigid_nn_encode'),
-      mkAsync(device, entry, 'rigidNnUpdate', rigidNnUpdateWgsl, 'rigid_nn_update'),
-      mkAsync(device, entry, 'rigidNnScale', rigidNnScaleWgsl, 'rigid_nn_scale'),
+      mkAsync(device, entry, 'rigidNnPreSingleWg', rigidNnPreSingleWgWgsl, 'rigid_pre_single_wg'),
+      mkAsync(device, entry, encLabel, encCode, 'rigid_nn_encode'),
+      mkAsync(device, entry, updLabel, updCode, 'rigid_nn_update'),
+      mkAsync(device, entry, sclLabel, sclCode, 'rigid_nn_scale'),
       mkAsync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
       mkAsync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
+      mkAsync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
       mkAsync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
     ]);
-    entry.rigid = {
+    const built: RigidPipelines = {
       bglBroadphase: bpLayout.bgl,
       pPredict,
       pJointAngles,
@@ -783,21 +824,28 @@ export async function getRigidPipelinesAsync(device: GPUDevice): Promise<RigidPi
       pTransportGrad,
       pAccumSq,
       pBuildFeatures,
+      pPreSingleWg,
       pNnEncode,
       pNnUpdate,
       pNnScale,
       pApplyCheck,
       pCommitHistory,
+      pApplyCommitSingleWg,
       pFinalize,
     };
-    return entry.rigid;
+    if (precision === 'f16') entry.rigidF16 = built;
+    else entry.rigidFp32 = built;
+    return built;
   })();
-  return entry.rigidPromise;
+  if (precision === 'f16') entry.rigidF16Promise = p;
+  else entry.rigidFp32Promise = p;
+  return p;
 }
 
 export async function preloadPipelineGroups(
   device: GPUDevice,
   groups: readonly PipelineGroupName[],
+  precision: 'fp32' | 'f16' = 'fp32',
 ): Promise<void> {
   const tasks: Promise<unknown>[] = [];
   for (const g of groups) {
@@ -807,7 +855,7 @@ export async function preloadPipelineGroups(
     else if (g === 'trimesh') tasks.push(getTriMeshPipelinesAsync(device));
     else if (g === 'skinning') tasks.push(getSkinningPipelinesAsync(device));
     else if (g === 'telemetry') tasks.push(getTelemetryPipelinesAsync(device));
-    else if (g === 'rigid') tasks.push(getRigidPipelinesAsync(device));
+    else if (g === 'rigid') tasks.push(getRigidPipelinesAsync(device, precision));
   }
   await Promise.all(tasks);
 }

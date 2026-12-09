@@ -118,6 +118,7 @@ async function main(): Promise<void> {
   let nanResets = 0;
   let queue: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void)[] = [];
+  let prev = performance.now();
 
   async function load(id: StudyId, keepCamera: boolean): Promise<void> {
     ready = false;
@@ -162,6 +163,8 @@ async function main(): Promise<void> {
     lagAvg = 2;
     stampStep.fill(-1);
     stampTime.fill(-1);
+    resetGovernor();
+    prev = performance.now();
     study = next;
     ready = true;
   }
@@ -427,6 +430,19 @@ async function main(): Promise<void> {
     wall: 0,
     realTimeFactor: 1,
   };
+  function resetGovernor(): void {
+    governor.cap = MAX_SUBSTEPS;
+    governor.winFrames = 0;
+    governor.winTime = 0;
+    governor.good = 0;
+    governor.hold = 4;
+    governor.frozen = 0;
+    governor.settle = 1;
+    governor.before = 0;
+    governor.simAdvanced = 0;
+    governor.wall = 0;
+    governor.realTimeFactor = 1;
+  }
   function govern(rawDt: number): void {
     const g = governor;
     g.winFrames++;
@@ -466,7 +482,7 @@ async function main(): Promise<void> {
   renderer.render(scene, camera);
   veil?.classList.add('gone');
 
-  let prev = performance.now();
+  prev = performance.now();
   let frame = 0;
   let fpsFrames = 0;
   let fpsTime = prev;

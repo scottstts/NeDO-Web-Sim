@@ -4042,25 +4042,34 @@ export class NedoWorld implements World {
       let remaining = count;
       while (remaining > 0) {
         const batch = Math.min(remaining, 16);
+        const isLastBatch = remaining === batch;
         const encoder = this.device.createCommandEncoder({ label: 'nedo-world-step' });
         this.encodeStep(encoder, batch);
+        // Batch non-blocking overflow counter copies into the same command encoder (zero extra queue.submit!)
+        const defOvCaps =
+          isLastBatch && this.contact.selfContact && this.gpu.hasTopology
+            ? this.gpu.encodeOverflowCopyIfIdle(encoder)
+            : null;
+        const rigPipe =
+          isLastBatch && this.rigidCfg.rigidContact && this.rigidBodies.length > 0
+            ? this.gpu.getRigidPipeline()
+            : null;
+        const rigOvTopo = rigPipe ? rigPipe.encodeOverflowCopyIfIdle(encoder) : null;
         this.device.queue.submit([encoder.finish()]);
         this.gpu.schedulePostSubmitTasks();
+        if (defOvCaps) {
+          const token = this._overflowStepToken;
+          this.gpu.finishOverflowPollAsync(defOvCaps, (vtOv, eeOv, vtCap, eeCap) => {
+            this.consumeOverflowIncident(token, vtOv, eeOv, vtCap, eeCap);
+          });
+        }
+        if (rigPipe && rigOvTopo) {
+          const rigToken = this._rigidOverflowStepToken;
+          rigPipe.finishOverflowPollAsync(rigOvTopo, (pairOv, contactOv, pairCap, contactCap) => {
+            this.consumeRigidOverflowIncident(rigToken, pairOv, contactOv, pairCap, contactCap);
+          });
+        }
         remaining -= batch;
-      }
-      // Non-blocking background overflow watchdog so games that never poll readDiagnostics()
-      // still detect & recover from contact pair buffer overflow automatically.
-      if (this.contact.selfContact && this.gpu.hasTopology) {
-        const token = this._overflowStepToken;
-        this.gpu.pollOverflowAsync((vtOv, eeOv, vtCap, eeCap) => {
-          this.consumeOverflowIncident(token, vtOv, eeOv, vtCap, eeCap);
-        });
-      }
-      if (this.rigidCfg.rigidContact && this.rigidBodies.length > 0) {
-        const rigToken = this._rigidOverflowStepToken;
-        this.gpu.getRigidPipeline()?.pollOverflowAsync((pairOv, contactOv, pairCap, contactCap) => {
-          this.consumeRigidOverflowIncident(rigToken, pairOv, contactOv, pairCap, contactCap);
-        });
       }
       // Non-blocking sleep monitor when sleeping.enabled === true
       if (this.sleepingCfg.enabled && this.gpu.hasTopology) {
@@ -4665,7 +4674,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     const rOpt = typeof options.rigid === 'object' ? options.rigid : {};
     rigidWeights = rOpt.weights
       ? await resolveWeights(rOpt.weights)
-      : await loadRigidWeights('fp32');
+      : await loadRigidWeights(effectivePrecision === 'f16' ? 'fp16' : 'fp32');
     if (rigidWeights.modelKind !== 'rigid') {
       throw new ConfigValidationError(
         `rigid.weights must be a NEDW v2 'rigid' checkpoint (got modelKind='${rigidWeights.modelKind}').`,

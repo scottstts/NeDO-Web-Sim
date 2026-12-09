@@ -134,7 +134,7 @@ export async function buildMobile(ctx: StudyContext): Promise<Study> {
     bodyContactStiffness: 4000,
     rigidContactStiffness: 2e4,
     selfContact: true,
-    queryRadius: 0.018,
+    queryRadius: 0.025,
     clothContactRadius: 0.0025,
     clothContactStiffness: 1500,
   });

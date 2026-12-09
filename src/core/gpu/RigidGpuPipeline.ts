@@ -11,7 +11,13 @@
  */
 
 import type { ParsedNedoWeights } from '../weights.ts';
-import { alignBufferSize, createStorageBuffer, createStorageBufferWithData } from './deviceUtils.ts';
+import {
+  alignBufferSize,
+  createStorageBuffer,
+  createStorageBufferWithData,
+  packRigidWeightsForGpu,
+  packRigidWeightsForGpuF16,
+} from './deviceUtils.ts';
 import { buildMeshGraphCSR } from '../mesh/topology.ts';
 import { getRigidPipelinesSync, type RigidPipelines } from './pipelineCache.ts';
 
@@ -130,11 +136,13 @@ interface RigidTopologyResources {
   bgTransportGrad: GPUBindGroup;
   bgAccumSq: GPUBindGroup;
   bgBuildFeatures: GPUBindGroup;
+  bgPreSingleWg: GPUBindGroup;
   bgNnEncode: GPUBindGroup;
   bgNnUpdate: GPUBindGroup;
   bgNnScale: GPUBindGroup;
   bgApplyCheck: GPUBindGroup;
   bgCommitHistory: GPUBindGroup;
+  bgApplyCommitSingleWg: GPUBindGroup;
   bgFinalize: GPUBindGroup;
   // Cached dynamic-partner bind groups
   bgPlaneContacts: GPUBindGroup | null;
@@ -206,12 +214,15 @@ export class RigidGpuPipeline {
   private topo: RigidTopologyResources | null = null;
   private disposed = false;
 
-  constructor(device: GPUDevice, weights: ParsedNedoWeights) {
+  constructor(device: GPUDevice, weights: ParsedNedoWeights, precision: 'fp32' | 'f16' = 'fp32') {
     this.device = device;
     this.weights = weights;
-    this.pipes = getRigidPipelinesSync(device);
+    this.pipes = getRigidPipelinesSync(device, precision);
 
-    this.weightsBuf = createStorageBufferWithData(device, 'nedo-rigid-weights', weights.fp32);
+    this.weightsBuf =
+      precision === 'f16'
+        ? createStorageBufferWithData(device, 'nedo-rigid-weights-f16', packRigidWeightsForGpuF16(weights.fp32))
+        : createStorageBufferWithData(device, 'nedo-rigid-weights-fp32', packRigidWeightsForGpu(weights.fp32));
 
     const mkUniform = (bytes: number, label: string) =>
       device.createBuffer({
@@ -589,6 +600,17 @@ export class RigidGpuPipeline {
         objMeta,
         features,
       ]),
+      bgPreSingleWg: mkBg(p.pPreSingleWg, [
+        this.uPre,
+        bodyPose,
+        bodyMassProps,
+        bodyForceTorque,
+        histRot,
+        histData,
+        gradBody,
+        objMeta,
+        features,
+      ]),
       bgNnEncode: mkBg(p.pNnEncode, [this.uNn, features, this.weightsBuf, h0V]),
       bgNnUpdate: mkBg(p.pNnUpdate, [
         this.uNn,
@@ -618,6 +640,16 @@ export class RigidGpuPipeline {
         groupState,
         histData,
         objStats,
+      ]),
+      bgApplyCommitSingleWg: mkBg(p.pApplyCommitSingleWg, [
+        this.uApply,
+        histRot,
+        bodyMassProps,
+        gradBody,
+        dirProp,
+        bodyPose,
+        groupState,
+        histData,
       ]),
       bgFinalize: mkBg(p.pFinalize, [
         this.uFinalize,
@@ -1167,17 +1199,25 @@ export class RigidGpuPipeline {
       pass.dispatchWorkgroups(wgBodiesOrGroups);
     }
 
-    pass.setPipeline(this.pipes.pTransportGrad);
-    pass.setBindGroup(0, t.bgTransportGrad);
-    pass.dispatchWorkgroups(wgBodies);
+    const singleWg = t.numBodies <= 64 && t.numObjects <= 64 && t.numGroups <= 64;
 
-    pass.setPipeline(this.pipes.pAccumSq);
-    pass.setBindGroup(0, t.bgAccumSq);
-    pass.dispatchWorkgroups(wgBodies);
+    if (singleWg) {
+      pass.setPipeline(this.pipes.pPreSingleWg);
+      pass.setBindGroup(0, t.bgPreSingleWg);
+      pass.dispatchWorkgroups(1);
+    } else {
+      pass.setPipeline(this.pipes.pTransportGrad);
+      pass.setBindGroup(0, t.bgTransportGrad);
+      pass.dispatchWorkgroups(wgBodies);
 
-    pass.setPipeline(this.pipes.pBuildFeatures);
-    pass.setBindGroup(0, t.bgBuildFeatures);
-    pass.dispatchWorkgroups(wgBodies);
+      pass.setPipeline(this.pipes.pAccumSq);
+      pass.setBindGroup(0, t.bgAccumSq);
+      pass.dispatchWorkgroups(wgBodies);
+
+      pass.setPipeline(this.pipes.pBuildFeatures);
+      pass.setBindGroup(0, t.bgBuildFeatures);
+      pass.dispatchWorkgroups(wgBodies);
+    }
 
     pass.setPipeline(this.pipes.pNnEncode);
     pass.setBindGroup(0, t.bgNnEncode);
@@ -1191,13 +1231,19 @@ export class RigidGpuPipeline {
     pass.setBindGroup(0, t.bgNnScale);
     pass.dispatchWorkgroups(t.numGroups);
 
-    pass.setPipeline(this.pipes.pApplyCheck);
-    pass.setBindGroup(0, t.bgApplyCheck);
-    pass.dispatchWorkgroups(wgBodies);
+    if (singleWg) {
+      pass.setPipeline(this.pipes.pApplyCommitSingleWg);
+      pass.setBindGroup(0, t.bgApplyCommitSingleWg);
+      pass.dispatchWorkgroups(1);
+    } else {
+      pass.setPipeline(this.pipes.pApplyCheck);
+      pass.setBindGroup(0, t.bgApplyCheck);
+      pass.dispatchWorkgroups(wgBodies);
 
-    pass.setPipeline(this.pipes.pCommitHistory);
-    pass.setBindGroup(0, t.bgCommitHistory);
-    pass.dispatchWorkgroups(wgBodiesOrGroups);
+      pass.setPipeline(this.pipes.pCommitHistory);
+      pass.setBindGroup(0, t.bgCommitHistory);
+      pass.dispatchWorkgroups(wgBodiesOrGroups);
+    }
   }
 
   encodeFinalizeInPass(pass: GPUComputePassEncoder): void {
@@ -1374,16 +1420,18 @@ export class RigidGpuPipeline {
     };
   }
 
-  pollOverflowAsync(
+  encodeOverflowCopyIfIdle(encoder: GPUCommandEncoder): RigidTopologyResources | null {
+    const t = this.topo;
+    if (this.disposed || !t || !t.rigidContactEnabled || t.numShapes === 0 || this.overflowPollInFlight) return null;
+    this.overflowPollInFlight = true;
+    encoder.copyBufferToBuffer(t.rigidContactMeta, 0, this.overflowStagingBuf, 0, 16);
+    return t;
+  }
+
+  finishOverflowPollAsync(
+    expectedTopo: RigidTopologyResources,
     onOverflow: (pairOv: number, contactOv: number, pairCap: number, contactCap: number) => void,
   ): void {
-    const t = this.topo;
-    if (this.disposed || !t || !t.rigidContactEnabled || t.numShapes === 0 || this.overflowPollInFlight) return;
-    this.overflowPollInFlight = true;
-    const expectedTopo = t;
-    const enc = this.device.createCommandEncoder({ label: 'rigid-overflow-poll' });
-    enc.copyBufferToBuffer(t.rigidContactMeta, 0, this.overflowStagingBuf, 0, 16);
-    this.device.queue.submit([enc.finish()]);
     this.overflowStagingBuf
       .mapAsync(GPUMapMode.READ)
       .then(() => {
@@ -1408,6 +1456,16 @@ export class RigidGpuPipeline {
       .catch(() => {
         this.overflowPollInFlight = false;
       });
+  }
+
+  pollOverflowAsync(
+    onOverflow: (pairOv: number, contactOv: number, pairCap: number, contactCap: number) => void,
+  ): void {
+    const enc = this.device.createCommandEncoder({ label: 'rigid-overflow-poll' });
+    const topo = this.encodeOverflowCopyIfIdle(enc);
+    if (!topo) return;
+    this.device.queue.submit([enc.finish()]);
+    this.finishOverflowPollAsync(topo, onOverflow);
   }
 
   private destroyTopology(retire = false): void {

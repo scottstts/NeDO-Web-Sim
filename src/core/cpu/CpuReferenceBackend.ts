@@ -460,7 +460,7 @@ export function stepCpuReference(
     refreshSnapshot(candidate);
   }
   if (datEnabled) {
-    const predictSweeps = hasSurface && exactRefresh ? 8 : 1;
+    const predictSweeps = hasSurface && exactRefresh ? 3 : 1;
     for (let sw = 0; sw < predictSweeps; sw++) {
       const needsRef = datProjectCpu(
         candidate,

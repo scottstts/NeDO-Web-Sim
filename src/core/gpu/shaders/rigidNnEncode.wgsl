@@ -1,6 +1,7 @@
 // NeDORigid Stage 1 GNN: input_encoder(42 -> 192 -> 192, SiLU) + LayerNorm1 -> rigidH0V.
-// @workgroup_size(48): 1 body per workgroup, each thread owns 4 consecutive channels (48 * 4 = 192).
-// Shared memory: sFeat[42] + sVec[192] + sRed[48] = 1,128 bytes.
+// @workgroup_size(192): 1 body per workgroup (6 exact 32-wide SIMDgroups), 1 channel per thread.
+// Weights are transposed [in, out] for 100% unit-stride coalesced loads across all 192 threads.
+// Shared memory: sFeat[42] + sVec[192] + sRed[192] = 1,704 bytes.
 // Storage buffers: 3 (<= 8 WebGPU baseline limit).
 
 struct RigidNnParams {
@@ -21,87 +22,96 @@ const LN_EPS: f32 = 1e-5;
 @group(0) @binding(0) var<uniform> params: RigidNnParams;
 @group(0) @binding(1) var<storage, read> rigidFeatures: array<f32>;
 @group(0) @binding(2) var<storage, read> rigidWeights: array<f32>;
-@group(0) @binding(3) var<storage, read_write> rigidH0V: array<vec4<f32>>; // B * 96 (48 h0 + 48 v)
+@group(0) @binding(3) var<storage, read_write> rigidH0V: array<f32>; // B * 384 (192 h0 + 192 v)
 
 var<workgroup> sFeat: array<f32, 42>;
 var<workgroup> sVec: array<f32, 192>;
-var<workgroup> sRed: array<f32, 48>;
+var<workgroup> sRed: array<f32, 192>;
 
 fn silu(x: f32) -> f32 {
   return x / (1.0 + exp(-clamp(x, -40.0, 40.0)));
 }
 
-@compute @workgroup_size(48)
+@compute @workgroup_size(192)
 fn rigid_nn_encode(
   @builtin(workgroup_id) wgId: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let b = wgId.x;
   if (b >= params.numBodies) { return; }
-  let t = lid.x; // 0..47
-  let c0 = t * 4u;
+  let t = lid.x; // 0..191
 
   if (t < 42u) {
     sFeat[t] = rigidFeatures[b * 42u + t];
   }
   workgroupBarrier();
 
-  // Linear(42 -> 192) + SiLU
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_ENC0_B + o];
-    let row = W_ENC0_W + o * 42u;
-    for (var k = 0u; k < 42u; k = k + 1u) {
-      acc = fma(rigidWeights[row + k], sFeat[k], acc);
-    }
-    sVec[o] = silu(acc);
+  // Linear(42 -> 192) + SiLU (transposed [42, 192], 100% coalesced)
+  var a0 = rigidWeights[W_ENC0_B + t];
+  var a1 = 0.0;
+  var a2 = 0.0;
+  var a3 = 0.0;
+  for (var k = 0u; k < 40u; k = k + 4u) {
+    let base = W_ENC0_W + k * 192u + t;
+    a0 = fma(rigidWeights[base + 0u], sFeat[k + 0u], a0);
+    a1 = fma(rigidWeights[base + 192u], sFeat[k + 1u], a1);
+    a2 = fma(rigidWeights[base + 384u], sFeat[k + 2u], a2);
+    a3 = fma(rigidWeights[base + 576u], sFeat[k + 3u], a3);
   }
+  let base40 = W_ENC0_W + 40u * 192u + t;
+  a0 = fma(rigidWeights[base40 + 0u], sFeat[40u], a0);
+  a1 = fma(rigidWeights[base40 + 192u], sFeat[41u], a1);
+  sVec[t] = silu((a0 + a1) + (a2 + a3));
   workgroupBarrier();
 
-  // Linear(192 -> 192) -> h0
-  var h = vec4<f32>(0.0);
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_ENC2_B + o];
-    let row = W_ENC2_W + o * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sVec[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sVec[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sVec[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sVec[k + 3u], acc);
-    }
-    h[j] = acc;
+  // Linear(192 -> 192) -> h0 (transposed [192, 192], 100% coalesced)
+  var h0 = rigidWeights[W_ENC2_B + t];
+  var h1 = 0.0;
+  var h2 = 0.0;
+  var h3 = 0.0;
+  for (var k = 0u; k < 192u; k = k + 4u) {
+    let base = W_ENC2_W + k * 192u + t;
+    h0 = fma(rigidWeights[base + 0u], sVec[k + 0u], h0);
+    h1 = fma(rigidWeights[base + 192u], sVec[k + 1u], h1);
+    h2 = fma(rigidWeights[base + 384u], sVec[k + 2u], h2);
+    h3 = fma(rigidWeights[base + 576u], sVec[k + 3u], h3);
   }
+  let h = (h0 + h1) + (h2 + h3);
 
-  let outBase = b * 96u;
+  let outBase = b * 384u;
   rigidH0V[outBase + t] = h;
 
-  // LayerNorm1(h0) -> v
-  sRed[t] = h.x + h.y + h.z + h.w;
+  // LayerNorm1(h0) -> v (parallel 192-thread tree reduction in FP32)
+  sRed[t] = h;
   workgroupBarrier();
-  var mean = 0.0;
-  for (var i = 0u; i < 48u; i = i + 1u) { mean = mean + sRed[i]; }
-  mean = mean * (1.0 / 192.0);
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 128u]; }
   workgroupBarrier();
-  let d = h - vec4<f32>(mean);
-  sRed[t] = dot(d, d);
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 64u]; }
   workgroupBarrier();
-  var varSum = 0.0;
-  for (var i = 0u; i < 48u; i = i + 1u) { varSum = varSum + sRed[i]; }
+  if (t < 32u) { sRed[t] = sRed[t] + sRed[t + 32u]; }
   workgroupBarrier();
-  let invStd = inverseSqrt(varSum * (1.0 / 192.0) + LN_EPS);
+  if (t < 16u) { sRed[t] = sRed[t] + sRed[t + 16u]; }
+  workgroupBarrier();
+  if (t < 8u) { sRed[t] = sRed[t] + sRed[t + 8u]; }
+  workgroupBarrier();
+  let mean = (sRed[0] + sRed[1] + sRed[2] + sRed[3] + sRed[4] + sRed[5] + sRed[6] + sRed[7]) * (1.0 / 192.0);
+  workgroupBarrier();
 
-  let nw = vec4<f32>(
-    rigidWeights[W_NORM1_W + c0 + 0u],
-    rigidWeights[W_NORM1_W + c0 + 1u],
-    rigidWeights[W_NORM1_W + c0 + 2u],
-    rigidWeights[W_NORM1_W + c0 + 3u],
-  );
-  let nb = vec4<f32>(
-    rigidWeights[W_NORM1_B + c0 + 0u],
-    rigidWeights[W_NORM1_B + c0 + 1u],
-    rigidWeights[W_NORM1_B + c0 + 2u],
-    rigidWeights[W_NORM1_B + c0 + 3u],
-  );
-  rigidH0V[outBase + 48u + t] = d * invStd * nw + nb;
+  let d = h - mean;
+  sRed[t] = d * d;
+  workgroupBarrier();
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 128u]; }
+  workgroupBarrier();
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 64u]; }
+  workgroupBarrier();
+  if (t < 32u) { sRed[t] = sRed[t] + sRed[t + 32u]; }
+  workgroupBarrier();
+  if (t < 16u) { sRed[t] = sRed[t] + sRed[t + 16u]; }
+  workgroupBarrier();
+  if (t < 8u) { sRed[t] = sRed[t] + sRed[t + 8u]; }
+  workgroupBarrier();
+  let varVal = (sRed[0] + sRed[1] + sRed[2] + sRed[3] + sRed[4] + sRed[5] + sRed[6] + sRed[7]) * (1.0 / 192.0);
+  let invStd = inverseSqrt(varVal + LN_EPS);
+
+  rigidH0V[outBase + 192u + t] = d * invStd * rigidWeights[W_NORM1_W + t] + rigidWeights[W_NORM1_B + t];
 }

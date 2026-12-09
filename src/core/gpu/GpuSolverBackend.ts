@@ -454,7 +454,7 @@ export class GpuSolverBackend {
         : (preloadGroups ?? []);
     const [core] = await Promise.all([
       getCorePipelinesAsync(device, precision),
-      groups.length > 0 ? preloadPipelineGroups(device, groups) : Promise.resolve(),
+      groups.length > 0 ? preloadPipelineGroups(device, groups, precision) : Promise.resolve(),
     ]);
     return new GpuSolverBackend(device, weights, precision, core);
   }
@@ -464,7 +464,7 @@ export class GpuSolverBackend {
       !groups || groups === 'all'
         ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid']
         : groups;
-    await preloadPipelineGroups(this.device, list);
+    await preloadPipelineGroups(this.device, list, this.precision);
   }
 
   private getClothP(): ClothPipelines {
@@ -1276,7 +1276,7 @@ export class GpuSolverBackend {
 
   initRigidPipeline(weights: ParsedNedoWeights): RigidGpuPipeline {
     if (!this.rigid) {
-      this.rigid = new RigidGpuPipeline(this.device, weights);
+      this.rigid = new RigidGpuPipeline(this.device, weights, this.precision);
     }
     return this.rigid;
   }
@@ -1411,22 +1411,21 @@ export class GpuSolverBackend {
   }
 
   /**
-   * Non-blocking single-in-flight check of GPU overflow counters (`counters[2..3]`).
-   * Never stalls the main thread; returns `null` if a poll is already in flight or topology is empty.
+   * Encode the 16-byte GPU overflow-counter copy into an existing command encoder if idle.
+   * Call `finishOverflowPollAsync()` immediately after submitting that encoder.
    */
-  pollOverflowAsync(
+  encodeOverflowCopyIfIdle(encoder: GPUCommandEncoder): { vtCap: number; eeCap: number } | null {
+    if (this.disposed || this.overflowPollInFlight || !this.res) return null;
+    const r = this.res;
+    this.overflowPollInFlight = true;
+    encoder.copyBufferToBuffer(r.counters, 0, this.overflowStagingBuf, 0, 16);
+    return { vtCap: r.vtCap, eeCap: r.eeCap };
+  }
+
+  finishOverflowPollAsync(
+    caps: { vtCap: number; eeCap: number },
     onResult: (vtOverflow: number, eeOverflow: number, vtCapacity: number, eeCapacity: number) => void,
   ): void {
-    if (this.disposed || this.overflowPollInFlight || !this.res) return;
-    const r = this.res;
-    const vtCap = r.vtCap;
-    const eeCap = r.eeCap;
-    this.overflowPollInFlight = true;
-
-    const enc = this.device.createCommandEncoder({ label: 'nedo-overflow-poll' });
-    enc.copyBufferToBuffer(r.counters, 0, this.overflowStagingBuf, 0, 16);
-    this.device.queue.submit([enc.finish()]);
-
     this.overflowStagingBuf
       .mapAsync(GPUMapMode.READ, 0, 16)
       .then(() => {
@@ -1441,12 +1440,26 @@ export class GpuSolverBackend {
         this.overflowStagingBuf.unmap();
         this.overflowPollInFlight = false;
         if (vtOv > 0 || eeOv > 0) {
-          onResult(vtOv, eeOv, vtCap, eeCap);
+          onResult(vtOv, eeOv, caps.vtCap, caps.eeCap);
         }
       })
       .catch(() => {
         this.overflowPollInFlight = false;
       });
+  }
+
+  /**
+   * Non-blocking single-in-flight check of GPU overflow counters (`counters[2..3]`).
+   * Never stalls the main thread; returns immediately if a poll is already in flight or topology is empty.
+   */
+  pollOverflowAsync(
+    onResult: (vtOverflow: number, eeOverflow: number, vtCapacity: number, eeCapacity: number) => void,
+  ): void {
+    const enc = this.device.createCommandEncoder({ label: 'nedo-overflow-poll' });
+    const caps = this.encodeOverflowCopyIfIdle(enc);
+    if (!caps) return;
+    this.device.queue.submit([enc.finish()]);
+    this.finishOverflowPollAsync(caps, onResult);
   }
 
   growPairBuffers(newVtCap: number, newEeCap: number): { vtCapacity: number; eeCapacity: number } {
@@ -1982,7 +1995,7 @@ export class GpuSolverBackend {
         this.hasInitialSnapshot = true;
       }
       if (cfg.dat) {
-        const predictSweeps = (doSelf && exactRefresh) ? 8 : 1;
+        const predictSweeps = (doSelf && exactRefresh) ? 3 : 1;
         for (let sw = 0; sw < predictSweeps; sw++) {
           this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard);
         }
@@ -2094,17 +2107,23 @@ export class GpuSolverBackend {
 
         // 7a. NeDO Deformable GNN Forward + DAT / Commit
         if (runDef) {
-          pass.setPipeline(c.pNnReducePeak);
-          pass.setBindGroup(0, res.bgNnReduce);
-          pass.dispatchWorkgroups(vertWg128);
+          if (res.numVerts <= 4096 && res.numGroups <= 8) {
+            pass.setPipeline(c.pNnReduceSingleWg);
+            pass.setBindGroup(0, res.bgNnReduce);
+            pass.dispatchWorkgroups(1);
+          } else {
+            pass.setPipeline(c.pNnReducePeak);
+            pass.setBindGroup(0, res.bgNnReduce);
+            pass.dispatchWorkgroups(vertWg128);
 
-          pass.setPipeline(c.pNnReduceSq);
-          pass.setBindGroup(0, res.bgNnReduce);
-          pass.dispatchWorkgroups(vertWg128);
+            pass.setPipeline(c.pNnReduceSq);
+            pass.setBindGroup(0, res.bgNnReduce);
+            pass.dispatchWorkgroups(vertWg128);
 
-          pass.setPipeline(c.pNnReduceFinalize);
-          pass.setBindGroup(0, res.bgNnReduce);
-          pass.dispatchWorkgroups(groupWg);
+            pass.setPipeline(c.pNnReduceFinalize);
+            pass.setBindGroup(0, res.bgNnReduce);
+            pass.dispatchWorkgroups(groupWg);
+          }
 
           pass.setPipeline(c.pNnEncode);
           pass.setBindGroup(0, res.bgNnEncode);

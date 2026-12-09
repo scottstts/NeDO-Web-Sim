@@ -229,7 +229,7 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
          b. eval_vertex_grad          (inertia + gravity + extForce + analytic colliders
                                        + gather corner grads) -> gradBuf
          c. eval_springs_and_contacts (stitches/grabs + indirect VT/EE contact & friction)
-         d. nn_reduce                 (mask pinned, per-group peak & sum_sq partials)
+         d. nn_reduce                 (mask pinned, per-group peak & sum_sq; single-WG fused for V<=4096, G<=8)
          e. nn_encode                 (finalize group RMS, 9D features, 9->96->96 + norm1 -> h0, v)
          f. nn_graph_update           (CSR neighbor mean, proj + norm2 + 96->384->96 GELU
                                        + out_norm, direction head, workgroup pool partials)
@@ -401,7 +401,7 @@ export interface World {
   /** Runs exactly `count` fixed substeps synchronously onto the GPU queue. */
   step(count?: number): void;
   /** Bare WebGPU power-user hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting. */
-  encodeStep(encoder: GPUCommandEncoder, count?: number): void;
+  encodeStep(encoder: GPUCommandEncoder, count?: number, options?: { exportRender?: boolean }): void;
 
   setGravity(g: readonly [number, number, number]): void;
   setSolverIterations(iterations: number): void;
@@ -670,14 +670,16 @@ To support dynamic rigid bodies, multi-body stacking, articulated chains/gripper
 - `scripts/convert-newton-checkpoint.py` converts PyTorch checkpoints using only Python stdlib (`zipfile`, `pickletools`, `struct`, `hashlib` — zero `pickle.load` execution) and bundles:
   - `assets/weights/nedo-rigid-pr8.{fp32,fp16}.nedw` (`455,048` params, `input=42, width=192, depth=1, vec=6, scale=2, historyWindow=3, log_reciprocal`).
   - `assets/weights/nedo-deformable-local-pr8.{fp32,fp16}.nedw` (`113,380` params, experimental PR #8 local deformable checkpoint).
-- Rigid weights are **lazy-loaded** only when `createWorld({ rigid: true | RigidOptions })` is requested (or via `loadRigidWeights()` from `nedo-web-sim/weights`), adding zero download/memory cost to deformable-only apps.
+- Rigid weights are **lazy-loaded** only when `createWorld({ rigid: true | RigidOptions })` is requested (or via `loadRigidWeights()` from `nedo-web-sim/weights`), selecting `fp16` (889 KiB) when `precision` resolves to `'f16'` and `fp32` (1.78 MiB) otherwise, adding zero download/memory cost to deformable-only apps.
 
 ### 11.2 `NeDORigid` Solver, Joints & Two-Way Coupling (Phases 1–2)
 
 - **Neural Optimizer (`NeDORigid`)**:
   - 3-step body-frame history `(grad, unitless_dir)` parallel-transported on every iteration by `relative_rotation(q_cur, q_old)`.
   - Per-articulation (connected component of joints) translation/rotation gradient RMS normalization (`42D` soft-clipped body features) and `world` or `articulation` log-scale pooling with `log_reciprocal` response (`sign(c)·log1p(log1p(|c|))`) and `scaleCarryRatio = 1e8` carry clamping.
-  - Always executes in **FP32** on GPU even when `precision: 'auto'` / `'f16'` enables `shader-f16` on the deformable GNN.
+  - Supports both **FP32** (`@workgroup_size(192)` transposed coalesced hidden weights) and **`shader-f16`** (`@workgroup_size(192)` K-blocked `vec4<f16>` weights and native `vec4<f16>` FMAs when `precision: 'auto'` / `'f16'`), while keeping physics forces/contacts, parallel-transported history, RMS normalization, LayerNorm stats, GELU/SiLU/residuals, group pooling, `dir2`/`scale2` heads, and `log_scale` strictly in FP32.
+  - For typical scenes (`numBodies <= 64`, `numObjects <= 64`, `numGroups <= 64`), single-workgroup fused kernels (`rigidNnPreSingleWg.wgsl` and `rigidApplyCommitSingleWg.wgsl`) collapse the 3 pre-network dispatches and 2 post-network apply/commit dispatches into 1 dispatch each, with automatic fallback to multi-workgroup dispatches for larger scenes.
+  - In-place zeroing of `rigidPoolAtomic`, `rigidObjStats`, and `rigidGroupState.w` inside `rigidNnScale` and `rigidCommit` eliminates per-iteration clear dispatches.
 - **Plain-Penalty Articulation Joints (Tier 1)**:
   - `fixed`, `ball`, `revolute`, `prismatic`, and `distance` joints with optional PD drives (`driveStiffness`, `driveDamping`, live `setTargetPosition` / `setTargetVelocity` without topology rebuild) and angle/distance limits (`limitLower`, `limitUpper`, `limitStiffness`, `limitDamping`), plus `collideConnected` (default `false`).
   - Matches Newton `SolverNeDO` (`rigid_compliant_alm = False`, zero dual multipliers, zero 6×6 Hessians, zero graph coloring).
@@ -710,14 +712,14 @@ To support dynamic rigid bodies, multi-body stacking, articulated chains/gripper
 - **Force & Torque Evaluation (`rigidContactsEval.wgsl`, `rigidContacts.ts`)**:
   - Dispatched indirectly (`dispatchWorkgroupsIndirect(rigidIndirectArgs, 16)`) every NeDORigid iteration, evaluating exact Newton `body_body_contact` quadratic penalty (`ke * pen`) + approach velocity damping (`-kd * min(0, approach)`) + projected isotropic Coulomb friction (`frictionEps * dt` smooth ramp), using skeleton lever arm `xs - com` for normal torque and surface lever arm `xc - com` for friction torque.
 - **Zero Silent Overflow & Automatic Growth**:
-  - Non-blocking background overflow monitor in `world.step()` and idempotent `world.readDiagnostics()` expose `activeRigidContacts`, `rigidContactOverflow`, and `rigidContactCapacity`, emit `world.on('contactOverflow', { ..., rigidOverflow, newRigidCapacity })`, clear sticky GPU overflow counters, and grow `candidatePairs` and `rigidContacts` by `2×` (next power of 2 bounded by `maxStorageBufferBindingSize`).
+  - Non-blocking background overflow copies batched into the `nedo-world-step` command encoder in `world.step()` (zero extra `queue.submit()`) and idempotent `world.readDiagnostics()` expose `activeRigidContacts`, `rigidContactOverflow`, and `rigidContactCapacity`, emit `world.on('contactOverflow', { ..., rigidOverflow, newRigidCapacity })`, clear sticky GPU overflow counters, and grow `candidatePairs` and `rigidContacts` by `2×` (next power of 2 bounded by `maxStorageBufferBindingSize`).
 
 ### 11.4 Production Verification & WebGPU Resource Budget (Phase 4)
 
 - **Zero-Stall Readback & Three.js Binding**:
   - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation across both `WebGPURenderer` and `WebGLRenderer`.
 - **WebGPU Resource Budget**:
-  - All 23 `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps.
+  - All `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps (using command-order uniform staging and deferred retirement for dynamic buffer growth).
 - **Verification Coverage**:
   - Node unit suite (`tests/unit/rigid-{parity,world-cpu,contacts}.test.ts`): f64 central finite-difference checks on contact energy/force/torque (`< 1e-5`) and Newton's 3rd law, all 6 primitive pairs (flat, edge–edge, parallel, deep interior), pair filtering, analytic cylinder, 5-box stack (`nedo_box_stack`), and `RigidBody.reset()`.
-  - Browser WebGPU suite (`tests/browser/webgpu-rigid.spec.ts` + `demos.spec.ts`): step-1 (`< 1e-5`) & 10-step CPU↔WebGPU parity across all 6 primitive pairs, upstream 5-box stack & mixed primitive pile, non-plane analytic colliders & kinematic pushing, GPU pair filtering, GPU overflow + `2×` growth + event, coupled rigid–rigid + soft body, dynamic add/remove mid-sim, `ThreeRigidBinding` on `WebGPURenderer` & `WebGLRenderer`, `device.lost`, and all 3 `Mécanique` showcase studies.
+  - Browser WebGPU suite (`tests/browser/webgpu-rigid.spec.ts` + `demos.spec.ts`): step-1 (`< 1e-5`) & 10-step CPU↔WebGPU parity across all 6 primitive pairs, `f16` vs `fp32` NeDORigid parity on articulated chains & stacks, upstream 5-box stack & mixed primitive pile, non-plane analytic colliders & kinematic pushing, GPU pair filtering, GPU overflow + `2×` growth + event, coupled rigid–rigid + soft body, dynamic add/remove mid-sim, `ThreeRigidBinding` on `WebGPURenderer` & `WebGLRenderer`, `device.lost`, and all 3 `Mécanique` showcase studies (including zero cloth self-intersections on Mobile).

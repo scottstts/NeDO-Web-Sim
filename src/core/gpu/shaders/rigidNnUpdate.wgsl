@@ -1,8 +1,9 @@
 // NeDORigid Stage 2 GNN: CSR joint neighbor mean -> proj(192->192) -> norm2
 // -> MLP(192->768->192, exact erf-GELU) -> output_norm -> direction_head(192->192->6, tanh)
 // + group mean pool scatter into rigidPoolAtomic[G * 192].
-// @workgroup_size(48): 1 body per workgroup, 4 channels/thread.
-// Shared memory: sVec[192] + sMlp[768] + sRed[48] = 4,032 bytes.
+// @workgroup_size(192): 1 body per workgroup (6 exact 32-wide SIMDgroups), 1 channel per thread.
+// Hidden linears use transposed [in, out] weights; dir2 uses row-major [6, 192] with parallel reduction.
+// Shared memory: sVec[192] + sMlp[768] + sRed[192] = 4,608 bytes.
 // Storage buffers: 7 (<= 8 WebGPU baseline limit).
 
 struct RigidNnParams {
@@ -30,7 +31,7 @@ const LN_EPS: f32 = 1e-5;
 const INV_SQRT2: f32 = 0.7071067811865475;
 
 @group(0) @binding(0) var<uniform> params: RigidNnParams;
-@group(0) @binding(1) var<storage, read> rigidH0V: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> rigidH0V: array<f32>; // B * 384 (192 h0 + 192 v)
 @group(0) @binding(2) var<storage, read> graphRowPtr: array<u32>;
 @group(0) @binding(3) var<storage, read> graphColIdx: array<u32>;
 @group(0) @binding(4) var<storage, read> bodyMassProps: array<vec4<f32>>;
@@ -40,7 +41,7 @@ const INV_SQRT2: f32 = 0.7071067811865475;
 
 var<workgroup> sVec: array<f32, 192>;
 var<workgroup> sMlp: array<f32, 768>;
-var<workgroup> sRed: array<f32, 48>;
+var<workgroup> sRed: array<f32, 192>;
 
 fn atomicAddPool(idx: u32, val: f32) {
   if (val == 0.0) { return; }
@@ -69,156 +70,209 @@ fn gelu_exact(x: f32) -> f32 {
   return 0.5 * x * (1.0 + erf_approx(x * INV_SQRT2));
 }
 
-fn layernorm192(t: u32, val: vec4<f32>, wOff: u32, bOff: u32) -> vec4<f32> {
-  sRed[t] = val.x + val.y + val.z + val.w;
+fn layernorm192(t: u32, val: f32, wOff: u32, bOff: u32) -> f32 {
+  sRed[t] = val;
   workgroupBarrier();
-  var mean = 0.0;
-  for (var i = 0u; i < 48u; i = i + 1u) { mean = mean + sRed[i]; }
-  mean = mean * (1.0 / 192.0);
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 128u]; }
   workgroupBarrier();
-  let d = val - vec4<f32>(mean);
-  sRed[t] = dot(d, d);
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 64u]; }
   workgroupBarrier();
-  var varSum = 0.0;
-  for (var i = 0u; i < 48u; i = i + 1u) { varSum = varSum + sRed[i]; }
+  if (t < 32u) { sRed[t] = sRed[t] + sRed[t + 32u]; }
   workgroupBarrier();
-  let invStd = inverseSqrt(varSum * (1.0 / 192.0) + LN_EPS);
-  let c0 = t * 4u;
-  let w = vec4<f32>(
-    rigidWeights[wOff + c0 + 0u],
-    rigidWeights[wOff + c0 + 1u],
-    rigidWeights[wOff + c0 + 2u],
-    rigidWeights[wOff + c0 + 3u],
-  );
-  let b = vec4<f32>(
-    rigidWeights[bOff + c0 + 0u],
-    rigidWeights[bOff + c0 + 1u],
-    rigidWeights[bOff + c0 + 2u],
-    rigidWeights[bOff + c0 + 3u],
-  );
-  return d * invStd * w + b;
+  if (t < 16u) { sRed[t] = sRed[t] + sRed[t + 16u]; }
+  workgroupBarrier();
+  if (t < 8u) { sRed[t] = sRed[t] + sRed[t + 8u]; }
+  workgroupBarrier();
+  let mean = (sRed[0] + sRed[1] + sRed[2] + sRed[3] + sRed[4] + sRed[5] + sRed[6] + sRed[7]) * (1.0 / 192.0);
+  workgroupBarrier();
+
+  let d = val - mean;
+  sRed[t] = d * d;
+  workgroupBarrier();
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 128u]; }
+  workgroupBarrier();
+  if (t < 64u) { sRed[t] = sRed[t] + sRed[t + 64u]; }
+  workgroupBarrier();
+  if (t < 32u) { sRed[t] = sRed[t] + sRed[t + 32u]; }
+  workgroupBarrier();
+  if (t < 16u) { sRed[t] = sRed[t] + sRed[t + 16u]; }
+  workgroupBarrier();
+  if (t < 8u) { sRed[t] = sRed[t] + sRed[t + 8u]; }
+  workgroupBarrier();
+  let varVal = (sRed[0] + sRed[1] + sRed[2] + sRed[3] + sRed[4] + sRed[5] + sRed[6] + sRed[7]) * (1.0 / 192.0);
+  let invStd = inverseSqrt(varVal + LN_EPS);
+  return d * invStd * rigidWeights[wOff + t] + rigidWeights[bOff + t];
 }
 
-@compute @workgroup_size(48)
+@compute @workgroup_size(192)
 fn rigid_nn_update(
   @builtin(workgroup_id) wgId: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let b = wgId.x;
   if (b >= params.numBodies) { return; }
-  let t = lid.x;
-  let c0 = t * 4u;
+  let t = lid.x; // 0..191
 
   // 1. CSR joint neighbor mean of v
   let rowStart = graphRowPtr[b];
   let rowEnd = graphRowPtr[b + 1u];
   let invDeg = 1.0 / f32(max(rowEnd - rowStart, 1u));
-  var m = vec4<f32>(0.0);
+  var m = 0.0;
   for (var e = rowStart; e < rowEnd; e = e + 1u) {
     let nb = graphColIdx[e];
-    m = m + rigidH0V[nb * 96u + 48u + t];
+    m = m + rigidH0V[nb * 384u + 192u + t];
   }
-  m = m * invDeg;
-  sVec[c0 + 0u] = m.x;
-  sVec[c0 + 1u] = m.y;
-  sVec[c0 + 2u] = m.z;
-  sVec[c0 + 3u] = m.w;
+  sVec[t] = m * invDeg;
   workgroupBarrier();
 
-  // 2. r = h0 + proj(m)
-  var r = rigidH0V[b * 96u + t];
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_PROJ_B + o];
-    let row = W_PROJ_W + o * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sVec[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sVec[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sVec[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sVec[k + 3u], acc);
-    }
-    r[j] = r[j] + acc;
+  // 2. r = h0 + proj(m) (transposed [192, 192])
+  var r0 = rigidH0V[b * 384u + t] + rigidWeights[W_PROJ_B + t];
+  var r1 = 0.0;
+  var r2 = 0.0;
+  var r3 = 0.0;
+  for (var k = 0u; k < 192u; k = k + 4u) {
+    let base = W_PROJ_W + k * 192u + t;
+    r0 = fma(rigidWeights[base + 0u], sVec[k + 0u], r0);
+    r1 = fma(rigidWeights[base + 192u], sVec[k + 1u], r1);
+    r2 = fma(rigidWeights[base + 384u], sVec[k + 2u], r2);
+    r3 = fma(rigidWeights[base + 576u], sVec[k + 3u], r3);
   }
+  var r = (r0 + r1) + (r2 + r3);
 
   // 3. norm2(r) -> sVec
   let n2 = layernorm192(t, r, W_NORM2_W, W_NORM2_B);
-  sVec[c0 + 0u] = n2.x;
-  sVec[c0 + 1u] = n2.y;
-  sVec[c0 + 2u] = n2.z;
-  sVec[c0 + 3u] = n2.w;
+  sVec[t] = n2;
   workgroupBarrier();
 
-  // 4. mlp0(192 -> 768) + GELU -> sMlp (each thread computes 16 rows)
-  let m0Base = t * 16u;
-  for (var j = 0u; j < 16u; j = j + 1u) {
-    let o = m0Base + j;
-    var acc = rigidWeights[W_MLP0_B + o];
-    let row = W_MLP0_W + o * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sVec[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sVec[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sVec[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sVec[k + 3u], acc);
-    }
-    sMlp[o] = gelu_exact(acc);
+  // 4. mlp0(192 -> 768) + GELU -> sMlp (transposed [192, 768], 4 output blocks per thread)
+  var m0 = rigidWeights[W_MLP0_B + t];
+  var m1 = rigidWeights[W_MLP0_B + 192u + t];
+  var m2 = rigidWeights[W_MLP0_B + 384u + t];
+  var m3 = rigidWeights[W_MLP0_B + 576u + t];
+  for (var k = 0u; k < 192u; k = k + 2u) {
+    let x0 = sVec[k];
+    let x1 = sVec[k + 1u];
+    let b0 = W_MLP0_W + k * 768u + t;
+    let b1 = b0 + 768u;
+    m0 = fma(rigidWeights[b0 + 0u], x0, m0);
+    m1 = fma(rigidWeights[b0 + 192u], x0, m1);
+    m2 = fma(rigidWeights[b0 + 384u], x0, m2);
+    m3 = fma(rigidWeights[b0 + 576u], x0, m3);
+    m0 = fma(rigidWeights[b1 + 0u], x1, m0);
+    m1 = fma(rigidWeights[b1 + 192u], x1, m1);
+    m2 = fma(rigidWeights[b1 + 384u], x1, m2);
+    m3 = fma(rigidWeights[b1 + 576u], x1, m3);
   }
+  sMlp[t] = gelu_exact(m0);
+  sMlp[192u + t] = gelu_exact(m1);
+  sMlp[384u + t] = gelu_exact(m2);
+  sMlp[576u + t] = gelu_exact(m3);
   workgroupBarrier();
 
-  // 5. x = r + mlp2(768 -> 192)
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_MLP2_B + o];
-    let row = W_MLP2_W + o * 768u;
-    for (var k = 0u; k < 768u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sMlp[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sMlp[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sMlp[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sMlp[k + 3u], acc);
-    }
-    r[j] = r[j] + acc;
+  // 5. x = r + mlp2(768 -> 192) (transposed [768, 192])
+  var p0 = rigidWeights[W_MLP2_B + t];
+  var p1 = 0.0;
+  var p2 = 0.0;
+  var p3 = 0.0;
+  for (var k = 0u; k < 768u; k = k + 4u) {
+    let base = W_MLP2_W + k * 192u + t;
+    p0 = fma(rigidWeights[base + 0u], sMlp[k + 0u], p0);
+    p1 = fma(rigidWeights[base + 192u], sMlp[k + 1u], p1);
+    p2 = fma(rigidWeights[base + 384u], sMlp[k + 2u], p2);
+    p3 = fma(rigidWeights[base + 576u], sMlp[k + 3u], p3);
   }
+  r = r + (p0 + p1) + (p2 + p3);
 
   // 6. z = output_norm(x)
   let z = layernorm192(t, r, W_OUTNORM_W, W_OUTNORM_B);
-  sVec[c0 + 0u] = z.x;
-  sVec[c0 + 1u] = z.y;
-  sVec[c0 + 2u] = z.z;
-  sVec[c0 + 3u] = z.w;
+  sVec[t] = z;
 
   // Scatter z into group pool sum
   let flags = bitcast<u32>(bodyMassProps[b * 7u + 2u].w);
   let g = (flags >> 16u) & 0x7fffu;
-  let poolBase = g * 192u + c0;
-  atomicAddPool(poolBase + 0u, z.x);
-  atomicAddPool(poolBase + 1u, z.y);
-  atomicAddPool(poolBase + 2u, z.z);
-  atomicAddPool(poolBase + 3u, z.w);
+  atomicAddPool(g * 192u + t, z);
   workgroupBarrier();
 
-  // 7. direction_head.0 (192 -> 192, SiLU) -> store in sMlp[0..191]
-  for (var j = 0u; j < 4u; j = j + 1u) {
-    let o = c0 + j;
-    var acc = rigidWeights[W_DIR0_B + o];
-    let row = W_DIR0_W + o * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sVec[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sVec[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sVec[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sVec[k + 3u], acc);
-    }
-    sMlp[o] = silu(acc);
+  // 7. direction_head.0 (192 -> 192, SiLU) -> register hid (transposed [192, 192])
+  var d0 = rigidWeights[W_DIR0_B + t];
+  var d1 = 0.0;
+  var d2 = 0.0;
+  var d3 = 0.0;
+  for (var k = 0u; k < 192u; k = k + 4u) {
+    let base = W_DIR0_W + k * 192u + t;
+    d0 = fma(rigidWeights[base + 0u], sVec[k + 0u], d0);
+    d1 = fma(rigidWeights[base + 192u], sVec[k + 1u], d1);
+    d2 = fma(rigidWeights[base + 384u], sVec[k + 2u], d2);
+    d3 = fma(rigidWeights[base + 576u], sVec[k + 3u], d3);
+  }
+  let hid = silu((d0 + d1) + (d2 + d3));
+  workgroupBarrier();
+
+  // 8. direction_head.2 (192 -> 6, tanh): cooperative 192-thread tree reduction (row-major [6, 192])
+  sMlp[t]        = rigidWeights[W_DIR2_W + 0u * 192u + t] * hid;
+  sMlp[192u + t] = rigidWeights[W_DIR2_W + 1u * 192u + t] * hid;
+  sMlp[384u + t] = rigidWeights[W_DIR2_W + 2u * 192u + t] * hid;
+  sMlp[576u + t] = rigidWeights[W_DIR2_W + 3u * 192u + t] * hid;
+  sVec[t]        = rigidWeights[W_DIR2_W + 4u * 192u + t] * hid;
+  sRed[t]        = rigidWeights[W_DIR2_W + 5u * 192u + t] * hid;
+  workgroupBarrier();
+
+  if (t < 64u) {
+    sMlp[t]        = sMlp[t]        + sMlp[t + 128u];
+    sMlp[192u + t] = sMlp[192u + t] + sMlp[192u + t + 128u];
+    sMlp[384u + t] = sMlp[384u + t] + sMlp[384u + t + 128u];
+    sMlp[576u + t] = sMlp[576u + t] + sMlp[576u + t + 128u];
+    sVec[t]        = sVec[t]        + sVec[t + 128u];
+    sRed[t]        = sRed[t]        + sRed[t + 128u];
+  }
+  workgroupBarrier();
+  if (t < 64u) {
+    sMlp[t]        = sMlp[t]        + sMlp[t + 64u];
+    sMlp[192u + t] = sMlp[192u + t] + sMlp[192u + t + 64u];
+    sMlp[384u + t] = sMlp[384u + t] + sMlp[384u + t + 64u];
+    sMlp[576u + t] = sMlp[576u + t] + sMlp[576u + t + 64u];
+    sVec[t]        = sVec[t]        + sVec[t + 64u];
+    sRed[t]        = sRed[t]        + sRed[t + 64u];
+  }
+  workgroupBarrier();
+  if (t < 32u) {
+    sMlp[t]        = sMlp[t]        + sMlp[t + 32u];
+    sMlp[192u + t] = sMlp[192u + t] + sMlp[192u + t + 32u];
+    sMlp[384u + t] = sMlp[384u + t] + sMlp[384u + t + 32u];
+    sMlp[576u + t] = sMlp[576u + t] + sMlp[576u + t + 32u];
+    sVec[t]        = sVec[t]        + sVec[t + 32u];
+    sRed[t]        = sRed[t]        + sRed[t + 32u];
+  }
+  workgroupBarrier();
+  if (t < 16u) {
+    sMlp[t]        = sMlp[t]        + sMlp[t + 16u];
+    sMlp[192u + t] = sMlp[192u + t] + sMlp[192u + t + 16u];
+    sMlp[384u + t] = sMlp[384u + t] + sMlp[384u + t + 16u];
+    sMlp[576u + t] = sMlp[576u + t] + sMlp[576u + t + 16u];
+    sVec[t]        = sVec[t]        + sVec[t + 16u];
+    sRed[t]        = sRed[t]        + sRed[t + 16u];
+  }
+  workgroupBarrier();
+  if (t < 8u) {
+    sMlp[t]        = sMlp[t]        + sMlp[t + 8u];
+    sMlp[192u + t] = sMlp[192u + t] + sMlp[192u + t + 8u];
+    sMlp[384u + t] = sMlp[384u + t] + sMlp[384u + t + 8u];
+    sMlp[576u + t] = sMlp[576u + t] + sMlp[576u + t + 8u];
+    sVec[t]        = sVec[t]        + sVec[t + 8u];
+    sRed[t]        = sRed[t]        + sRed[t + 8u];
   }
   workgroupBarrier();
 
-  // 8. direction_head.2 (192 -> 6, tanh)
   if (t < 6u) {
     var acc = rigidWeights[W_DIR2_B + t];
-    let row = W_DIR2_W + t * 192u;
-    for (var k = 0u; k < 192u; k = k + 4u) {
-      acc = fma(rigidWeights[row + k + 0u], sMlp[k + 0u], acc);
-      acc = fma(rigidWeights[row + k + 1u], sMlp[k + 1u], acc);
-      acc = fma(rigidWeights[row + k + 2u], sMlp[k + 2u], acc);
-      acc = fma(rigidWeights[row + k + 3u], sMlp[k + 3u], acc);
+    if (t < 4u) {
+      let base = t * 192u;
+      acc = acc + sMlp[base + 0u] + sMlp[base + 1u] + sMlp[base + 2u] + sMlp[base + 3u]
+                + sMlp[base + 4u] + sMlp[base + 5u] + sMlp[base + 6u] + sMlp[base + 7u];
+    } else if (t == 4u) {
+      acc = acc + sVec[0] + sVec[1] + sVec[2] + sVec[3] + sVec[4] + sVec[5] + sVec[6] + sVec[7];
+    } else {
+      acc = acc + sRed[0] + sRed[1] + sRed[2] + sRed[3] + sRed[4] + sRed[5] + sRed[6] + sRed[7];
     }
     rigidDirProp[b * 12u + t] = tanh(clamp(acc, -20.0, 20.0));
   }

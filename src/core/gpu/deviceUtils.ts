@@ -4,6 +4,8 @@ import {
 } from '../types.ts';
 import {
   WEIGHT_OFFSETS,
+  RIGID_WEIGHT_OFFSETS,
+  NEDO_RIGID_PARAM_COUNT,
   encodeFloat32ToFloat16Array,
 } from '../weights.ts';
 
@@ -176,6 +178,160 @@ export function packWeightsForGpuF16(fp32: Float32Array): Uint16Array {
   const transposed = packWeightsForGpu(fp32);
   // GPU_PACKED_WEIGHT_FLOATS is divisible by 4 -> exact vec4<f16> alignment
   return encodeFloat32ToFloat16Array(transposed);
+}
+
+/**
+ * Pack the 455,048-parameter NeDORigid checkpoint for 100%-coalesced `@workgroup_size(192)` WGSL kernels.
+ *
+ * All offsets stay identical to `RIGID_WEIGHT_OFFSETS` (455,048 floats total, divisible by 4):
+ * - Hidden/wide linears (`enc0W`, `enc2W`, `projW`, `mlp0W`, `mlp2W`, `dir0W`, `scale0W`) are
+ *   transposed from `[out, in]` to `[in, out]` so thread `t = 0..191` reads `W[k * outDim + t]`
+ *   with unit stride across all 6 SIMDgroups.
+ * - Narrow output heads (`dir2W [6, 192]`, `scale2W [2, 192]`) stay row-major `[out, 192]` so all
+ *   192 threads read `W[o * 192 + t]` with unit stride for cooperative tree reduction.
+ * - All biases and LayerNorm parameters remain unchanged at their canonical offsets.
+ */
+export function packRigidWeightsForGpu(fp32: Float32Array): Float32Array {
+  const out = new Float32Array(NEDO_RIGID_PARAM_COUNT);
+  out.set(fp32);
+
+  const O = RIGID_WEIGHT_OFFSETS;
+  const transposeSpecs: readonly [number, number, number][] = [
+    [O.inputEnc0W, 192, 42],
+    [O.inputEnc2W, 192, 192],
+    [O.projW, 192, 192],
+    [O.mlp0W, 768, 192],
+    [O.mlp2W, 192, 768],
+    [O.dir0W, 192, 192],
+    [O.scale0W, 192, 192],
+  ];
+
+  for (const [offset, outDim, inDim] of transposeSpecs) {
+    for (let o = 0; o < outDim; o++) {
+      const srcRow = offset + o * inDim;
+      for (let k = 0; k < inDim; k++) {
+        out[offset + k * outDim + o] = fp32[srcRow + k];
+      }
+    }
+  }
+
+  return out;
+}
+
+/** Total `vec4<f16>` count of the K-blocked F16 NeDORigid weight buffer (114,051 vec4s = 456,204 f16s). */
+export const GPU_PACKED_RIGID_F16_VEC4S = 114_051;
+
+/**
+ * Pack the 455,048-parameter NeDORigid checkpoint into K-blocked `array<vec4<f16>>` layout
+ * for native `vec4<f16>` FMA kernels (`rigidNnEncodeF16`, `rigidNnUpdateF16`, `rigidNnScaleF16`):
+ *
+ * - `enc0W`   [192, 42]  -> [kb=0..10, o=0..191, 4] (k padded 42->44 with zeros)   @ 0      (2,112 vec4s)
+ * - `enc0B`   [192]      -> [48, 4]                                                @ 2,112  (48 vec4s)
+ * - `enc2W`   [192, 192] -> [kb=0..47, o=0..191, 4]                                @ 2,160  (9,216 vec4s)
+ * - `enc2B`   [192]      -> [48, 4]                                                @ 11,376 (48 vec4s)
+ * - `norm1W`  [192]      -> [48, 4]                                                @ 11,424 (48 vec4s)
+ * - `norm1B`  [192]      -> [48, 4]                                                @ 11,472 (48 vec4s)
+ * - `projW`   [192, 192] -> [kb=0..47, o=0..191, 4]                                @ 11,520 (9,216 vec4s)
+ * - `projB`   [192]      -> [48, 4]                                                @ 20,736 (48 vec4s)
+ * - `norm2W`  [192]      -> [48, 4]                                                @ 20,784 (48 vec4s)
+ * - `norm2B`  [192]      -> [48, 4]                                                @ 20,832 (48 vec4s)
+ * - `mlp0W`   [768, 192] -> [kb=0..47, j=0..3, t=0..191, 4] where o = 4*t + j      @ 20,880 (36,864 vec4s)
+ * - `mlp0B`   [768]      -> [t=0..191, 4]                   where o = 4*t + j      @ 57,744 (192 vec4s)
+ * - `mlp2W`   [192, 768] -> [kb=0..191, o=0..191, 4]                               @ 57,936 (36,864 vec4s)
+ * - `mlp2B`   [192]      -> [48, 4]                                                @ 94,800 (48 vec4s)
+ * - `outNormW`[192]      -> [48, 4]                                                @ 94,848 (48 vec4s)
+ * - `outNormB`[192]      -> [48, 4]                                                @ 94,896 (48 vec4s)
+ * - `dir0W`   [192, 192] -> [kb=0..47, o=0..191, 4]                                @ 94,944 (9,216 vec4s)
+ * - `dir0B`   [192]      -> [48, 4]                                                @ 104,160(48 vec4s)
+ * - `dir2W0`  [0..3,192] -> [t=0..191, 4]                                          @ 104,208(192 vec4s)
+ * - `dir2W1`  [4..5,192] -> [t=0..191, 4] (zw = 0)                                 @ 104,400(192 vec4s)
+ * - `dir2B`   [6]        -> [2, 4]        (zw of [1] = 0)                          @ 104,592(2 vec4s)
+ * - `scale0W` [192, 192] -> [kb=0..47, o=0..191, 4]                                @ 104,594(9,216 vec4s)
+ * - `scale0B` [192]      -> [48, 4]                                                @ 113,810(48 vec4s)
+ * - `scale2W` [2, 192]   -> [t=0..191, 4] (zw = 0)                                 @ 113,858(192 vec4s)
+ * - `scale2B` [2]        -> [1, 4]        (zw = 0)                                 @ 114,050(1 vec4s)
+ */
+export function packRigidWeightsForGpuF16(fp32: Float32Array): Uint16Array {
+  const out = new Float32Array(GPU_PACKED_RIGID_F16_VEC4S * 4);
+  const O = RIGID_WEIGHT_OFFSETS;
+
+  const packKBlocked = (dstVec4: number, srcOff: number, outDim: number, inDim: number): void => {
+    const kBlocks = Math.ceil(inDim / 4);
+    for (let kb = 0; kb < kBlocks; kb++) {
+      const k0 = kb * 4;
+      for (let o = 0; o < outDim; o++) {
+        const dst = (dstVec4 + kb * outDim + o) * 4;
+        const srcRow = srcOff + o * inDim;
+        for (let c = 0; c < 4; c++) {
+          const k = k0 + c;
+          out[dst + c] = k < inDim ? fp32[srcRow + k] : 0;
+        }
+      }
+    }
+  };
+
+  const copyVec = (dstVec4: number, srcOff: number, len: number): void => {
+    out.set(fp32.subarray(srcOff, srcOff + len), dstVec4 * 4);
+  };
+
+  packKBlocked(0, O.inputEnc0W, 192, 42);
+  copyVec(2_112, O.inputEnc0B, 192);
+  packKBlocked(2_160, O.inputEnc2W, 192, 192);
+  copyVec(11_376, O.inputEnc2B, 192);
+  copyVec(11_424, O.norm1W, 192);
+  copyVec(11_472, O.norm1B, 192);
+
+  packKBlocked(11_520, O.projW, 192, 192);
+  copyVec(20_736, O.projB, 192);
+  copyVec(20_784, O.norm2W, 192);
+  copyVec(20_832, O.norm2B, 192);
+
+  // mlp0W: [kb=0..47, j=0..3, t=0..191, 4] where o = 4*t + j
+  for (let kb = 0; kb < 48; kb++) {
+    const k0 = kb * 4;
+    for (let j = 0; j < 4; j++) {
+      for (let t = 0; t < 192; t++) {
+        const o = t * 4 + j;
+        const dst = (20_880 + (kb * 4 + j) * 192 + t) * 4;
+        const srcRow = O.mlp0W + o * 192 + k0;
+        out[dst + 0] = fp32[srcRow + 0];
+        out[dst + 1] = fp32[srcRow + 1];
+        out[dst + 2] = fp32[srcRow + 2];
+        out[dst + 3] = fp32[srcRow + 3];
+      }
+    }
+  }
+  copyVec(57_744, O.mlp0B, 768);
+  packKBlocked(57_936, O.mlp2W, 192, 768);
+  copyVec(94_800, O.mlp2B, 192);
+  copyVec(94_848, O.outNormW, 192);
+  copyVec(94_896, O.outNormB, 192);
+  packKBlocked(94_944, O.dir0W, 192, 192);
+  copyVec(104_160, O.dir0B, 192);
+
+  // dir2W0 [t] = (w[0,t], w[1,t], w[2,t], w[3,t]); dir2W1 [t] = (w[4,t], w[5,t], 0, 0)
+  for (let t = 0; t < 192; t++) {
+    const d0 = (104_208 + t) * 4;
+    out[d0 + 0] = fp32[O.dir2W + 0 * 192 + t];
+    out[d0 + 1] = fp32[O.dir2W + 1 * 192 + t];
+    out[d0 + 2] = fp32[O.dir2W + 2 * 192 + t];
+    out[d0 + 3] = fp32[O.dir2W + 3 * 192 + t];
+    const d1 = (104_400 + t) * 4;
+    out[d1 + 0] = fp32[O.dir2W + 4 * 192 + t];
+    out[d1 + 1] = fp32[O.dir2W + 5 * 192 + t];
+  }
+  copyVec(104_592, O.dir2B, 6);
+
+  packKBlocked(104_594, O.scale0W, 192, 192);
+  copyVec(113_810, O.scale0B, 192);
+  for (let t = 0; t < 192; t++) {
+    const ds = (113_858 + t) * 4;
+    out[ds + 0] = fp32[O.scale2W + 0 * 192 + t];
+    out[ds + 1] = fp32[O.scale2W + 1 * 192 + t];
+  }
+  copyVec(114_050, O.scale2B, 2);
+
+  return encodeFloat32ToFloat16Array(out);
 }
 
 /** Round byte size up to 4-byte WebGPU buffer alignment (minimum 16 bytes for valid binding). */
