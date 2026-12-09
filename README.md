@@ -1,7 +1,6 @@
 # NeDO Web Sim
 
-![fabric sim](assets/atelier.jpg)
-![softbody sim](assets/gelee.jpg)
+![examples](assets/examples.png)
 *Example use cases*
 
 A reusable, production-quality, web-native deformable, rigid-body, and articulated physics simulation library powered by the pretrained **Neural Deformable Optimizer (NeDO / NeDORigid)**, written in handwritten WGSL WebGPU compute shaders with first-class **Three.js (`WebGPURenderer` & `WebGLRenderer`)**, **Bare WebGPU**, and **WebGL** integration.
