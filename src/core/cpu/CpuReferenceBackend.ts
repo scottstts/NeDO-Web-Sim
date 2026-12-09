@@ -51,6 +51,8 @@ export interface CpuAnalyticCollider {
   quat: [number, number, number, number];
   prevQuat: [number, number, number, number];
   radius: number;
+  collisionGroup?: number;
+  collisionMask?: number;
 }
 
 export interface CpuSceneState {
@@ -81,6 +83,8 @@ export interface CpuSceneState {
   surfVertMask?: Uint8Array;
   vertBodyIds?: Uint32Array;
   vertAllowSelf?: Uint8Array;
+  /** Packed per-vertex collision filter: `(collisionGroup & 0xffff) | ((collisionMask & 0xffff) << 16)`. */
+  vertCollisionFilter?: Uint32Array;
   vtExcluded?: CSRGraph;
   eeExcluded?: CSRGraph;
   contactSnapshot?: CpuContactSnapshot | null;
@@ -398,11 +402,21 @@ export function stepCpuReference(
       edgeEps,
       state.disabled,
       state.inactive,
+      state.vertCollisionFilter,
     );
   };
 
+  const colliderFilterMatches = (vid: number, col: CpuAnalyticCollider): boolean => {
+    const vf = state.vertCollisionFilter ? state.vertCollisionFilter[vid] : 0xffffffff;
+    const vg = vf & 0xffff;
+    const vm = vf >>> 16;
+    const cg = (col.collisionGroup ?? 0xffff) & 0xffff;
+    const cm = (col.collisionMask ?? 0xffff) & 0xffff;
+    return (vg & cm) !== 0 && (cg & vm) !== 0;
+  };
+
   const colliderClip = (
-    _vid: number,
+    vid: number,
     cx: number, cy: number, cz: number,
     dx: number, dy: number, dz: number,
   ): number => {
@@ -412,6 +426,7 @@ export function stepCpuReference(
     for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
       const col = state.colliders[cIdx];
       if (!col.enabled) continue;
+      if (!colliderFilterMatches(vid, col)) continue;
       const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
       const s0 = sdf.gap - minGap;
       const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
@@ -534,6 +549,7 @@ export function stepCpuReference(
         for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
           const col = state.colliders[cIdx];
           if (!col.enabled) continue;
+          if (!colliderFilterMatches(i, col)) continue;
           const sdf = evalAnalyticColliderSDF(col, candidate[o], candidate[o + 1], candidate[o + 2]);
           const { load } = evalContactPotential(sdf.gap, contactR, cfg.bodyContactStiffness);
           if (load > 0) {

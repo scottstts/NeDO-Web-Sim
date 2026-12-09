@@ -1,6 +1,6 @@
 // Vertex-centric base potential gradient (inertia + gravity + external forces + analytic SDF colliders)
-// AND generic deterministic static CSR corner-gradient gather pass.
-// Storage buffers: <= 7 per entry point (<= 8 WebGPU baseline limit).
+// Uses GPU per-body culled analytic collider lists (uniform per 64-vert aligned workgroup) & collision masks.
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct VertexGradParams {
   invDt2: f32,
@@ -37,6 +37,14 @@ struct AnalyticCollider {
 @group(0) @binding(5) var<storage, read> vertProps: array<vec4<f32>>; // y=friction
 @group(0) @binding(6) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(7) var<storage, read_write> gradBuf: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> bodyCull: array<u32>; // stride 32/body: [0]=count(0xffffffff=all), [1]=bodyFilter, [2..31]=colIdx
+
+const CULL_STRIDE: u32 = 32u;
+const CULL_OVERFLOW: u32 = 0xffffffffu;
+
+fn filters_match(fA: u32, fB: u32) -> bool {
+  return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
+}
 
 fn quat_conj(q: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(-q.xyz, q.w);
@@ -186,7 +194,8 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= vParams.numVerts) { return; }
 
   let cVec = candPin[i];
-  if ((bitcast<u32>(cVec.w) & 0x8000u) != 0u) { return; }
+  let flags = bitcast<u32>(cVec.w);
+  if ((flags & 0x8000u) != 0u) { return; }
   let pm = posMass[i];
   let m = pm.w;
   let x = cVec.xyz;
@@ -196,24 +205,33 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   var total = (m * vParams.invDt2) * (x - inert) - m * gVec - extForce[i].xyz;
 
   if (vParams.bodyContactStiffness > 0.0 && vParams.numColliders > 0u) {
-    let vp = vertProps[i];
-    let r = select(vParams.bodyContactRadius, vp.w, vp.w > 0.0);
-    let k = vParams.bodyContactStiffness;
-    let vFric = vp.y;
-    let prevX = pm.xyz;
+    let bIdx = (flags >> 16u) & 0x1fffu;
+    let cullBase = bIdx * CULL_STRIDE;
+    let cullCount = bodyCull[cullBase];
+    if (cullCount != 0u) {
+      let vp = vertProps[i];
+      let r = select(vParams.bodyContactRadius, vp.w, vp.w > 0.0);
+      let k = vParams.bodyContactStiffness;
+      let vFric = vp.y;
+      let prevX = pm.xyz;
 
-    for (var cIdx = 0u; cIdx < vParams.numColliders; cIdx = cIdx + 1u) {
-      let col = colliders[cIdx];
-      if (col.info.y < 0.5) { continue; }
-      let sdf = eval_collider_sdf(col, x);
-      let pen = max(r - sdf.gap, 0.0);
-      if (pen > 0.0) {
-        let load = k * (pen / r) * pen;
-        total = total - load * sdf.normal;
-        let muF = min(vFric, col.info.z);
-        if (muF > 0.0) {
-          let rel = (x - prevX) - sdf.disp;
-          total = total + friction_grad(rel, sdf.normal, muF * load, vParams.frictionSmooth);
+      let isOverflow = cullCount == CULL_OVERFLOW;
+      let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
+      let loopCount = select(cullCount, vParams.numColliders, isOverflow);
+      for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+        let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+        let col = colliders[cIdx];
+        if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+        let sdf = eval_collider_sdf(col, x);
+        let pen = max(r - sdf.gap, 0.0);
+        if (pen > 0.0) {
+          let load = k * (pen / r) * pen;
+          total = total - load * sdf.normal;
+          let muF = min(vFric, col.info.z);
+          if (muF > 0.0) {
+            let rel = (x - prevX) - sdf.disp;
+            total = total + friction_grad(rel, sdf.normal, muF * load, vParams.frictionSmooth);
+          }
         }
       }
     }

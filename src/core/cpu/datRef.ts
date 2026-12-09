@@ -173,6 +173,7 @@ export function detectSelfContactPairsCpu(
   edgeEps: number,
   disabled?: Uint8Array,
   inactive?: Uint8Array,
+  vertCollisionFilter?: Uint32Array,
 ): CpuContactSnapshot {
   const rSq = queryRadius * queryRadius;
   const rAabb = queryRadius + 1e-6;
@@ -222,6 +223,11 @@ export function detectSelfContactPairsCpu(
       if (!allowSelf && fBody === vBody) continue;
       const t0 = surfFaces[f * 4];
       if (vInact && inactive && inactive[t0] !== 0) continue;
+      if (fBody !== vBody && vertCollisionFilter) {
+        const fA = vertCollisionFilter[v];
+        const fB = vertCollisionFilter[t0];
+        if (((fA & 0xffff) & (fB >>> 16)) === 0 || ((fB & 0xffff) & (fA >>> 16)) === 0) continue;
+      }
       const t1 = surfFaces[f * 4 + 1];
       const t2 = surfFaces[f * 4 + 2];
       if (v === t0 || v === t1 || v === t2) continue;
@@ -280,7 +286,13 @@ export function detectSelfContactPairsCpu(
       if (e0Inact && inactive && inactive[b0] !== 0) continue;
       const b1 = surfEdges[e1 * 2 + 1];
       if (a0 === b0 || a0 === b1 || a1 === b0 || a1 === b1) continue;
-      if (!allowSelf && vertBodyIds[b0] === e0Body) continue;
+      const e1Body = vertBodyIds[b0];
+      if (!allowSelf && e1Body === e0Body) continue;
+      if (e1Body !== e0Body && vertCollisionFilter) {
+        const fA = vertCollisionFilter[a0];
+        const fB = vertCollisionFilter[b0];
+        if (((fA & 0xffff) & (fB >>> 16)) === 0 || ((fB & 0xffff) & (fA >>> 16)) === 0) continue;
+      }
 
       const cl = closestEdgeEdge(
         pos[a0 * 3], pos[a0 * 3 + 1], pos[a0 * 3 + 2],

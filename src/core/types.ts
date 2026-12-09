@@ -370,6 +370,14 @@ export interface ClothDescriptor {
   preserveRestCurvature?: boolean;
   /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
   selfContact?: boolean;
+  /** 16-bit deformable collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+  collisionGroup?: number;
+  /**
+   * 16-bit deformable collision filter mask (`0..0xffff`). Collides with another deformable body
+   * or collider only when `(a.collisionGroup & b.collisionMask) !== 0 && (b.collisionGroup & a.collisionMask) !== 0`.
+   * Default: `0xffff`.
+   */
+  collisionMask?: number;
   /** Whether this body starts enabled for simulation and collisions. Default: true. */
   enabled?: boolean;
   /** Optional label for diagnostics. */
@@ -401,6 +409,14 @@ export interface SoftBodyDescriptor {
   restExclusionRadius?: number;
   /** Enable intra-body VT/EE self-contact on this body (inter-body contact remains active). Default: true. */
   selfContact?: boolean;
+  /** 16-bit deformable collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+  collisionGroup?: number;
+  /**
+   * 16-bit deformable collision filter mask (`0..0xffff`). Collides with another deformable body
+   * or collider only when `(a.collisionGroup & b.collisionMask) !== 0 && (b.collisionGroup & a.collisionMask) !== 0`.
+   * Default: `0xffff`.
+   */
+  collisionMask?: number;
   /** Whether this body starts enabled for simulation and collisions. Default: true. */
   enabled?: boolean;
   /** Optional label for diagnostics. */
@@ -413,6 +429,10 @@ export type ColliderDescriptor =
       normal: Vec3Tuple;
       offset: number;
       friction?: number;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     }
   | {
@@ -420,6 +440,10 @@ export type ColliderDescriptor =
       center: Vec3Tuple;
       radius: number;
       friction?: number;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     }
   | {
@@ -428,6 +452,10 @@ export type ColliderDescriptor =
       b: Vec3Tuple;
       radius: number;
       friction?: number;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     }
   | {
@@ -436,6 +464,10 @@ export type ColliderDescriptor =
       halfExtents: Vec3Tuple;
       rotation?: QuatTuple;
       friction?: number;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     }
   | {
@@ -445,6 +477,10 @@ export type ColliderDescriptor =
       halfHeight: number;
       rotation?: QuatTuple;
       friction?: number;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     }
   | {
@@ -458,6 +494,10 @@ export type ColliderDescriptor =
       position?: Vec3Tuple;
       /** Optional initial world rotation quaternion [x, y, z, w]. */
       rotation?: QuatTuple;
+      /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+      collisionGroup?: number;
+      /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+      collisionMask?: number;
       label?: string;
     };
 

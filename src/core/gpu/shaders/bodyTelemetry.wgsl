@@ -3,7 +3,7 @@
 // Computes: center of mass, total mass, mass-weighted mean velocity, kinetic energy,
 // max vertex speed, world-space AABB, active collider contact vertex count, grounded mass,
 // and total analytic collider contact normal load.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// Storage buffers: 7 (<= 8 WebGPU baseline limit).
 
 struct TelemetryParams {
   numBodies: u32,
@@ -27,15 +27,16 @@ struct AnalyticCollider {
 //   [5*b + 1] = vec4(meanVel.x, meanVel.y, meanVel.z, kineticEnergy)
 //   [5*b + 2] = vec4(aabbMin.x, aabbMin.y, aabbMin.z, maxSpeed)
 //   [5*b + 3] = vec4(aabbMax.x, aabbMax.y, aabbMax.z, totalContactLoad)
-//   [5*b + 4] = vec4(f32(contactVertexCount), groundedMassFraction, 0.0, 0.0)
+//   [5*b + 4] = vec4(f32(contactVertexCount), groundedMassFraction, f32(wakeSticky), 0.0)
 
 @group(0) @binding(0) var<uniform> params: TelemetryParams;
-@group(0) @binding(1) var<storage, read> bodyRanges: array<vec4<u32>>; // x=vertOffset, y=vertCount
+@group(0) @binding(1) var<storage, read> bodyRanges: array<vec4<u32>>; // x=vertOffset, y=vertCount, z=id, w=collisionFilter
 @group(0) @binding(2) var<storage, read> posMass: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> velCurr: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> vertProps: array<vec4<f32>>;  // w=per-body contactRadius
 @group(0) @binding(5) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(6) var<storage, read_write> outTelemetry: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> wakeSticky: array<u32>;
 
 var<workgroup> smComM: array<vec4<f32>, 128>;
 var<workgroup> smVelKe: array<vec4<f32>, 128>;
@@ -122,11 +123,16 @@ fn reduce_body_telemetry(
     maxSpd = max(maxSpd, spd);
 
     if (params.numColliders > 0u && params.bodyContactStiffness > 0.0) {
+      let bFilter = range.w;
+      let bGroup = bFilter & 0xffffu;
+      let bMask = bFilter >> 16u;
       let r = select(params.bodyContactRadius, vertProps[gv].w, vertProps[gv].w > 0.0);
       var vInContact = false;
       for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
         let col = colliders[cIdx];
         if (col.info.y < 0.5) { continue; }
+        let cFilter = bitcast<u32>(col.p0.w);
+        if (((bGroup & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & bMask) == 0u)) { continue; }
         let gap = eval_sdf_gap(col, p);
         let pen = max(r - gap, 0.0);
         if (pen > 0.0) {
@@ -175,6 +181,10 @@ fn reduce_body_telemetry(
     outTelemetry[base + 1u] = vec4<f32>(vk.xyz * invM, vk.w);
     outTelemetry[base + 2u] = vec4<f32>(select(vec3<f32>(0.0), ms.xyz, vCnt > 0u), ms.w);
     outTelemetry[base + 3u] = vec4<f32>(select(vec3<f32>(0.0), ml.xyz, vCnt > 0u), ml.w);
-    outTelemetry[base + 4u] = vec4<f32>(ct.x, ct.y * invM, 0.0, 0.0);
+    let woke = wakeSticky[b];
+    if (params.bodyContactStiffness < 0.0) {
+      wakeSticky[b] = 0u;
+    }
+    outTelemetry[base + 4u] = vec4<f32>(ct.x, ct.y * invM, f32(woke), 0.0);
   }
 }

@@ -320,4 +320,298 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.aSleepingAfterImpulse).toBe(false);
     expect(res.liftA).toBeGreaterThan(0.02);
   });
+
+  test('matches uncullled CPU reference on multi-character cloth + 97 colliders with GPU per-body collider culling', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const runScene = async (backend: 'cpu-ref' | 'webgpu') => {
+        const world = await Nedo.createWorld({
+          backend,
+          precision: 'fp32',
+          fixedDt: 1 / 300,
+          solverIterations: 4,
+          contact: { dat: true, selfContact: false, bodyContactRadius: 0.005 },
+        });
+        const gpuErrors: string[] = [];
+        if (world.device) {
+          world.device.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+        }
+
+        world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+
+        const bodies: import('../../src/index.ts').ClothBody[] = [];
+        const limbColliders: Array<{ col: import('../../src/index.ts').Collider; baseX: number; baseZ: number }> = [];
+
+        // 8 spatially separated characters, each with a cape + 12 local moving limb capsules (97 colliders total)
+        for (let c = 0; c < 8; c++) {
+          const cx = (c % 4) * 3.0;
+          const cz = Math.floor(c / 4) * 3.0;
+          const cape = Nedo.createClothGrid({
+            width: 0.45,
+            height: 0.45,
+            segmentsX: 4,
+            segmentsY: 4,
+            center: [cx, 0.72, cz],
+          });
+          bodies.push(
+            world.addCloth({
+              positions: cape.positions,
+              triangles: cape.triangles,
+              material: Nedo.ClothPresets.cotton,
+              pinnedVertices: [0, 4],
+            }),
+          );
+
+          // 12 limb capsules around each character (1 touching directly below cape + 11 nearby limbs)
+          for (let l = 0; l < 12; l++) {
+            const lx = cx + (l === 0 ? 0 : Math.cos((l * Math.PI) / 6) * 0.28);
+            const lz = cz + (l === 0 ? 0 : Math.sin((l * Math.PI) / 6) * 0.28);
+            const ly = l === 0 ? 0.56 : 0.35 + (l % 3) * 0.15;
+            const col = world.addCollider({
+              type: 'capsule',
+              a: [lx - 0.08, ly, lz],
+              b: [lx + 0.08, ly, lz],
+              radius: 0.06,
+              friction: 0.5,
+            });
+            if (l === 0) limbColliders.push({ col, baseX: lx, baseZ: lz });
+          }
+        }
+
+        // Step 12 substeps with moving limb capsules to test dynamic AABB culling parity
+        for (let s = 0; s < 12; s++) {
+          const offset = Math.sin((s + 1) * 0.25) * 0.03;
+          for (let k = 0; k < limbColliders.length; k++) {
+            const item = limbColliders[k]!;
+            item.col.setTransform([item.baseX + offset, 0.56, item.baseZ]);
+          }
+          world.step(1);
+        }
+
+        const positions = await Promise.all(bodies.map((b) => b.readPositions()));
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.dispose();
+        return { positions, diag, gpuErrors };
+      };
+
+      const cpu = await runScene('cpu-ref');
+      const gpu = await runScene('webgpu');
+      let maxErr = 0;
+      for (let b = 0; b < cpu.positions.length; b++) {
+        for (let i = 0; i < cpu.positions[b]!.length; i++) {
+          const d = Math.abs(cpu.positions[b]![i]! - gpu.positions[b]![i]!);
+          if (d > maxErr) maxErr = d;
+        }
+      }
+      return {
+        gpuErrors: gpu.gpuErrors,
+        nanDetected: gpu.diag.nanDetected,
+        maxErr,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.maxErr).toBeLessThan(2e-4);
+  });
+
+  test('enforces deformable collisionGroup/collisionMask and mixed-scale spatial hash safety on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.025,
+          clothContactRadius: 0.006,
+          bodyContactRadius: 0.006,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+
+      // Layer-2 sphere at origin
+      world.addCollider({
+        type: 'sphere',
+        center: [0, 0.25, 0],
+        radius: 0.12,
+        friction: 0.4,
+        collisionGroup: 2,
+        collisionMask: 2,
+      });
+
+      const gA = Nedo.createClothGrid({ width: 0.26, height: 0.26, segmentsX: 4, segmentsY: 4, center: [0, 0.42, 0] });
+      const clothPass = world.addCloth({
+        positions: gA.positions,
+        triangles: gA.triangles,
+        material: Nedo.ClothPresets.cotton,
+        collisionGroup: 1,
+        collisionMask: 1,
+      });
+
+      const gB = Nedo.createClothGrid({ width: 0.26, height: 0.26, segmentsX: 4, segmentsY: 4, center: [0, 0.42, 0] });
+      const clothHit = world.addCloth({
+        positions: gB.positions,
+        triangles: gB.triangles,
+        material: Nedo.ClothPresets.cotton,
+        collisionGroup: 2,
+        collisionMask: 2,
+      });
+
+      // Giant coarse curtain far away (edge length 0.8m) that would previously poison the global hash cellSize!
+      const coarse = Nedo.createClothGrid({ width: 2.4, height: 2.4, segmentsX: 3, segmentsY: 3, center: [10.0, 2.0, 0] });
+      world.addCloth({
+        positions: coarse.positions,
+        triangles: coarse.triangles,
+        material: Nedo.ClothPresets.cotton,
+        pinnedVertices: [0, 1, 2, 3],
+        selfContact: false,
+      });
+
+      // Two fine soft bodies colliding locally at X=2.5 (small ~0.04m edges)
+      const fineBotM = Nedo.createTetBox({ size: [0.12, 0.12, 0.12], cells: [2, 2, 2], center: [2.5, 0.065, 0] });
+      const fineTopM = Nedo.createTetBox({ size: [0.12, 0.12, 0.12], cells: [2, 2, 2], center: [2.5, 0.21, 0] });
+      const fineBot = world.addSoftBody({
+        positions: fineBotM.positions,
+        tetrahedra: fineBotM.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+      });
+      const fineTop = world.addSoftBody({
+        positions: fineTopM.positions,
+        tetrahedra: fineTopM.tetrahedra,
+        material: Nedo.SoftBodyPresets.rubber,
+      });
+
+      world.step(80);
+      const pPass = await clothPass.readPositions();
+      const pHit = await clothHit.readPositions();
+      const pBot = await fineBot.readPositions();
+      const pTop = await fineTop.readPositions();
+      const diag = await world.readDiagnostics();
+      await world.device!.queue.onSubmittedWorkDone();
+      world.dispose();
+
+      let maxYBot = -Infinity;
+      let minYTop = Infinity;
+      for (let i = 1; i < pBot.length; i += 3) if (pBot[i]! > maxYBot) maxYBot = pBot[i]!;
+      for (let i = 1; i < pTop.length; i += 3) if (pTop[i]! < minYTop) minYTop = pTop[i]!;
+
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        invertedTets: diag.invertedTetCount,
+        vtOverflow: diag.vtOverflow,
+        eeOverflow: diag.eeOverflow,
+        passCenterY: pPass[12 * 3 + 1]!,
+        hitCenterY: pHit[12 * 3 + 1]!,
+        maxYBot,
+        minYTop,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.invertedTets).toBe(0);
+    expect(res.vtOverflow).toBe(0);
+    expect(res.eeOverflow).toBe(0);
+    expect(res.hitCenterY).toBeGreaterThan(0.35);
+    expect(res.passCenterY).toBeLessThan(0.25);
+    expect(res.minYTop).toBeGreaterThan(res.maxYBot - 0.025);
+  });
+
+  test('auto-wakes a sleeping GPU body when an awake body falls onto it without tunneling', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        fixedDt: 1 / 200,
+        solverIterations: 4,
+        sleeping: {
+          enabled: true,
+          speedThreshold: 0.08,
+          quietTime: 0.04,
+        },
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.03,
+          clothContactRadius: 0.008,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8 });
+
+      const boxA = Nedo.createTetBox({ size: [0.14, 0.14, 0.14], cells: [2, 2, 2], center: [0, 0.072, 0] });
+      const sleeper = world.addSoftBody({
+        positions: boxA.positions,
+        tetrahedra: boxA.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.rubber, dampingRate: 25.0 },
+      });
+
+      const boxB = Nedo.createTetBox({ size: [0.14, 0.14, 0.14], cells: [2, 2, 2], center: [0, 0.72, 0] });
+      const dropper = world.addSoftBody({
+        positions: boxB.positions,
+        tetrahedra: boxB.tetrahedra,
+        material: { ...Nedo.SoftBodyPresets.rubber, dampingRate: 0.2 },
+      });
+
+      for (let f = 0; f < 30; f++) {
+        world.step(2);
+        await world.device!.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 4));
+        if (sleeper.isSleeping) break;
+      }
+      const sleptFirst = sleeper.isSleeping && !dropper.isSleeping;
+
+      let wokeOnContact = false;
+      for (let f = 0; f < 50; f++) {
+        world.step(2);
+        await world.device!.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 4));
+        if (!sleeper.isSleeping) {
+          wokeOnContact = true;
+          break;
+        }
+      }
+
+      world.step(15);
+      const pSleep = await sleeper.readPositions();
+      const pDrop = await dropper.readPositions();
+      const diag = await world.readDiagnostics();
+      await world.device!.queue.onSubmittedWorkDone();
+      world.dispose();
+
+      let maxYSleep = -Infinity;
+      let minYDrop = Infinity;
+      for (let i = 1; i < pSleep.length; i += 3) if (pSleep[i]! > maxYSleep) maxYSleep = pSleep[i]!;
+      for (let i = 1; i < pDrop.length; i += 3) if (pDrop[i]! < minYDrop) minYDrop = pDrop[i]!;
+
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        sleptFirst,
+        wokeOnContact,
+        maxYSleep,
+        minYDrop,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.sleptFirst).toBe(true);
+    expect(res.wokeOnContact).toBe(true);
+    expect(res.minYDrop).toBeGreaterThan(res.maxYSleep - 0.03);
+  });
 });

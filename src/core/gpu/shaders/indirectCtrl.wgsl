@@ -39,7 +39,19 @@ struct IndirectParams {
 
 @compute @workgroup_size(1)
 fn prepare_refresh_indirect() {
-  let doRefresh = (params.forceRefresh != 0u) || (refreshFlag[0] != 0u);
+  let anyHash = refreshFlag[1u] != 0u;
+  let doRefresh = anyHash && ((params.forceRefresh != 0u) || (refreshFlag[0u] != 0u));
+  refreshFlag[0u] = 0u;
+  if (!anyHash) {
+    counters[0u] = 0u;
+    counters[1u] = 0u;
+    for (var s = 0u; s < 33u; s = s + 3u) {
+      indirectArgs[s] = 0u;
+      indirectArgs[s + 1u] = 1u;
+      indirectArgs[s + 2u] = 1u;
+    }
+    return;
+  }
   if (doRefresh) {
     let faceWg = select(0u, (params.numFaces + 63u) / 64u, params.numFaces > 0u);
     let edgeWg = select(0u, (params.numEdges + 63u) / 64u, params.numEdges > 0u);

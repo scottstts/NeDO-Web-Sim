@@ -1,7 +1,7 @@
 // GPU Flat-BVH Triangle Mesh Collider closest-point signed-distance contact & friction pass.
 // Transforms query vertices into collider local space so rigid/kinematic meshes require ZERO BVH refit.
 // Uses angle-weighted barycentric pseudo-normals for exact inside/outside sign classification.
-// Storage buffers: 7 (<= 8 WebGPU baseline limit).
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct TriMeshParams {
   pos: vec4<f32>,          // xyz = world position, w = friction
@@ -12,6 +12,10 @@ struct TriMeshParams {
   contactStiffness: f32,
   frictionSmooth: f32,
   numVerts: u32,
+  collisionFilter: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 struct BvhNode {
@@ -32,6 +36,7 @@ struct TriVert {
 @group(0) @binding(5) var<storage, read> meshVerts: array<TriVert>;
 @group(0) @binding(6) var<storage, read> meshTris: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read_write> gradBuf: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> bodyCull: array<u32>;
 
 fn quat_conj(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
 
@@ -117,7 +122,14 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts || params.contactStiffness <= 0.0) { return; }
 
   let cVec = candPin[i];
-  if ((bitcast<u32>(cVec.w) & 0x8000u) != 0u) { return; }
+  let flags = bitcast<u32>(cVec.w);
+  if ((flags & 0x8000u) != 0u) { return; }
+  let bIdx = (flags >> 16u) & 0x1fffu;
+  let bFilter = bodyCull[bIdx * 32u + 1u];
+  let cFilter = params.collisionFilter;
+  if ((((bFilter & 0xffffu) & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & (bFilter >> 16u)) == 0u)) {
+    return;
+  }
   let xWorld = cVec.xyz;
   let qInv = quat_conj(params.quat);
   let pLocal = quat_rotate(qInv, xWorld - params.pos.xyz);

@@ -117,6 +117,18 @@ function normalizeVec3(v: Vec3Tuple): [number, number, number] {
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
+function validateCollisionBits(val: number | undefined, name: string): number {
+  if (val === undefined) return 0xffff;
+  if (!Number.isInteger(val) || val < 0 || val > 0xffff) {
+    throw new ConfigValidationError(`${name} must be an integer in [0, 0xffff], got ${val}.`);
+  }
+  return val & 0xffff;
+}
+
+function packCollisionFilter(group: number, mask: number): number {
+  return ((group & 0xffff) | ((mask & 0xffff) << 16)) >>> 0;
+}
+
 interface InternalBodyRecord {
   id: number;
   kind: 'cloth' | 'softbody';
@@ -124,6 +136,8 @@ interface InternalBodyRecord {
   solverGroup: number;
   userSolverGroup?: number;
   selfContact: boolean;
+  collisionGroup: number;
+  collisionMask: number;
   vertexCount: number;
   vertOffset: number;
   tetOffset: number;
@@ -177,6 +191,8 @@ interface InternalAnalyticCollider {
   quat: [number, number, number, number];
   prevQuat: [number, number, number, number];
   radius: number;
+  collisionGroup: number;
+  collisionMask: number;
   // Base capsule endpoints in local frame for setTransform
   baseCapA?: [number, number, number];
   baseCapB?: [number, number, number];
@@ -642,6 +658,75 @@ export class NedoWorld implements World {
     }
   }
 
+  private wakeCpuOverlappingBodies(): void {
+    const st = this.cpuState;
+    if (!st || !this.sleepingCfg.enabled || this.bodies.length < 2) return;
+    let anySleeping = false;
+    for (let i = 0; i < this.bodies.length; i++) {
+      const b = this.bodies[i];
+      if (b.enabled && this.groupSleeping[b.solverGroup]) {
+        anySleeping = true;
+        break;
+      }
+    }
+    if (!anySleeping) return;
+
+    const B = this.bodies.length;
+    const minX = new Float32Array(B);
+    const minY = new Float32Array(B);
+    const minZ = new Float32Array(B);
+    const maxX = new Float32Array(B);
+    const maxY = new Float32Array(B);
+    const maxZ = new Float32Array(B);
+    const dt = this.fixedDt;
+    const pad = Math.max(this.contact.queryRadius, this.contact.bodyContactRadius, 0.02) + 0.03;
+
+    for (let bi = 0; bi < B; bi++) {
+      const b = this.bodies[bi];
+      if (!b.enabled || !b.hasLiveState) continue;
+      let lx = Infinity, ly = Infinity, lz = Infinity;
+      let hx = -Infinity, hy = -Infinity, hz = -Infinity;
+      const vo = b.vertOffset;
+      const isSleep = Boolean(this.groupSleeping[b.solverGroup]);
+      for (let i = 0; i < b.vertexCount; i++) {
+        const o = (vo + i) * 3;
+        const px = st.positions[o], py = st.positions[o + 1], pz = st.positions[o + 2];
+        if (px < lx) lx = px; if (py < ly) ly = py; if (pz < lz) lz = pz;
+        if (px > hx) hx = px; if (py > hy) hy = py; if (pz > hz) hz = pz;
+        if (!isSleep) {
+          const nx = px + st.velocities[o] * dt;
+          const ny = py + st.velocities[o + 1] * dt;
+          const nz = pz + st.velocities[o + 2] * dt;
+          if (nx < lx) lx = nx; if (ny < ly) ly = ny; if (nz < lz) lz = nz;
+          if (nx > hx) hx = nx; if (ny > hy) hy = ny; if (nz > hz) hz = nz;
+        }
+      }
+      minX[bi] = lx - pad; minY[bi] = ly - pad; minZ[bi] = lz - pad;
+      maxX[bi] = hx + pad; maxY[bi] = hy + pad; maxZ[bi] = hz + pad;
+    }
+
+    for (let bi = 0; bi < B; bi++) {
+      const b = this.bodies[bi];
+      if (!b.enabled || !b.hasLiveState || !this.groupSleeping[b.solverGroup]) continue;
+      for (let oi = 0; oi < B; oi++) {
+        if (oi === bi) continue;
+        const o = this.bodies[oi];
+        if (!o.enabled || !o.hasLiveState || this.groupSleeping[o.solverGroup]) continue;
+        if ((b.collisionGroup & o.collisionMask) === 0 || (o.collisionGroup & b.collisionMask) === 0) continue;
+        if (
+          maxX[bi] >= minX[oi] && minX[bi] <= maxX[oi] &&
+          maxY[bi] >= minY[oi] && minY[bi] <= maxY[oi] &&
+          maxZ[bi] >= minZ[oi] && minZ[bi] <= maxZ[oi]
+        ) {
+          this.wakeGroup(b.solverGroup);
+          // Force snapshot refresh on CPU so newly woken sleeper enters contact pairs immediately
+          st.contactSnapshot = null;
+          break;
+        }
+      }
+    }
+  }
+
   private allGroupsSleeping(): boolean {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0 || this.rigidBodies.length > 0) return false;
     if (
@@ -673,7 +758,11 @@ export class NedoWorld implements World {
     return anyEnabled;
   }
 
-  private updateSleepFromBodySpeeds(bodyMaxSpeeds: Float32Array, elapsedSec: number): void {
+  private updateSleepFromBodySpeeds(
+    bodyMaxSpeeds: Float32Array,
+    elapsedSec: number,
+    bodyWokeFlags?: Uint8Array,
+  ): void {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0) return;
     const numGroups = this.packedNumGroups;
     while (this.groupSleeping.length < numGroups) {
@@ -699,7 +788,9 @@ export class NedoWorld implements World {
       if (bIdx < bodyMaxSpeeds.length && bodyMaxSpeeds[bIdx] > groupMax[g]) {
         groupMax[g] = bodyMaxSpeeds[bIdx];
       }
-      if (b.hasActiveExtForce) groupHasForce[g] = 1;
+      if (b.hasActiveExtForce || (bodyWokeFlags && bIdx < bodyWokeFlags.length && bodyWokeFlags[bIdx] !== 0)) {
+        groupHasForce[g] = 1;
+      }
     }
     for (let s = 0; s < this.springs.length; s++) {
       const sp = this.springs[s];
@@ -906,6 +997,8 @@ export class NedoWorld implements World {
       solverGroup: 0,
       userSolverGroup: desc.solverGroup,
       selfContact: desc.selfContact ?? true,
+      collisionGroup: validateCollisionBits(desc.collisionGroup, 'cloth.collisionGroup'),
+      collisionMask: validateCollisionBits(desc.collisionMask, 'cloth.collisionMask'),
       vertexCount: N,
       vertOffset: 0,
       tetOffset: 0,
@@ -991,6 +1084,8 @@ export class NedoWorld implements World {
       solverGroup: 0,
       userSolverGroup: desc.solverGroup,
       selfContact: desc.selfContact ?? true,
+      collisionGroup: validateCollisionBits(desc.collisionGroup, 'softBody.collisionGroup'),
+      collisionMask: validateCollisionBits(desc.collisionMask, 'softBody.collisionMask'),
       vertexCount: N,
       vertOffset: 0,
       tetOffset: 0,
@@ -2348,6 +2443,8 @@ export class NedoWorld implements World {
     if (!Number.isFinite(friction) || friction < 0) {
       throw new ConfigValidationError(`Collider friction must be finite and >= 0 (got ${friction}).`);
     }
+    const collisionGroup = validateCollisionBits(desc.collisionGroup, 'collider.collisionGroup');
+    const collisionMask = validateCollisionBits(desc.collisionMask, 'collider.collisionMask');
 
     if (desc.type === 'trimesh') {
       if (!this.gpu) {
@@ -2363,6 +2460,7 @@ export class NedoWorld implements World {
         desc.maxQueryDist ?? 0.05,
         initPos,
         initQuat,
+        packCollisionFilter(collisionGroup, collisionMask),
       );
       this.triMeshColliders.set(id, tm);
       const triIndices = new Uint32Array(desc.indices);
@@ -2400,7 +2498,7 @@ export class NedoWorld implements World {
         p0: n, p1: [desc.offset, 0, 0],
         prevP0: [...n], prevP1: [desc.offset, 0, 0],
         quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
-        radius: 0,
+        radius: 0, collisionGroup, collisionMask,
       };
     } else if (desc.type === 'sphere') {
       if (!(desc.radius > 0)) throw new ConfigValidationError(`Sphere collider radius must be > 0.`);
@@ -2409,7 +2507,7 @@ export class NedoWorld implements World {
         p0: [...desc.center], p1: [0, 0, 0],
         prevP0: [...desc.center], prevP1: [0, 0, 0],
         quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
-        radius: desc.radius,
+        radius: desc.radius, collisionGroup, collisionMask,
       };
     } else if (desc.type === 'capsule') {
       if (!(desc.radius > 0)) throw new ConfigValidationError(`Capsule collider radius must be > 0.`);
@@ -2423,7 +2521,7 @@ export class NedoWorld implements World {
         p0: [...desc.a], p1: [...desc.b],
         prevP0: [...desc.a], prevP1: [...desc.b],
         quat: [0, 0, 0, 1], prevQuat: [0, 0, 0, 1],
-        radius: desc.radius,
+        radius: desc.radius, collisionGroup, collisionMask,
         baseCapA: [desc.a[0] - mid[0], desc.a[1] - mid[1], desc.a[2] - mid[2]],
         baseCapB: [desc.b[0] - mid[0], desc.b[1] - mid[1], desc.b[2] - mid[2]],
       };
@@ -2437,7 +2535,7 @@ export class NedoWorld implements World {
         p0: [...desc.center], p1: [desc.halfHeight, 0, 0],
         prevP0: [...desc.center], prevP1: [desc.halfHeight, 0, 0],
         quat: q, prevQuat: [...q],
-        radius: desc.radius,
+        radius: desc.radius, collisionGroup, collisionMask,
       };
     } else {
       const q = normalizeQuat(desc.rotation);
@@ -2446,7 +2544,7 @@ export class NedoWorld implements World {
         p0: [...desc.center], p1: [...desc.halfExtents],
         prevP0: [...desc.center], prevP1: [...desc.halfExtents],
         quat: q, prevQuat: [...q],
-        radius: 0,
+        radius: 0, collisionGroup, collisionMask,
       };
     }
 
@@ -2819,7 +2917,7 @@ export class NedoWorld implements World {
       bodyRanges[bIdx * 4] = b.vertOffset;
       bodyRanges[bIdx * 4 + 1] = b.vertexCount;
       bodyRanges[bIdx * 4 + 2] = b.id;
-      bodyRanges[bIdx * 4 + 3] = b.solverGroup;
+      bodyRanges[bIdx * 4 + 3] = packCollisionFilter(b.collisionGroup, b.collisionMask);
     }
 
     const clothFaces = new Uint32Array(numClothFaces * 4);
@@ -3096,6 +3194,7 @@ export class NedoWorld implements World {
       const surfVertMask = new Uint8Array(numVerts);
       const vertBodyIds = new Uint32Array(numVerts);
       const vertAllowSelf = new Uint8Array(numVerts);
+      const vertCollisionFilter = new Uint32Array(numVerts);
       const inactive = new Uint8Array(numVerts);
       const disabled = new Uint8Array(numVerts);
       const faceStrainDamping = new Float32Array(numClothFaces);
@@ -3149,6 +3248,7 @@ export class NedoWorld implements World {
         const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
         const bIdx = this.bodies.indexOf(b);
         const allowSelf = b.selfContact ? 1 : 0;
+        const cFilter = packCollisionFilter(b.collisionGroup, b.collisionMask);
         if (!b.enabled) {
           inactive.fill(1, vo, vo + b.vertexCount);
           disabled.fill(1, vo, vo + b.vertexCount);
@@ -3161,6 +3261,7 @@ export class NedoWorld implements World {
           contactRadii[vo + i] = cRadius;
           vertBodyIds[vo + i] = bIdx;
           vertAllowSelf[vo + i] = allowSelf;
+          vertCollisionFilter[vo + i] = cFilter;
           if (b.clothTopo) surfVertMask[vo + i] = 1;
         }
         if (b.tetTopo) {
@@ -3254,6 +3355,7 @@ export class NedoWorld implements World {
         surfVertMask,
         vertBodyIds,
         vertAllowSelf,
+        vertCollisionFilter,
         inactive,
         disabled,
         vtExcluded: cpuFilters.vtExcluded,
@@ -3503,7 +3605,8 @@ export class NedoWorld implements World {
           this.analyticScratch[o + 1] = c.enabled ? 1 : 0;
           this.analyticScratch[o + 2] = c.friction;
           this.analyticScratch[o + 3] = c.radius;
-          this.analyticScratch[o + 4] = c.p0[0]; this.analyticScratch[o + 5] = c.p0[1]; this.analyticScratch[o + 6] = c.p0[2]; this.analyticScratch[o + 7] = 0;
+          this.analyticScratch[o + 4] = c.p0[0]; this.analyticScratch[o + 5] = c.p0[1]; this.analyticScratch[o + 6] = c.p0[2];
+          this.analyticScratch[o + 7] = u32AsF32(packCollisionFilter(c.collisionGroup, c.collisionMask));
           this.analyticScratch[o + 8] = c.p1[0]; this.analyticScratch[o + 9] = c.p1[1]; this.analyticScratch[o + 10] = c.p1[2]; this.analyticScratch[o + 11] = 0;
           this.analyticScratch[o + 12] = c.prevP0[0]; this.analyticScratch[o + 13] = c.prevP0[1]; this.analyticScratch[o + 14] = c.prevP0[2]; this.analyticScratch[o + 15] = 0;
           this.analyticScratch[o + 16] = c.prevP1[0]; this.analyticScratch[o + 17] = c.prevP1[1]; this.analyticScratch[o + 18] = c.prevP1[2]; this.analyticScratch[o + 19] = 0;
@@ -3520,6 +3623,8 @@ export class NedoWorld implements World {
           prevP0: [...c.prevP0], prevP1: [...c.prevP1],
           quat: [...c.quat], prevQuat: [...c.prevQuat],
           radius: c.radius,
+          collisionGroup: c.collisionGroup,
+          collisionMask: c.collisionMask,
         }));
       }
       this.collidersDirty = false;
@@ -4160,6 +4265,8 @@ export class NedoWorld implements World {
       numNonPlaneColliders,
       numSprings: this.springs.length,
       numStitches: this.stitches.length,
+      aabbPad: Math.max(this.contact.queryRadius, maxBodyContactRadius) + 0.05,
+      sleepingEnabled: this.sleepingCfg.enabled,
       rigidIterations: this.rigidCfg.iterations,
     };
   }
@@ -4263,8 +4370,8 @@ export class NedoWorld implements World {
         this.sleepStepsSincePoll += count;
         if (this.sleepStepsSincePoll >= 10) {
           const elapsed = this.sleepStepsSincePoll * this.fixedDt;
-          const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds) => {
-            this.updateSleepFromBodySpeeds(speeds, elapsed);
+          const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds, wokeFlags) => {
+            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags);
           });
           if (launched) {
             this.sleepStepsSincePoll = 0;
@@ -4295,6 +4402,8 @@ export class NedoWorld implements World {
         quat: [...c.quat],
         prevQuat: [...c.prevQuat],
         radius: c.radius,
+        collisionGroup: c.collisionGroup,
+        collisionMask: c.collisionMask,
       }));
       const rigidBinding =
         this.cpuRigidScene && this.rigidWeights
@@ -4306,6 +4415,9 @@ export class NedoWorld implements World {
             }
           : null;
       for (let s = 0; s < count; s++) {
+        if (this.cpuState && this.sleepingCfg.enabled) {
+          this.wakeCpuOverlappingBodies();
+        }
         const res = stepCpuReference(
           this.cpuState,
           this.weights,
@@ -4600,6 +4712,10 @@ export class NedoWorld implements World {
           for (let cIdx = 0; cIdx < st.colliders.length; cIdx++) {
             const col = st.colliders[cIdx];
             if (!col.enabled) continue;
+            if (((b.collisionGroup & (col.collisionMask ?? 0xffff)) === 0) ||
+                (((col.collisionGroup ?? 0xffff) & b.collisionMask) === 0)) {
+              continue;
+            }
             const sdf = evalAnalyticColliderSDF(col, px, py, pz);
             const { load } = evalContactPotential(sdf.gap, r, this.contact.bodyContactStiffness);
             if (load > 0) {

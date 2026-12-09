@@ -41,6 +41,9 @@ import renderExportWgsl from './shaders/renderExport.wgsl?raw';
 import renderSkinWgsl from './shaders/renderSkin.wgsl?raw';
 import skinNormalsWgsl from './shaders/skinNormals.wgsl?raw';
 import vertexPatchWgsl from './shaders/vertexPatch.wgsl?raw';
+import bodyAabbReduceWgsl from './shaders/bodyAabbReduce.wgsl?raw';
+import bodyBroadphaseCullWgsl from './shaders/bodyBroadphaseCull.wgsl?raw';
+import bodyBroadphaseWakeWgsl from './shaders/bodyBroadphaseWake.wgsl?raw';
 import bodyTelemetryWgsl from './shaders/bodyTelemetry.wgsl?raw';
 import rigidPredictWgsl from './shaders/rigidPredict.wgsl?raw';
 import rigidJointAnglesWgsl from './shaders/rigidJointAngles.wgsl?raw';
@@ -101,6 +104,9 @@ export interface CorePipelines {
   pApplyVertexPatches: GPUComputePipeline;
   pApplyRangeImpulse: GPUComputePipeline;
   pApplyRangeFlags: GPUComputePipeline;
+  pReduceBodyAabbs: GPUComputePipeline;
+  pCullBodyBroadphase: GPUComputePipeline;
+  pApplyBroadphaseWake: GPUComputePipeline;
 }
 
 export interface ClothPipelines {
@@ -339,6 +345,9 @@ export async function getCorePipelinesAsync(
       pApplyVertexPatches,
       pApplyRangeImpulse,
       pApplyRangeFlags,
+      pReduceBodyAabbs,
+      pCullBodyBroadphase,
+      pApplyBroadphaseWake,
     ] = await Promise.all([
       mkAsync(device, entry, 'predict', predictWgsl, 'predict_step', predictLayout.pl),
       mkAsync(device, entry, 'predict', predictWgsl, 'finalize_step', predictLayout.pl),
@@ -363,6 +372,9 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_vertex_patches', patchLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_impulse', patchLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_flags', patchLayout.pl),
+      mkAsync(device, entry, 'bodyAabbReduce', bodyAabbReduceWgsl, 'reduce_body_aabbs'),
+      mkAsync(device, entry, 'bodyBroadphaseCull', bodyBroadphaseCullWgsl, 'cull_body_broadphase'),
+      mkAsync(device, entry, 'bodyBroadphaseWake', bodyBroadphaseWakeWgsl, 'apply_broadphase_wake'),
     ]);
 
     const built: CorePipelines = {
@@ -394,6 +406,9 @@ export async function getCorePipelinesAsync(
       pApplyVertexPatches,
       pApplyRangeImpulse,
       pApplyRangeFlags,
+      pReduceBodyAabbs,
+      pCullBodyBroadphase,
+      pApplyBroadphaseWake,
     };
     if (precision === 'f16') entry.coreF16 = built;
     else entry.coreFp32 = built;

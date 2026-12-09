@@ -26,7 +26,14 @@ struct AnalyticCollider {
 @group(0) @binding(3) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(4) var<storage, read_write> dispBuf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> fractionsU32: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> refreshFlag: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read> bodyCull: array<u32>;
+
+const CULL_STRIDE: u32 = 32u;
+const CULL_OVERFLOW: u32 = 0xffffffffu;
+
+fn filters_match(fA: u32, fB: u32) -> bool {
+  return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
+}
 
 fn quat_conj(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
 
@@ -110,9 +117,6 @@ fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
 @compute @workgroup_size(64)
 fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i == 0u) {
-    atomicStore(&refreshFlag[0], 0u);
-  }
   if (i >= params.numVerts) { return; }
 
   let curVec = candPin[i];
@@ -128,13 +132,20 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   dispBuf[i] = vec4<f32>(d, 0.0);
 
   var tMin = 1.0;
-  // Analytic collider anti-tunneling DAT truncation (skip prescribed pinned vertices)
+  // Analytic collider anti-tunneling DAT truncation (per-body culled & mask-filtered)
   let dLenSq = dot(d, d);
   if (!isPinned && dLenSq > 0.0 && params.numColliders > 0u) {
+    let bIdx = (flags >> 16u) & 0x1fffu;
+    let cullBase = bIdx * CULL_STRIDE;
+    let cullCount = bodyCull[cullBase];
     let minGap = 1e-5;
-    for (var cIdx = 0u; cIdx < params.numColliders; cIdx = cIdx + 1u) {
+    let isOverflow = cullCount == CULL_OVERFLOW;
+    let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
+    let loopCount = select(cullCount, params.numColliders, isOverflow);
+    for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+      let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
       let col = colliders[cIdx];
-      if (col.info.y < 0.5) { continue; }
+      if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
       let gn = eval_sdf_gap_normal(col, cur);
       let s0 = gn.w - minGap;
       let dn = dot(gn.xyz, d);

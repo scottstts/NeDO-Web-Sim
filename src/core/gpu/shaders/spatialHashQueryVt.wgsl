@@ -75,9 +75,27 @@ fn is_filtered(v: u32, f: u32) -> bool {
   return false;
 }
 
-fn test_vt_face(v: u32, p: vec3<f32>, f: u32, rSq: f32, allowSelf: bool, vBody: u32, vInactive: bool) {
+fn filters_match(fA: u32, fB: u32) -> bool {
+  return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
+}
+
+fn test_vt_face(
+  v: u32,
+  p: vec3<f32>,
+  f: u32,
+  rSq: f32,
+  allowSelf: bool,
+  vBody: u32,
+  vInactive: bool,
+  vFilter: u32,
+  fFilter: u32,
+) {
   let tri = surfFaces[f];
-  if (!allowSelf && tri.w == vBody) { return; }
+  if (tri.w == vBody) {
+    if (!allowSelf) { return; }
+  } else {
+    if (!filters_match(vFilter, fFilter)) { return; }
+  }
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
 
   let va = candPin[tri.x];
@@ -110,6 +128,10 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vInactive = (flags & 0x8000u) != 0u;
   let vBody = (flags >> 16u) & 0x1fffu;
 
+  let bodyMetaBase = (params.hashCells + 2u) * 2u;
+  if (hashOffsets[bodyMetaBase + vBody * 2u + 1u] == 0u) { return; }
+  let vFilter = hashOffsets[bodyMetaBase + vBody * 2u + 0u];
+
   let p = candPin[v].xyz;
   let oBase = params.offsetsBase;
   let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
@@ -141,7 +163,7 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
               w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
               w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive);
+          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w));
         }
       }
     }
@@ -157,6 +179,6 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
         w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
         w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive);
+    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w));
   }
 }

@@ -1,10 +1,14 @@
 // Adaptive spatial hash counting-sort builder supporting BOTH:
 //   - Small tier: 16x16x7 = 1,792 cells + bucket 2,047 oversized (HASH_CELLS = 2,048)
 //   - Large tier: 32x32x31 = 31,744 cells + bucket 32,767 oversized (HASH_CELLS = 32,768)
-// Uses unified [face | edge] histogram/offset buffers so clear & scan run fused in half the dispatches.
+// Uses unified [face | edge] histogram/offset buffers + per-body broadphase meta tail
+// (skipping separated selfContact=false/sleeping bodies and propagating collisionFilter).
+// Scale-safe extent cap keeps cellSize tight for fine meshes even alongside coarse meshes.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
-const OVERSIZED_EXTENT_CAP: f32 = 1.0;
+fn scale_safe_ext_cap(queryRadius: f32) -> f32 {
+  return max(queryRadius * 8.0, 0.12);
+}
 
 struct HashBuildParams {
   numPrims: u32,
@@ -44,13 +48,20 @@ fn hash_centers_extent(
   var localExt = 0.0;
 
   if (p < params.numPrims) {
+    let bodyMetaBase = (params.hashCells + 2u) * 2u;
+    let extCap = scale_safe_ext_cap(params.queryRadius);
     var lo = vec3<f32>(0.0);
     var hi = vec3<f32>(0.0);
-    var isDisabled = false;
+    var skip = false;
+    var bFilter = 0xffffffffu;
     if (params.primKind == 0u) {
       let va = candPin[primsU32[p * 4u]];
-      isDisabled = (bitcast<u32>(va.w) & 0x20000000u) != 0u;
-      if (!isDisabled) {
+      let flags = bitcast<u32>(va.w);
+      let bIdx = (flags >> 16u) & 0x1fffu;
+      let needsHash = offsetsOut[bodyMetaBase + bIdx * 2u + 1u];
+      skip = ((flags & 0x20000000u) != 0u) || (needsHash == 0u);
+      if (!skip) {
+        bFilter = offsetsOut[bodyMetaBase + bIdx * 2u + 0u];
         let a = va.xyz;
         let b = candPin[primsU32[p * 4u + 1u]].xyz;
         let c = candPin[primsU32[p * 4u + 2u]].xyz;
@@ -59,8 +70,12 @@ fn hash_centers_extent(
       }
     } else {
       let va = candPin[primsU32[p * 2u]];
-      isDisabled = (bitcast<u32>(va.w) & 0x20000000u) != 0u;
-      if (!isDisabled) {
+      let flags = bitcast<u32>(va.w);
+      let bIdx = (flags >> 16u) & 0x1fffu;
+      let needsHash = offsetsOut[bodyMetaBase + bIdx * 2u + 1u];
+      skip = ((flags & 0x20000000u) != 0u) || (needsHash == 0u);
+      if (!skip) {
+        bFilter = offsetsOut[bodyMetaBase + bIdx * 2u + 0u];
         let a = va.xyz;
         let b = candPin[primsU32[p * 2u + 1u]].xyz;
         lo = min(a, b);
@@ -68,14 +83,14 @@ fn hash_centers_extent(
       }
     }
 
-    if (isDisabled) {
+    if (skip) {
       centers[p * 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
       centers[p * 2u + 1u] = vec4<f32>(0.0);
     } else {
       let ext = max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z));
       centers[p * 2u] = vec4<f32>(lo, ext);
-      centers[p * 2u + 1u] = vec4<f32>(hi, 0.0);
-      if (ext > 0.0 && ext <= OVERSIZED_EXTENT_CAP) {
+      centers[p * 2u + 1u] = vec4<f32>(hi, bitcast<f32>(bFilter));
+      if (ext > 0.0 && ext <= extCap) {
         localExt = ext;
       }
     }
@@ -120,8 +135,9 @@ fn hash_keys_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
     keys[p] = 0xffffffffu;
     return;
   }
+  let extCap = scale_safe_ext_cap(params.queryRadius);
   var key = params.hashCells - 1u; // oversized bucket
-  if (loExt.w <= OVERSIZED_EXTENT_CAP) {
+  if (loExt.w <= extCap) {
     let hi = centers[p * 2u + 1u].xyz;
     let c = 0.5 * (loExt.xyz + hi);
     let kx = u32(i32(floor(c.x / cell))) & params.maskXY;
@@ -144,7 +160,7 @@ fn hash_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   let countsBase = params.primKind * params.hashCells;
   let slot = atomicAdd(&countsOrCursors[countsBase + key], 1u);
   let lo = centers[p * 2u].xyz;
-  let hi = centers[p * 2u + 1u].xyz;
+  let hiAndFilter = centers[p * 2u + 1u];
   orderOut[slot * 2u] = vec4<f32>(lo, bitcast<f32>(p));
-  orderOut[slot * 2u + 1u] = vec4<f32>(hi, 0.0);
+  orderOut[slot * 2u + 1u] = hiAndFilter;
 }

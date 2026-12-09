@@ -257,4 +257,165 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
 
     crowdedWorld.dispose();
   });
+
+  it('enforces deformable collisionGroup/collisionMask against both deformable bodies and analytic colliders', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, -9.81, 0],
+      fixedDt: 1 / 240,
+      solverIterations: 4,
+      contact: {
+        dat: true,
+        selfContact: true,
+        queryRadius: 0.03,
+        clothContactRadius: 0.008,
+        bodyContactRadius: 0.008,
+      },
+    });
+
+    // Ground plane collides with all layers (default 0xffff / 0xffff)
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+
+    // Sphere collider on layer 2 only (group=2, mask=2)
+    world.addCollider({
+      type: 'sphere',
+      center: [0, 0.22, 0],
+      radius: 0.15,
+      friction: 0.8,
+      collisionGroup: 2,
+      collisionMask: 2,
+    });
+
+    // Cloth A on layer 1 (group=1, mask=1) drops straight through the layer-2 sphere
+    const gA = createClothGrid({ width: 0.25, height: 0.25, segmentsX: 2, segmentsY: 2, center: [0, 0.42, 0] });
+    const clothPass = world.addCloth({
+      positions: gA.positions,
+      triangles: gA.triangles,
+      material: ClothPresets.cotton,
+      collisionGroup: 1,
+      collisionMask: 1,
+    });
+
+    // Cloth B on layer 2 (group=2, mask=2) lands on top of the layer-2 sphere
+    const gB = createClothGrid({ width: 0.25, height: 0.25, segmentsX: 2, segmentsY: 2, center: [0, 0.42, 0] });
+    const clothHit = world.addCloth({
+      positions: gB.positions,
+      triangles: gB.triangles,
+      material: ClothPresets.cotton,
+      collisionGroup: 2,
+      collisionMask: 2,
+    });
+
+    // Two soft bodies at X=1.2 with non-overlapping layers (4 vs 8) must pass through each other
+    const boxBotMesh = createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [1.2, 0.08, 0] });
+    const boxTopMesh = createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [1.2, 0.25, 0] });
+    const boxBot = world.addSoftBody({
+      positions: boxBotMesh.positions,
+      tetrahedra: boxBotMesh.tetrahedra,
+      material: SoftBodyPresets.rubber,
+      collisionGroup: 4,
+      collisionMask: 4,
+    });
+    const boxTop = world.addSoftBody({
+      positions: boxTopMesh.positions,
+      tetrahedra: boxTopMesh.tetrahedra,
+      material: SoftBodyPresets.rubber,
+      collisionGroup: 8,
+      collisionMask: 8,
+    });
+
+    world.step(80);
+    const pPass = await clothPass.readPositions();
+    const pHit = await clothHit.readPositions();
+    const pTop = await boxTop.readPositions();
+    const pBot = await boxBot.readPositions();
+
+    // Center vertex (4) of clothHit stays above sphere top (~0.37m); clothPass falls right through it
+    expect(pHit[4 * 3 + 1]).toBeGreaterThan(0.35);
+    expect(pPass[4 * 3 + 1]).toBeLessThan(0.25);
+
+    // Non-colliding boxTop drops all the way to the floor (center Y ~ 0.08m), overlapping boxBot
+    const meanY = (p: Float32Array) => {
+      let s = 0;
+      for (let i = 1; i < p.length; i += 3) s += p[i]!;
+      return s / (p.length / 3);
+    };
+    expect(meanY(pBot)).toBeLessThan(0.11);
+    expect(meanY(pTop)).toBeLessThan(0.13);
+
+    world.dispose();
+  });
+
+  it('auto-wakes a sleeping body when an awake body falls onto its AABB', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, -9.81, 0],
+      fixedDt: 1 / 200,
+      solverIterations: 4,
+      sleeping: {
+        enabled: true,
+        speedThreshold: 0.08,
+        quietTime: 0.04,
+      },
+      contact: {
+        dat: true,
+        selfContact: true,
+        queryRadius: 0.03,
+        clothContactRadius: 0.008,
+      },
+    });
+
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8 });
+
+    // Sleeper resting on floor
+    const boxA = createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [0, 0.072, 0] });
+    const sleeper = world.addSoftBody({
+      positions: boxA.positions,
+      tetrahedra: boxA.tetrahedra,
+      material: { ...SoftBodyPresets.rubber, dampingRate: 25.0 },
+    });
+
+    // Dropper falling directly onto sleeper from above (starts high enough that sleeper sleeps first)
+    const boxB = createTetBox({ size: [0.14, 0.14, 0.14], cells: [1, 1, 1], center: [0, 0.72, 0] });
+    const dropper = world.addSoftBody({
+      positions: boxB.positions,
+      tetrahedra: boxB.tetrahedra,
+      material: { ...SoftBodyPresets.rubber, dampingRate: 0.2 },
+    });
+
+    // Step until sleeper falls asleep while dropper is still well above it
+    for (let s = 0; s < 30; s++) {
+      world.step(1);
+      if (sleeper.isSleeping) break;
+    }
+    expect(sleeper.isSleeping).toBe(true);
+    expect(dropper.isSleeping).toBe(false);
+
+    // Continue stepping without calling sleeper.wake(): dropper impacts sleeper and must auto-wake it
+    let wokeDuringImpact = false;
+    for (let s = 0; s < 80; s++) {
+      world.step(1);
+      if (!sleeper.isSleeping) {
+        wokeDuringImpact = true;
+        break;
+      }
+    }
+    expect(wokeDuringImpact).toBe(true);
+
+    // Verify dropper rests on top of sleeper without tunneling through it
+    world.step(15);
+    const pSleep = await sleeper.readPositions();
+    const pDrop = await dropper.readPositions();
+    let maxYSleep = -Infinity;
+    let minYDrop = Infinity;
+    for (let i = 1; i < pSleep.length; i += 3) {
+      if (pSleep[i]! > maxYSleep) maxYSleep = pSleep[i]!;
+    }
+    for (let i = 1; i < pDrop.length; i += 3) {
+      if (pDrop[i]! < minYDrop) minYDrop = pDrop[i]!;
+    }
+    expect(minYDrop).toBeGreaterThan(maxYSleep - 0.03);
+
+    world.dispose();
+  });
 });

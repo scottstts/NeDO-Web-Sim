@@ -2,7 +2,13 @@
 // Supports per-body `selfContact` opt-out (bit 30 of candPin.w) while keeping inter-body contact active.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
-const OVERSIZED_EXTENT_CAP: f32 = 1.0;
+fn scale_safe_ext_cap(queryRadius: f32) -> f32 {
+  return max(queryRadius * 8.0, 0.12);
+}
+
+fn filters_match(fA: u32, fB: u32) -> bool {
+  return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
+}
 
 struct QueryEeParams {
   numEdges: u32,
@@ -97,6 +103,8 @@ fn test_ee_pair(
   allowSelf: bool,
   e0Body: u32,
   e0Inactive: bool,
+  e0Filter: u32,
+  e1Filter: u32,
 ) {
   let eb = surfEdges[e1];
   if (ea.x == eb.x || ea.x == eb.y || ea.y == eb.x || ea.y == eb.y) { return; }
@@ -104,9 +112,11 @@ fn test_ee_pair(
   let flags1 = bitcast<u32>(vu.w);
   if ((flags1 & 0x20000000u) != 0u) { return; }
   if (e0Inactive && (flags1 & 0x8000u) != 0u) { return; }
-  if (!allowSelf) {
-    let e1Body = (flags1 >> 16u) & 0x1fffu;
-    if (e1Body == e0Body) { return; }
+  let e1Body = (flags1 >> 16u) & 0x1fffu;
+  if (e1Body == e0Body) {
+    if (!allowSelf) { return; }
+  } else {
+    if (!filters_match(e0Filter, e1Filter)) { return; }
   }
 
   let u = vu.xyz;
@@ -135,6 +145,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let self0 = hashOrder[tid * 2u];
   let self1 = hashOrder[tid * 2u + 1u];
   let e0 = bitcast<u32>(self0.w);
+  let e0Filter = bitcast<u32>(self1.w);
   let lo0 = self0.xyz;
   let hi0 = self1.xyz;
   let ea = surfEdges[e0];
@@ -158,7 +169,8 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ovStart = hashOffsets[oBase + ovBucket];
   let ovEnd = hashOffsets[oBase + ovBucket + 1u];
 
-  if (ext0 <= OVERSIZED_EXTENT_CAP) {
+  let extCap = scale_safe_ext_cap(r);
+  if (ext0 <= extCap) {
     let mid = 0.5 * (lo0 + hi0);
     let cx = i32(floor(mid.x / cell));
     let cy = i32(floor(mid.y / cell));
@@ -181,7 +193,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
                 w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
                 w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive);
+            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
           }
         }
       }
@@ -194,7 +206,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
           w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
           w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive);
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
     }
   } else {
     let start = max(ovStart, tid + 1u);
@@ -204,7 +216,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
           w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
           w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive);
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
     }
   }
 }
