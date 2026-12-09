@@ -4,7 +4,7 @@
 ![softbody sim](assets/gelee.jpg)
 *Example use cases*
 
-A reusable, production-quality, web-native deformable physics simulation library powered by the pretrained **Neural Deformable Optimizer (NeDO)**, written in handwritten WGSL WebGPU compute shaders with first-class **Three.js (`WebGPURenderer` & `WebGLRenderer`)**, **Bare WebGPU**, and **WebGL** integration.
+A reusable, production-quality, web-native deformable, rigid-body, and articulated physics simulation library powered by the pretrained **Neural Deformable Optimizer (NeDO / NeDORigid)**, written in handwritten WGSL WebGPU compute shaders with first-class **Three.js (`WebGPURenderer` & `WebGLRenderer`)**, **Bare WebGPU**, and **WebGL** integration.
 
 - **Renderer-independent core (`src/core`)**: zero `three`, DOM, or ML runtime (`onnxruntime-web` / `tfjs`) dependencies.
 - **Universal WebGPU baseline compatibility**: every compute pipeline binds **at most 8 storage buffers** (`maxStorageBuffersPerShaderStage = 8`), working across WebGPU adapters without elevated limits.
@@ -17,7 +17,12 @@ A reusable, production-quality, web-native deformable physics simulation library
   - Enhanced interactive constraints: single-vertex, spatial-radius patch, or barycentric-weighted `grab()` with `maxForce` cap and velocity `damping`, bulk `setExternalForces()` / `setVertexForces()`, garment edge stitches (`addStitch()`), per-body heterogeneous `solverGroup` normalization, pinned/kinematic vertices, and optional automatic `sleeping` / `wake()`
   - Asynchronous parallel shader pipeline compilation with per-`GPUDevice` caching (`warmPipelines()`), fused propose/DAT-init/commit kernels, 4-vertex vectorized (`vec4<f32>`) GNN compute kernels with universal **FP32** baseline and optional **`shader-f16`** fast path (keeping physics, reductions, LayerNorm, `log_scale`, and DAT strictly FP32)
   - GPU visual mesh skinning (`renderToSim` UV-seam remapping and tetrahedral `barycentricEmbedding` with `'recompute'` or zero-atomic O(V) `'cofactor'` normals), surface attachment sockets (`createTetSurfaceSocket` / `createClothSurfaceSocket` / `sampleSurfaceSocket`), compact GPU body telemetry (`world.readTelemetry()`), and per-body async readback streams (`body.createReadbackStream()`)
-- **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 parameters, Apache-2.0) in compact binary `.nedw` format with CRC32 verification.
+  - **Articulated Rigid Bodies & Two-Way Rigid–Deformable Coupling (`NeDORigid`)**: opt-in via `createWorld({ rigid: true | RigidOptions })` (lazy-loaded `.nedw` v2 checkpoint):
+    - Compound `sphere`, `box`, and `capsule` rigid bodies with automatic parallel-axis mass/COM/inertia calculation, exponential `angularDamping`, `RigidBody.reset()`, and 16-bit `collisionGroup` / `collisionMask` pair filtering
+    - Plain-penalty articulation joints (`fixed`, `ball`, `revolute`, `prismatic`, `distance`) with PD drives, angle/distance limits, live `setTargetPosition()` / `setTargetVelocity()`, and `collideConnected` control
+    - Full GPU dynamic **rigid–rigid contact manifolds** across all 6 primitive pairs (including SAT + Sutherland–Hodgman 4-point box–box clipping and piecewise-quadratic capsule–box) plus dynamic rigid bodies against static/kinematic analytic `plane`, `sphere`, `capsule`, `box`, and `cylinder` colliders, with indirect GPU dispatch and automatic `2×` overflow buffer growth
+    - Two-way rigid ↔ cloth/soft-body contact coupling + DAT anti-tunneling truncation + two-way particle–rigid-body `addAttachment()` springs, all inside a single shared `GPUComputePassEncoder`
+- **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 params, plus lazy-loaded `nedo-rigid-pr8`, 455,048 params — Apache-2.0) in compact binary `.nedw` v1/v2 format with CRC32 verification.
 
 ---
 
@@ -34,9 +39,9 @@ npm install nedo-web-sim
 | Import Path | Purpose | Dependencies |
 | --- | --- | --- |
 | `nedo-web-sim` | Core `World`, `createWorld`, `probeCapabilities`, material presets, procedural mesh builders, validation/welding/embedding utilities | None |
-| `nedo-web-sim/three` | `createThreeBinding`, `getWebGPUDevice`, `createGeometryFromCloth`, `createGeometryFromTetMesh` | `three` (optional peer) |
+| `nedo-web-sim/three` | `createThreeBinding`, `createThreeRigidBinding`, `getWebGPUDevice`, `createGeometryFromCloth`, `createGeometryFromTetMesh` | `three` (optional peer) |
 | `nedo-web-sim/webgl` | `AsyncReadbackBridge`, `createWebGLReadbackBridge` (triple-buffered non-blocking `MAP_READ` ring for raw WebGL / Canvas) | None |
-| `nedo-web-sim/weights` | `loadDefaultWeights('fp32' \| 'f16')` and bundled `.nedw` URLs | None |
+| `nedo-web-sim/weights` | `loadDefaultWeights('fp32' \| 'f16')`, `loadRigidWeights('fp32' \| 'fp16')`, and bundled `.nedw` URLs | None |
 | `nedo-web-sim/testing` | CPU reference solver, GNN forward reference, triangle-triangle intersection & inverted-tet diagnostics | None |
 
 ---
@@ -182,6 +187,36 @@ renderPass.end();
 device.queue.submit([encoder.finish()]);
 ```
 
+### 4. Rigid Bodies, Articulations & Two-Way Coupling (`NeDORigid`)
+
+Pass `rigid: true` (or a `RigidOptions` object) to `createWorld()` to enable rigid bodies, joints, rigid–rigid contacts, and two-way rigid–deformable coupling:
+
+```ts
+import * as THREE from 'three';
+import { createWorld } from 'nedo-web-sim';
+import { createThreeRigidBinding } from 'nedo-web-sim/three';
+
+const world = await createWorld({
+  fixedDt: 1 / 240,
+  rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0 },
+});
+world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
+
+// Stack 5 dynamic boxes with full GPU rigid-rigid box-box manifolds
+const boxes = Array.from({ length: 5 }, (_, i) =>
+  world.addRigidBody({
+    position: [i % 2 === 0 ? 0.015 : -0.015, 0.14 + i * 0.288, 0],
+    density: 400,
+    shapes: [{ type: 'box', halfExtents: [0.22, 0.14, 0.22], friction: 0.7 }],
+  }),
+);
+const bindings = boxes.map((rb, i) => createThreeRigidBinding(rb, boxMeshes[i]));
+
+// Synchronous zero-alloc sync in render loop (works on both WebGPURenderer & WebGLRenderer)
+world.advance(dt);
+for (const b of bindings) b.update();
+```
+
 ---
 
 ## SI Units & Material Presets
@@ -239,6 +274,15 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 | **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,908 / 82,490 | **2.472 ms** | **80.9 FPS** | **1.35×** | 0 |
 | **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 8 / 18 | **7.183 ms** | **27.8 FPS** | **0.46×** | 0 |
 | **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 8 / 18 | **5.153 ms** | **38.8 FPS** | **0.65×** | 0 |
+
+### NeDORigid, Articulation & Coupled Rigid–Soft Benchmarks (`npm run bench`, Apple M5 / Chrome 158 WebGPU, FP32)
+
+| Workload | Rigid Bodies / Joints | Soft Verts | Timestep | Iterations | Active Rigid Contacts | ms / substep | Effective 60 Hz FPS | Real-Time Factor | Inverted Tets / Overflow |
+| --- | --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **2.706 ms** | **92.4 FPS** (4 substeps/frame) | **1.54×** | 0 / 0 |
+| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **2.881 ms** | **86.8 FPS** (4 substeps/frame) | **1.45×** | 0 / 0 |
+| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 64 | **3.282 ms** | **76.2 FPS** (4 substeps/frame) | **1.27×** | 0 / 0 |
+| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **4.538 ms** | **44.1 FPS** (5 substeps/frame) | **0.73×** | 0 / 0 |
 
 ### Full Rendered Showcase Benchmarks (`npm run bench`, Three.js `WebGPURenderer` @ 1280×800)
 
@@ -300,6 +344,6 @@ python3 scripts/convert-checkpoint.py /path/to/2026-12-05.pt --out-dir assets/we
 
 Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
-- Algorithmic design and pretrained checkpoint (`2026-12-05.pt`) derived from **NeDO** ([zhojyu/nedo](https://github.com/zhojyu/nedo), commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61`, Apache-2.0).
+- Algorithmic design and pretrained checkpoint (`2026-12-05.pt`) derived from **NeDO** ([zhojyu/nedo](https://github.com/zhojyu/nedo), commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61`, Apache-2.0) and **NeDORigid** ([newton-physics/newton-neural#8](https://github.com/newton-physics/newton-neural/pull/8), Apache-2.0).
 - Separating-plane Displacement-Aware Truncation (DAT) collision shaders adapted from **Newton** / `zhojyu/nedo/nedo/collision/{dat,separators}.py` (Copyright The Newton Developers, Apache-2.0).
 - Clean-room WebGPU/WGSL implementation: no code was copied from non-open-source web demo bundles, and no third-party research mesh assets are redistributed (all tests and demos use built-in procedural mesh generators).

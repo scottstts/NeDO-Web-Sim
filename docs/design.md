@@ -659,9 +659,9 @@ nedo-web-sim/
 
 ---
 
-## 11. Extension: Rigid Bodies, Articulations & Two-Way Coupling (`NeDORigid`, Phases 0–2)
+## 11. Extension: Rigid Bodies, Articulations & Two-Way Coupling (`NeDORigid`, Phases 0–4)
 
-To support articulated rigid bodies and two-way rigid–deformable scenes alongside the original deformable optimizer, `nedo-web-sim` adds an opt-in `NeDORigid` pipeline ported clean-room from upstream [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) (`AnkaChan/newton-neural` @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733`, Apache-2.0).
+To support dynamic rigid bodies, multi-body stacking, articulated chains/grippers, and two-way rigid–deformable scenes alongside the original deformable optimizer, `nedo-web-sim` includes a complete opt-in `NeDORigid` pipeline ported clean-room from upstream [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) (`AnkaChan/newton-neural` @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733`, Apache-2.0).
 
 ### 11.1 `.nedw` v2 Self-Describing Weights & Lazy Loading (Phase 0)
 
@@ -679,17 +679,45 @@ To support articulated rigid bodies and two-way rigid–deformable scenes alongs
   - Per-articulation (connected component of joints) translation/rotation gradient RMS normalization (`42D` soft-clipped body features) and `world` or `articulation` log-scale pooling with `log_reciprocal` response (`sign(c)·log1p(log1p(|c|))`) and `scaleCarryRatio = 1e8` carry clamping.
   - Always executes in **FP32** on GPU even when `precision: 'auto'` / `'f16'` enables `shader-f16` on the deformable GNN.
 - **Plain-Penalty Articulation Joints (Tier 1)**:
-  - `fixed`, `ball`, `revolute`, `prismatic`, and `distance` joints with optional PD drives (`driveStiffness`, `driveDamping`, live `setTargetPosition` / `setTargetVelocity` without topology rebuild) and angle/distance limits (`limitLower`, `limitUpper`, `limitStiffness`, `limitDamping`).
+  - `fixed`, `ball`, `revolute`, `prismatic`, and `distance` joints with optional PD drives (`driveStiffness`, `driveDamping`, live `setTargetPosition` / `setTargetVelocity` without topology rebuild) and angle/distance limits (`limitLower`, `limitUpper`, `limitStiffness`, `limitDamping`), plus `collideConnected` (default `false`).
   - Matches Newton `SolverNeDO` (`rigid_compliant_alm = False`, zero dual multipliers, zero 6×6 Hessians, zero graph coloring).
 - **Compound Primitive Shapes & Analytical Mass/Inertia (`src/core/rigidMass.ts`)**:
   - Supports `sphere`, `box`, and local-Y `capsule` shapes per body, automatically computing total mass, center of mass, and body-frame 3×3 inertia tensor via the parallel-axis theorem when omitted.
+  - Supports exponential `angularDamping`, 16-bit `collisionGroup` / `collisionMask` pair filtering, and `RigidBody.reset(pos?, rot?, linVel?, angVel?)` (clearing pose, velocities, external wrench, and per-body optimizer history).
 - **Two-Way Rigid ↔ Deformable Coupling & Attachments**:
   - Live rigid `bodyPose` syncs into `shapeWorld` inside the single coupled `GPUComputePassEncoder`.
   - Deformable vertices interact with dynamic rigid shapes via C² cubic contact barrier + C¹ Coulomb friction (`rigidCoupling.wgsl`) with equal-and-opposite reaction forces and torques accumulated onto `bodyForceTorqueAtomic` via CAS `atomicAddF32`, plus anti-tunneling DAT truncation (`rigidDatTruncate.wgsl`).
   - Two-way particle–rigid-body spring-damper attachments (`world.addAttachment()`, `rigidAttachments.wgsl`) couple cloth or soft-body vertices directly to local points on dynamic or kinematic rigid bodies.
+
+### 11.3 Dynamic Rigid–Rigid & Rigid–Analytic Contact Manifolds (Phase 3)
+
+- **Broadphase & Pair Filtering (`rigidContacts.ts`, `rigidBroadphase.wgsl`)**:
+  - Executed once per substep immediately after `rigidPredict` + `rigidSyncShapes` inside the shared `GPUComputePassEncoder` (zero CPU–GPU stalls).
+  - Filters out same-body compound shape pairs, kinematic–kinematic pairs, disjoint 16-bit `collisionGroup`/`collisionMask` pairs (`(grpA & maskB) !== 0 && (grpB & maskA) !== 0`), and joint-connected pairs with `collideConnected: false` (via static CSR `excludedBodyPairs`).
+  - Tests world-space AABBs expanded by `shape.margin + 0.5 * contactDetectionMargin` for all `s0 < s1` rigid shape pairs and all `(non-plane analytic collider, dynamic rigid shape)` pairs (`sphere`, `capsule`, `box`, `cylinder`).
+  - Writes indirect narrowphase dispatch dimensions into `rigidIndirectArgs[0..2]` and records any capacity exceedance into sticky `rigidContactMeta[2]` (`pairOverflow`).
+- **Exact Narrowphase Manifolds (`rigidNarrowphase.wgsl`, `rigidContacts.ts`)**:
+  - Dispatched indirectly via `dispatchWorkgroupsIndirect(rigidIndirectArgs, 0)` (with `pNarrowphase` and `pNarrowphaseFinalize` split into distinct bind groups so `rigidIndirectArgs` is never bound as read-write storage during an indirect dispatch).
+  - Covers all 6 dynamic rigid primitive pairs:
+    1. `sphere–sphere` (1 pt)
+    2. `sphere–capsule` (1 pt)
+    3. `sphere–box` (1 pt, outside clamping + inside nearest-face fallback)
+    4. `capsule–capsule` (Ericson §5.1.9 segment–segment + parallel 2-pt overlap interval)
+    5. `capsule–box` (exact piecewise-quadratic segment–OBB distance over slab breakpoints + Liang–Barsky 2-pt face clipping)
+    6. `box–box` (Gregorius/Catto SAT across 6 face + 9 cross-edge axes with face-axis bias + Sutherland–Hodgman reference-face clipping + 4-pt area-maximizing manifold reduction)
+  - Plus dynamic rigid shapes against static/kinematic non-plane analytic colliders (`sphere`, `capsule`, `box`, `cylinder` with exact local cylinder SDF + multi-point rim/corner sampling).
+  - Packs each contact into a compact 96-byte (`6 × vec4<f32>`) record storing body-local skeleton anchors, surface friction offsets, effective margins (`r + margin`), unit normal `0 → 1`, combined `ke = 0.5*(ke0+ke1)`, `kd = 0.5*(kd0+kd1)`, and `mu = sqrt(mu0*mu1)`. Records any capacity exceedance in sticky `rigidContactMeta[3]` (`contactOverflow`).
+- **Force & Torque Evaluation (`rigidContactsEval.wgsl`, `rigidContacts.ts`)**:
+  - Dispatched indirectly (`dispatchWorkgroupsIndirect(rigidIndirectArgs, 16)`) every NeDORigid iteration, evaluating exact Newton `body_body_contact` quadratic penalty (`ke * pen`) + approach velocity damping (`-kd * min(0, approach)`) + projected isotropic Coulomb friction (`frictionEps * dt` smooth ramp), using skeleton lever arm `xs - com` for normal torque and surface lever arm `xc - com` for friction torque.
+- **Zero Silent Overflow & Automatic Growth**:
+  - Non-blocking background overflow monitor in `world.step()` and idempotent `world.readDiagnostics()` expose `activeRigidContacts`, `rigidContactOverflow`, and `rigidContactCapacity`, emit `world.on('contactOverflow', { ..., rigidOverflow, newRigidCapacity })`, clear sticky GPU overflow counters, and grow `candidatePairs` and `rigidContacts` by `2×` (next power of 2 bounded by `maxStorageBufferBindingSize`).
+
+### 11.4 Production Verification & WebGPU Resource Budget (Phase 4)
+
 - **Zero-Stall Readback & Three.js Binding**:
-  - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation.
+  - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation across both `WebGPURenderer` and `WebGLRenderer`.
 - **WebGPU Resource Budget**:
-  - All 20 `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps.
-- **Current Scope Boundary (Phase 3 Deferred)**:
-  - Dynamic rigid–plane contact and two-way rigid–deformable contact are implemented in Phases 0–2. Direct dynamic **rigid–rigid** body-to-body contact manifolds (e.g., box–box SAT + 4-point Sutherland–Hodgman clipping for rigid block stacking) are deferred to Phase 3.
+  - All 23 `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps.
+- **Verification Coverage**:
+  - Node unit suite (`tests/unit/rigid-{parity,world-cpu,contacts}.test.ts`): f64 central finite-difference checks on contact energy/force/torque (`< 1e-5`) and Newton's 3rd law, all 6 primitive pairs (flat, edge–edge, parallel, deep interior), pair filtering, analytic cylinder, 5-box stack (`nedo_box_stack`), and `RigidBody.reset()`.
+  - Browser WebGPU suite (`tests/browser/webgpu-rigid.spec.ts` + `demos.spec.ts`): step-1 (`< 1e-5`) & 10-step CPU↔WebGPU parity across all 6 primitive pairs, upstream 5-box stack & mixed primitive pile, non-plane analytic colliders & kinematic pushing, GPU pair filtering, GPU overflow + `2×` growth + event, coupled rigid–rigid + soft body, dynamic add/remove mid-sim, `ThreeRigidBinding` on `WebGPURenderer` & `WebGLRenderer`, `device.lost`, and all 3 `Mécanique` showcase studies.

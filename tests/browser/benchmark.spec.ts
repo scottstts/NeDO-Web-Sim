@@ -696,4 +696,205 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
     expect(gelee.bindings).toBe(4);
     expect(gelee.uploadArenaKB).toBeLessThanOrEqual(1024);
   });
+
+  test('measures NeDORigid, articulation, rigid-rigid contact, and coupled rigid-soft throughput', async ({ page }) => {
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const rigidReport = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const caps = await Nedo.probeCapabilities();
+      const rows: {
+        scene: string;
+        bodies: number;
+        joints: number;
+        verts: number;
+        dt: string;
+        iters: string;
+        substepsRun: number;
+        totalMs: number;
+        msPerSubstep: number;
+        effectiveFps60Hz: number;
+        realTimeFactor: number;
+        activeRigidContacts: number;
+        rigidContactOverflow: number;
+        invertedTets: number;
+        nanDetected: boolean;
+      }[] = [];
+
+      const runRigidBench = async (
+        scene: string,
+        fixedDt: number,
+        batchSize: number,
+        defIters: number,
+        rigIters: number,
+        setup: (w: Awaited<ReturnType<typeof Nedo.createWorld>>) => void,
+        warmupSteps = 20,
+        benchSteps = 120,
+      ) => {
+        const w = await Nedo.createWorld({
+          gravity: [0, -9.81, 0],
+          fixedDt,
+          solverIterations: defIters,
+          contact: { dat: true, selfContact: false, bodyContactRadius: 0.004, bodyContactStiffness: 1e4 },
+          rigid: { iterations: rigIters, contactStiffness: 2e4, contactDamping: 2.0, contactMargin: 0.005 },
+        });
+        setup(w);
+        w.step(warmupSteps);
+        await w.device!.queue.onSubmittedWorkDone();
+
+        const t0 = performance.now();
+        for (let s = 0; s < benchSteps; s += batchSize) {
+          w.step(Math.min(batchSize, benchSteps - s));
+        }
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+
+        const diag = await w.readDiagnostics();
+        const msPerSubstep = totalMs / benchSteps;
+        const simSec = benchSteps * fixedDt;
+        const realTimeFactor = simSec / (totalMs / 1000);
+        const effectiveFps60Hz = 1000 / (msPerSubstep * batchSize);
+
+        rows.push({
+          scene,
+          bodies: diag.rigidBodyCount,
+          joints: diag.jointCount,
+          verts: diag.vertexCount,
+          dt: `1/${Math.round(1 / fixedDt)} s`,
+          iters: diag.vertexCount > 0 ? `${defIters}d / ${rigIters}r` : `${rigIters}r`,
+          substepsRun: benchSteps,
+          totalMs: Number(totalMs.toFixed(2)),
+          msPerSubstep: Number(msPerSubstep.toFixed(3)),
+          effectiveFps60Hz: Number(effectiveFps60Hz.toFixed(1)),
+          realTimeFactor: Number(realTimeFactor.toFixed(2)),
+          activeRigidContacts: diag.activeRigidContacts,
+          rigidContactOverflow: diag.rigidContactOverflow,
+          invertedTets: diag.invertedTetCount,
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      };
+
+      // 1. 6-Link Revolute Articulated Chain (240 Hz, 4 substeps/frame)
+      await runRigidBench('6-Link Revolute Chain', 1 / 240, 4, 5, 10, (w) => {
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        const hx = 0.1;
+        const hy = 0.025;
+        let prev = null;
+        for (let i = 0; i < 6; i++) {
+          const link = w.addRigidBody({
+            position: [hx + 2 * hx * i, 1.6, 0],
+            shapes: [{ type: 'box', halfExtents: [hx, hy, hy] }],
+          });
+          w.addJoint({
+            type: 'revolute',
+            parent: prev,
+            child: link,
+            axis: i % 2 === 0 ? [0, 0, 1] : [0, 0.7071, 0.7071],
+            parentAnchor: prev === null ? [0, 1.6, 0] : [hx, 0, 0],
+            childAnchor: [-hx, 0, 0],
+          });
+          prev = link;
+        }
+      });
+
+      // 2. Upstream 5-Box Stack (nedo_box_stack, 240 Hz, 4 substeps/frame)
+      await runRigidBench('5-Box Stack (NeDORigid)', 1 / 240, 4, 5, 10, (w) => {
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
+        const hy = 0.14;
+        for (let i = 0; i < 5; i++) {
+          const ox = i % 2 === 0 ? 0.015 : -0.015;
+          const oz = i % 3 === 0 ? -0.01 : 0.01;
+          w.addRigidBody({
+            position: [ox, hy + i * (2 * hy + 0.008), oz],
+            density: 400,
+            shapes: [{ type: 'box', halfExtents: [0.22, hy, 0.22], friction: 0.7 }],
+          });
+        }
+      });
+
+      // 3. 20-Box Dense Pile (4 x 5 grid, 240 Hz, 4 substeps/frame)
+      await runRigidBench('20-Box Pile (NeDORigid)', 1 / 240, 4, 5, 10, (w) => {
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.65 });
+        for (let layer = 0; layer < 5; layer++) {
+          for (let col = 0; col < 4; col++) {
+            const x = (col - 1.5) * 0.23 + (layer % 2 === 0 ? 0.01 : -0.01);
+            const y = 0.09 + layer * 0.185;
+            const z = ((col + layer) % 2 === 0 ? 1 : -1) * 0.02;
+            w.addRigidBody({
+              position: [x, y, z],
+              density: 500,
+              shapes: [{ type: 'box', halfExtents: [0.1, 0.09, 0.1], friction: 0.65 }],
+            });
+          }
+        }
+      });
+
+      // 4. Coupled Articulated Gripper + Soft Tet Cube (300 Hz, 5 substeps/frame)
+      await runRigidBench('Coupled Gripper + Soft Cube', 1 / 300, 5, 8, 10, (w) => {
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+        const cubeMesh = Nedo.createTetBox({ size: [0.1, 0.1, 0.1], cells: [4, 4, 4], center: [0, 0.054, 0] });
+        w.addSoftBody({
+          positions: cubeMesh.positions,
+          tetrahedra: cubeMesh.tetrahedra,
+          material: { density: 300, youngModulus: 1.5e5, poissonRatio: 0.3, friction: 1.0, lameShift: false },
+        });
+        const palm = w.addRigidBody({
+          position: [0, 0.18, 0],
+          shapes: [{ type: 'box', halfExtents: [0.13, 0.015, 0.03], friction: 0.6 }],
+        });
+        w.addJoint({
+          type: 'prismatic',
+          parent: null,
+          child: palm,
+          axis: [0, 1, 0],
+          parentAnchor: [0, 0.18, 0],
+          childAnchor: [0, 0, 0],
+          driveStiffness: 4000,
+          driveDamping: 40,
+        });
+        const lF = w.addRigidBody({
+          position: [-0.062, 0.08, 0],
+          shapes: [{ type: 'box', halfExtents: [0.012, 0.085, 0.03], friction: 1.0 }],
+        });
+        const rF = w.addRigidBody({
+          position: [0.062, 0.08, 0],
+          shapes: [{ type: 'box', halfExtents: [0.012, 0.085, 0.03], friction: 1.0 }],
+        });
+        w.addJoint({
+          type: 'prismatic',
+          parent: palm,
+          child: lF,
+          axis: [1, 0, 0],
+          parentAnchor: [-0.062, -0.1, 0],
+          childAnchor: [0, 0, 0],
+          driveStiffness: 3000,
+          driveDamping: 30,
+        });
+        w.addJoint({
+          type: 'prismatic',
+          parent: palm,
+          child: rF,
+          axis: [1, 0, 0],
+          parentAnchor: [0.062, -0.1, 0],
+          childAnchor: [0, 0, 0],
+          driveStiffness: 3000,
+          driveDamping: 30,
+        });
+      });
+
+      return { adapter: caps.adapterInfo, rows };
+    });
+
+    console.log('\n=== NEDO-WEB-SIM NEDORIGID & COUPLED BENCHMARKS ===');
+    console.log(JSON.stringify(rigidReport, null, 2));
+
+    for (const r of rigidReport.rows) {
+      expect(r.nanDetected, `${r.scene} nanDetected`).toBe(false);
+      expect(r.rigidContactOverflow, `${r.scene} rigidContactOverflow`).toBe(0);
+      expect(r.invertedTets, `${r.scene} invertedTets`).toBe(0);
+      expect(r.msPerSubstep, `${r.scene} msPerSubstep`).toBeGreaterThan(0);
+    }
+  });
 });

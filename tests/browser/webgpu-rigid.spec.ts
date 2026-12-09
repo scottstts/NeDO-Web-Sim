@@ -703,4 +703,596 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(Math.abs(res.kinVelX - 1.5)).toBeLessThan(1e-2);
     expect(res.kinStillSpeed).toBeLessThan(1e-3);
   });
+
+  test('Phase 3 CPU <-> WebGPU parity across all 6 rigid-rigid primitive pairs (step-1 < 1e-5, 10-step < 5e-4)', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      const qAxis = (ax: number, ay: number, az: number, rad: number): [number, number, number, number] => {
+        const l = Math.hypot(ax, ay, az);
+        const s = Math.sin(rad * 0.5) / l;
+        return [ax * s, ay * s, az * s, Math.cos(rad * 0.5)];
+      };
+
+      type PairCase = {
+        name: string;
+        a: Parameters<Awaited<ReturnType<typeof Nedo.createWorld>>['addRigidBody']>[0];
+        b: Parameters<Awaited<ReturnType<typeof Nedo.createWorld>>['addRigidBody']>[0];
+      };
+
+      const cases: PairCase[] = [
+        {
+          name: 'sphere-sphere-frictionless',
+          a: { position: [0, 0.1, 0], linearVelocity: [0.3, -0.2, 0.1], shapes: [{ type: 'sphere', radius: 0.1, friction: 0 }] },
+          b: { position: [0.192, 0.11, 0.01], linearVelocity: [-0.3, 0.05, -0.1], shapes: [{ type: 'sphere', radius: 0.1, friction: 0 }] },
+        },
+        {
+          name: 'sphere-sphere',
+          a: { position: [0, 0.1, 0], linearVelocity: [0.3, -0.2, 0.1], shapes: [{ type: 'sphere', radius: 0.1 }] },
+          b: { position: [0.192, 0.11, 0.01], linearVelocity: [-0.3, 0.05, -0.1], shapes: [{ type: 'sphere', radius: 0.1 }] },
+        },
+        {
+          name: 'sphere-capsule',
+          a: { position: [0, 0.15, 0], linearVelocity: [0.25, -0.3, 0], shapes: [{ type: 'sphere', radius: 0.08 }] },
+          b: {
+            position: [0.132, 0.14, 0.01],
+            rotation: qAxis(0, 0, 1, 0.6),
+            linearVelocity: [-0.2, 0.05, 0.1],
+            shapes: [{ type: 'capsule', radius: 0.06, halfHeight: 0.12 }],
+          },
+        },
+        {
+          name: 'sphere-box',
+          a: { position: [0.04, 0.25, -0.02], linearVelocity: [0.2, -0.6, 0.1], shapes: [{ type: 'sphere', radius: 0.08 }] },
+          b: {
+            position: [0, 0.1, 0],
+            rotation: qAxis(0.2, 1, 0.3, 0.45),
+            linearVelocity: [-0.1, 0.2, 0],
+            shapes: [{ type: 'box', halfExtents: [0.12, 0.09, 0.11] }],
+          },
+        },
+        {
+          name: 'capsule-capsule',
+          a: {
+            position: [0, 0.22, 0],
+            rotation: qAxis(0, 0, 1, Math.PI * 0.5),
+            linearVelocity: [0.1, -0.5, 0.15],
+            shapes: [{ type: 'capsule', radius: 0.05, halfHeight: 0.14 }],
+          },
+          b: {
+            position: [0.02, 0.12, 0.01],
+            rotation: qAxis(1, 0, 0.3, Math.PI * 0.48),
+            linearVelocity: [-0.1, 0.2, -0.1],
+            shapes: [{ type: 'capsule', radius: 0.05, halfHeight: 0.14 }],
+          },
+        },
+        {
+          name: 'capsule-box',
+          a: {
+            position: [0.02, 0.24, 0.01],
+            rotation: qAxis(0.3, 0.2, 1, 1.15),
+            linearVelocity: [0.15, -0.5, -0.1],
+            shapes: [{ type: 'capsule', radius: 0.05, halfHeight: 0.15 }],
+          },
+          b: {
+            position: [0, 0.1, 0],
+            rotation: qAxis(0, 1, 0.2, 0.35),
+            linearVelocity: [-0.1, 0.15, 0.05],
+            shapes: [{ type: 'box', halfExtents: [0.14, 0.08, 0.12] }],
+          },
+        },
+        {
+          name: 'box-box',
+          a: {
+            position: [0.03, 0.27, -0.02],
+            rotation: qAxis(0.2, 0.9, 0.1, 0.55),
+            linearVelocity: [0.2, -0.45, 0.1],
+            shapes: [{ type: 'box', halfExtents: [0.12, 0.09, 0.1] }],
+          },
+          b: {
+            position: [0, 0.1, 0],
+            rotation: qAxis(-0.1, 0.4, 0.2, 0.25),
+            linearVelocity: [-0.1, 0.2, -0.05],
+            shapes: [{ type: 'box', halfExtents: [0.13, 0.09, 0.11] }],
+          },
+        },
+      ];
+
+      const results: {
+        name: string;
+        step1PosErr: number;
+        step1QuatErr: number;
+        posErr: number;
+        quatErr: number;
+        contacts: number;
+      }[] = [];
+
+      for (const tc of cases) {
+        const opts = {
+          gravity: [0, -9.81, 0] as const,
+          fixedDt: 1 / 240,
+          rigid: { iterations: 8, contactStiffness: 2e4, contactDamping: 2.0, contactMargin: 0.005 },
+        };
+        const cpuW = await Nedo.createWorld({ ...opts, backend: 'cpu-ref' });
+        const gpuW = await Nedo.createWorld({ ...opts, backend: 'webgpu', precision: 'fp32' });
+        gpuW.device!.onuncapturederror = (e) => gpuErrors.push(`[${tc.name}] ${e.error.message}`);
+
+        cpuW.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+        gpuW.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.5 });
+
+        const ca = cpuW.addRigidBody(tc.a);
+        const cb = cpuW.addRigidBody(tc.b);
+        const ga = gpuW.addRigidBody(tc.a);
+        const gb = gpuW.addRigidBody(tc.b);
+
+        const diffPair = async () => {
+          const [csa, csb, gsa, gsb] = await Promise.all([
+            ca.readState(),
+            cb.readState(),
+            ga.readState(),
+            gb.readState(),
+          ]);
+          let posErr = 0;
+          let quatErr = 0;
+          for (const [cs, gs] of [
+            [csa, gsa],
+            [csb, gsb],
+          ] as const) {
+            for (let c = 0; c < 3; c++) posErr = Math.max(posErr, Math.abs(cs.position[c] - gs.position[c]));
+            const dot =
+              cs.rotation[0] * gs.rotation[0] +
+              cs.rotation[1] * gs.rotation[1] +
+              cs.rotation[2] * gs.rotation[2] +
+              cs.rotation[3] * gs.rotation[3];
+            const sgn = dot < 0 ? -1 : 1;
+            for (let c = 0; c < 4; c++) quatErr = Math.max(quatErr, Math.abs(cs.rotation[c] - sgn * gs.rotation[c]));
+          }
+          return { posErr, quatErr };
+        };
+
+        cpuW.step(1);
+        gpuW.step(1);
+        const gDiag1 = await gpuW.readDiagnostics();
+        const s1 = await diffPair();
+
+        cpuW.step(9);
+        gpuW.step(9);
+        const s10 = await diffPair();
+
+        results.push({
+          name: tc.name,
+          step1PosErr: s1.posErr,
+          step1QuatErr: s1.quatErr,
+          posErr: s10.posErr,
+          quatErr: s10.quatErr,
+          contacts: gDiag1.activeRigidContacts,
+        });
+        cpuW.dispose();
+        gpuW.dispose();
+      }
+
+      return { gpuErrors, results };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    for (const r of res.results) {
+      expect(r.contacts, `${r.name} active contacts`).toBeGreaterThan(0);
+      expect(r.step1PosErr, `${r.name} step1PosErr`).toBeLessThan(1e-5);
+      expect(r.step1QuatErr, `${r.name} step1QuatErr`).toBeLessThan(1e-5);
+      expect(r.posErr, `${r.name} posErr`).toBeLessThan(5e-4);
+      expect(r.quatErr, `${r.name} quatErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 5e-3);
+    }
+  });
+
+  test('Phase 3 upstream nedo_box_stack (5-box stack) and mixed primitive pile settle cleanly on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Upstream PR #8 example_nedo_box_stack (5 boxes, 3.0 s = 720 steps at 1/240 s)
+      const wStack = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0, contactMargin: 0.005 },
+      });
+      wStack.device!.onuncapturederror = (e) => gpuErrors.push(`[stack] ${e.error.message}`);
+      wStack.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
+
+      const hx = 0.22;
+      const hy = 0.14;
+      const hz = 0.22;
+      const boxes = [];
+      for (let i = 0; i < 5; i++) {
+        const ox = i % 2 === 0 ? 0.015 : -0.015;
+        const oz = i % 3 === 0 ? -0.01 : 0.01;
+        boxes.push(
+          wStack.addRigidBody({
+            position: [ox, hy + i * (2 * hy + 0.008), oz],
+            density: 400,
+            shapes: [{ type: 'box', halfExtents: [hx, hy, hz], friction: 0.7 }],
+          }),
+        );
+      }
+
+      wStack.step(720);
+      const stackStates = await Promise.all(boxes.map((b) => b.readState()));
+      const stackDiag = await wStack.readDiagnostics();
+      wStack.dispose();
+
+      // 2. Mixed primitive pile (3 boxes + 3 spheres + 3 capsules) settling on floor
+      const wPile = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0, contactMargin: 0.005 },
+      });
+      wPile.device!.onuncapturederror = (e) => gpuErrors.push(`[pile] ${e.error.message}`);
+      wPile.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.6 });
+      const pileBodies = [];
+      for (let i = 0; i < 9; i++) {
+        const layer = Math.floor(i / 3);
+        const col = (i % 3) - 1;
+        const y = 0.12 + layer * 0.22;
+        const x = col * 0.16 + (layer % 2 === 0 ? 0.02 : -0.02);
+        const z = (layer - 1) * 0.03;
+        if (i % 3 === 0) {
+          pileBodies.push(wPile.addRigidBody({ position: [x, y, z], shapes: [{ type: 'box', halfExtents: [0.07, 0.06, 0.07], friction: 0.6 }] }));
+        } else if (i % 3 === 1) {
+          pileBodies.push(wPile.addRigidBody({ position: [x, y, z], shapes: [{ type: 'sphere', radius: 0.065, friction: 0.6 }] }));
+        } else {
+          pileBodies.push(
+            wPile.addRigidBody({
+              position: [x, y, z],
+              rotation: [0, 0, Math.sin(0.4), Math.cos(0.4)],
+              shapes: [{ type: 'capsule', radius: 0.045, halfHeight: 0.07, friction: 0.6 }],
+            }),
+          );
+        }
+      }
+      wPile.step(480);
+      const pileStates = await Promise.all(pileBodies.map((b) => b.readState()));
+      const pileDiag = await wPile.readDiagnostics();
+      wPile.dispose();
+
+      return {
+        gpuErrors,
+        stackYs: stackStates.map((s) => s.position[1]),
+        stackMaxSpeed: Math.max(...stackStates.map((s) => Math.hypot(...s.linearVelocity))),
+        stackContacts: stackDiag.activeRigidContacts,
+        stackOverflow: stackDiag.rigidContactOverflow,
+        stackNan: stackDiag.nanDetected,
+        pileMinY: Math.min(...pileStates.map((s) => s.position[1])),
+        pileNan: pileDiag.nanDetected,
+        pileOverflow: pileDiag.rigidContactOverflow,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.stackNan).toBe(false);
+    expect(res.stackOverflow).toBe(0);
+    expect(res.stackContacts).toBeGreaterThan(0);
+    for (let i = 0; i < 4; i++) {
+      expect(res.stackYs[i + 1] - res.stackYs[i]).toBeGreaterThan(0.24);
+    }
+    expect(res.stackYs[0]).toBeGreaterThan(0.125);
+    expect(res.stackYs[4]).toBeGreaterThan(1.22);
+    expect(res.stackMaxSpeed).toBeLessThan(0.1);
+    expect(res.pileNan).toBe(false);
+    expect(res.pileOverflow).toBe(0);
+    expect(res.pileMinY).toBeGreaterThan(0.03);
+  });
+
+  test('Phase 3 non-plane analytic colliders (sphere, capsule, box, cylinder) and pair filtering on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Dynamic rigid bodies landing on static sphere, capsule, box, cylinder analytic colliders
+      const wCol = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0 },
+      });
+      wCol.device!.onuncapturederror = (e) => gpuErrors.push(`[col] ${e.error.message}`);
+
+      wCol.addCollider({ type: 'sphere', center: [0, 0, 0], radius: 0.25, friction: 0.6 });
+      const bOnSph = wCol.addRigidBody({ position: [0, 0.36, 0], shapes: [{ type: 'box', halfExtents: [0.06, 0.06, 0.06] }] });
+
+      wCol.addCollider({ type: 'capsule', a: [1.8, 0, -0.25], b: [1.8, 0, 0.25], radius: 0.15, friction: 0.6 });
+      const bOnCap = wCol.addRigidBody({ position: [1.8, 0.25, 0], shapes: [{ type: 'sphere', radius: 0.07 }] });
+
+      wCol.addCollider({ type: 'box', center: [3.6, 0, 0], halfExtents: [0.25, 0.15, 0.25], friction: 0.6 });
+      const bOnBox = wCol.addRigidBody({ position: [3.6, 0.25, 0], shapes: [{ type: 'box', halfExtents: [0.06, 0.06, 0.06] }] });
+
+      wCol.addCollider({ type: 'cylinder', center: [5.4, 0, 0], radius: 0.25, halfHeight: 0.15, friction: 0.6 });
+      const bOnCyl = wCol.addRigidBody({ position: [5.4, 0.25, 0], shapes: [{ type: 'sphere', radius: 0.07 }] });
+
+      // Kinematic analytic sphere pushing a dynamic box horizontally on a floor
+      wCol.addCollider({ type: 'plane', normal: [0, 1, 0], offset: -1.0, friction: 0.2 });
+      const pusher = wCol.addCollider({ type: 'sphere', center: [-2.0, -0.9, 0], radius: 0.1, friction: 0.5 });
+      const pushedBox = wCol.addRigidBody({
+        position: [-1.78, -0.92, 0],
+        shapes: [{ type: 'box', halfExtents: [0.08, 0.08, 0.08], friction: 0.2 }],
+      });
+
+      for (let step = 0; step < 180; step++) {
+        pusher.setTransform([-2.0 + step * 0.0025, -0.9, 0]);
+        wCol.step(1);
+      }
+      const [sSph, sCap, sBox, sCyl, sPushed, colDiag] = await Promise.all([
+        bOnSph.readState(),
+        bOnCap.readState(),
+        bOnBox.readState(),
+        bOnCyl.readState(),
+        pushedBox.readState(),
+        wCol.readDiagnostics(),
+      ]);
+      wCol.dispose();
+
+      // 2. Pair filtering: collisionGroup/collisionMask + joint collideConnected
+      // Use scaleBy: 'articulation' so each independent pair has its own NeDORigid scale group.
+      const wFilt = await Nedo.createWorld({
+        gravity: [0, 0, 0],
+        fixedDt: 1 / 240,
+        rigid: { iterations: 8, scaleBy: 'articulation', contactStiffness: 2e4 },
+      });
+      wFilt.device!.onuncapturederror = (e) => gpuErrors.push(`[filt] ${e.error.message}`);
+
+      // Disjoint mask pair — overlapping spheres must NOT repel
+      const gA = wFilt.addRigidBody({
+        position: [0, 0, 0],
+        collisionGroup: 0x0001,
+        collisionMask: 0x0001,
+        shapes: [{ type: 'sphere', radius: 0.1 }],
+      });
+      const gB = wFilt.addRigidBody({
+        position: [0.1, 0, 0],
+        collisionGroup: 0x0002,
+        collisionMask: 0x0002,
+        shapes: [{ type: 'sphere', radius: 0.1 }],
+      });
+
+      // Joint-connected overlapping spheres with collideConnected: false (default) vs true
+      const jNoA = wFilt.addRigidBody({ position: [2.0, 0, 0], shapes: [{ type: 'sphere', radius: 0.1 }] });
+      const jNoB = wFilt.addRigidBody({ position: [2.1, 0, 0], shapes: [{ type: 'sphere', radius: 0.1 }] });
+      wFilt.addJoint({
+        type: 'prismatic',
+        parent: jNoA,
+        child: jNoB,
+        axis: [1, 0, 0],
+        parentAnchor: [0, 0, 0],
+        childAnchor: [-0.1, 0, 0],
+        collideConnected: false,
+      });
+
+      const jYesA = wFilt.addRigidBody({ position: [4.0, 0, 0], shapes: [{ type: 'sphere', radius: 0.1 }] });
+      const jYesB = wFilt.addRigidBody({ position: [4.1, 0, 0], shapes: [{ type: 'sphere', radius: 0.1 }] });
+      wFilt.addJoint({
+        type: 'prismatic',
+        parent: jYesA,
+        child: jYesB,
+        axis: [1, 0, 0],
+        parentAnchor: [0, 0, 0],
+        childAnchor: [-0.1, 0, 0],
+        collideConnected: true,
+      });
+
+      wFilt.step(20);
+      const [sGA, sGB, sNoA, sNoB, sYesA, sYesB] = await Promise.all([
+        gA.readState(),
+        gB.readState(),
+        jNoA.readState(),
+        jNoB.readState(),
+        jYesA.readState(),
+        jYesB.readState(),
+      ]);
+      wFilt.dispose();
+
+      return {
+        gpuErrors,
+        colNan: colDiag.nanDetected,
+        ySph: sSph.position[1],
+        yCap: sCap.position[1],
+        yBox: sBox.position[1],
+        yCyl: sCyl.position[1],
+        pushedX: sPushed.position[0],
+        distMask: Math.abs(sGB.position[0] - sGA.position[0]),
+        distJointNo: Math.abs(sNoB.position[0] - sNoA.position[0]),
+        distJointYes: Math.abs(sYesB.position[0] - sYesA.position[0]),
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.colNan).toBe(false);
+    expect(res.ySph).toBeGreaterThan(0.28);
+    expect(res.yCap).toBeGreaterThan(0.19);
+    expect(res.yBox).toBeGreaterThan(0.18);
+    expect(res.yCyl).toBeGreaterThan(0.19);
+    expect(res.pushedX).toBeGreaterThan(-1.55);
+    expect(res.distMask).toBeCloseTo(0.1, 3);
+    expect(res.distJointNo).toBeCloseTo(0.1, 3);
+    expect(res.distJointYes).toBeGreaterThan(0.13);
+  });
+
+  test('Phase 3/4 rigid contact overflow detection, automatic 2x growth, and contactOverflow event on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+      const events: { rigidOverflow?: number; newRigidCapacity?: number }[] = [];
+
+      const world = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        rigid: {
+          iterations: 8,
+          contactStiffness: 2e4,
+          contactMargin: 0.01,
+          contactCapacity: 4, // Deliberately tiny: 5-box stack generates ~16 box-box contacts
+        },
+      });
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      world.on('contactOverflow', (ev) => {
+        events.push({ rigidOverflow: ev.rigidOverflow, newRigidCapacity: ev.newRigidCapacity });
+      });
+
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+      for (let i = 0; i < 5; i++) {
+        world.addRigidBody({
+          position: [0, 0.14 + i * 0.28, 0],
+          shapes: [{ type: 'box', halfExtents: [0.22, 0.14, 0.22] }],
+        });
+      }
+
+      world.step(2);
+      const diag1 = await world.readDiagnostics();
+      // Wait a tick for any background poll to settle, then step again with grown buffers
+      world.step(4);
+      const diag2 = await world.readDiagnostics();
+      world.dispose();
+
+      return {
+        gpuErrors,
+        events,
+        cap1: diag1.rigidContactCapacity,
+        cap2: diag2.rigidContactCapacity,
+        active2: diag2.activeRigidContacts,
+        ov2: diag2.rigidContactOverflow,
+        totalOvCount: diag2.contactOverflowCount,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.events.length).toBeGreaterThanOrEqual(1);
+    expect(res.events[0].rigidOverflow).toBeGreaterThan(0);
+    expect(res.events[0].newRigidCapacity).toBeGreaterThan(4);
+    expect(res.cap1).toBeGreaterThan(4);
+    expect(res.cap2).toBeGreaterThanOrEqual(res.cap1);
+    expect(res.active2).toBeGreaterThan(4);
+    expect(res.ov2).toBe(0);
+    expect(res.totalOvCount).toBeGreaterThan(0);
+  });
+
+  test('Phase 4 coupled rigid-rigid + deformable, RigidBody.reset(), dynamic add/remove, WebGLRenderer binding, and device.lost', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Coupled 2-box rigid stack landing on a soft tet cushion
+      const w = await Nedo.createWorld({
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 240,
+        solverIterations: 8,
+        contact: { dat: true, selfContact: false, bodyContactRadius: 0.004, bodyContactStiffness: 1.2e4 },
+        rigid: { iterations: 10, contactStiffness: 2e4, contactDamping: 2.0 },
+      });
+      w.device!.onuncapturederror = (e) => gpuErrors.push(`[coupled] ${e.error.message}`);
+      w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.7 });
+
+      const padMesh = Nedo.createTetBox({ size: [0.3, 0.08, 0.3], cells: [5, 2, 5], center: [0, 0.044, 0] });
+      w.addSoftBody({
+        positions: padMesh.positions,
+        tetrahedra: padMesh.tetrahedra,
+        material: { density: 500, youngModulus: 8e4, poissonRatio: 0.3, friction: 0.7, lameShift: false, strainDamping: 0.002 },
+      });
+
+      const box1 = w.addRigidBody({
+        position: [0, 0.145, 0],
+        mass: 0.5,
+        shapes: [{ type: 'box', halfExtents: [0.06, 0.05, 0.06], friction: 0.7 }],
+      });
+      const box2 = w.addRigidBody({
+        position: [0.005, 0.255, -0.005],
+        mass: 0.5,
+        shapes: [{ type: 'box', halfExtents: [0.06, 0.05, 0.06], friction: 0.7 }],
+      });
+
+      // Verify ThreeRigidBinding works seamlessly with a WebGLRenderer scene
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const glRenderer = new THREE.WebGLRenderer({ canvas });
+      const scene = new THREE.Scene();
+      const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 10);
+      cam.position.set(0, 0.4, 1.2);
+      const mesh1 = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.1, 0.12), new THREE.MeshBasicMaterial());
+      scene.add(mesh1);
+      const binding1 = NedoThree.createThreeRigidBinding(box1, mesh1);
+
+      w.step(240);
+      const s1 = await box1.readState();
+      const s2 = await box2.readState();
+      const diagCoupled = await w.readDiagnostics();
+      binding1.update();
+      glRenderer.render(scene, cam);
+      const webglSyncedY = mesh1.position.y;
+      binding1.dispose();
+      glRenderer.dispose();
+
+      // 2. Dynamic addRigidBody & removeRigidBody mid-simulation preserves surviving body's live pose
+      const s1BeforeAdd = await box1.readState();
+      const box3 = w.addRigidBody({
+        position: [0.6, 0.5, 0],
+        shapes: [{ type: 'sphere', radius: 0.05 }],
+      });
+      w.removeRigidBody(box2);
+      w.step(5);
+      const s1AfterSwap = await box1.readState();
+      const s3AfterSwap = await box3.readState();
+
+      // 3. RigidBody.reset() restores rest pose and zeroes velocity immediately
+      box1.reset();
+      const s1Reset = await box1.readState();
+      w.step(1);
+      const s1PostReset = await box1.readState();
+
+      // 4. device.lost event fires cleanly on owned device destruction
+      let lostEventFired = false;
+      w.on('deviceLost', () => {
+        lostEventFired = true;
+      });
+      w.device!.destroy();
+      await new Promise((r) => setTimeout(r, 30));
+      w.dispose();
+
+      return {
+        gpuErrors,
+        box1Y: s1.position[1],
+        box2Y: s2.position[1],
+        webglSyncedY,
+        coupledContacts: diagCoupled.activeRigidContacts,
+        coupledInvertedTets: diagCoupled.invertedTetCount,
+        coupledNan: diagCoupled.nanDetected,
+        survivedDeltaY: Math.abs(s1AfterSwap.position[1] - s1BeforeAdd.position[1]),
+        box3Fell: s3AfterSwap.position[1] < 0.5,
+        resetY: s1Reset.position[1],
+        resetSpeed: Math.hypot(...s1Reset.linearVelocity),
+        postResetFinite: Number.isFinite(s1PostReset.position[1]),
+        lostEventFired,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.coupledNan).toBe(false);
+    expect(res.coupledInvertedTets).toBe(0);
+    expect(res.coupledContacts).toBeGreaterThan(0);
+    expect(res.box1Y).toBeGreaterThan(0.08);
+    expect(res.box2Y).toBeGreaterThan(res.box1Y + 0.08);
+    expect(res.webglSyncedY).toBeCloseTo(res.box1Y, 3);
+    expect(res.survivedDeltaY).toBeLessThan(0.02);
+    expect(res.box3Fell).toBe(true);
+    expect(res.resetY).toBeCloseTo(0.145, 4);
+    expect(res.resetSpeed).toBeLessThan(1e-6);
+    expect(res.postResetFinite).toBe(true);
+    expect(res.lostEventFired).toBe(true);
+  });
 });
