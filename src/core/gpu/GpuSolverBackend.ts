@@ -5,11 +5,11 @@
  * - Zero-allocation per-frame command encoding into a single GPUCommandEncoder
  * - Strict <= 8 storage buffers per compute shader stage
  * - Deterministic element-buffer + static CSR vertex-gather elasticity (cloth + Stable Neo-Hookean tet)
- * - Analytic SDF colliders (plane, sphere, capsule, box) + GPU Flat-BVH Triangle Mesh colliders
- * - GPU Spatial Hash counting sort + 3-level Blelloch scan + direct VT/EE pair emission
- * - Newton-derived separating-plane DAT + snapshot displacement sphere + indirect-dispatch GPU refresh
- * - 4-stage fused NeDO GNN (@workgroup_size(96), FP32 baseline + optional shader-f16 fast path)
- * - Packed float32x3 GPU position + smooth vertex normal export + diagnostics readback
+ * - Analytic SDF colliders (plane, sphere, capsule, box, cylinder) + GPU Flat-BVH Triangle Mesh colliders
+ * - GPU Spatial Hash counting sort + adaptive 2,048 / 32,768 Blelloch scan + direct VT/EE pair emission
+ * - Newton-derived separating-plane DAT + Tet-DAT + snapshot displacement sphere + indirect-dispatch GPU refresh
+ * - 4-stage fused NeDO GNN (2D register-tiled FP32 / shader-f16 GEMM) + coupled NeDORigid orchestration
+ * - Packed float32x3 GPU position + smooth vertex normal export + body telemetry + diagnostics readback
  */
 
 import type { ParsedNedoWeights } from '../weights.ts';

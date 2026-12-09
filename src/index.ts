@@ -1,5 +1,5 @@
 /**
- * `nedo-web-sim` — Renderer-independent WebGPU deformable physics library powered by NeDO.
+ * `nedo-web-sim` — Renderer-independent WebGPU deformable, rigid-body, and articulated physics library powered by NeDO & NeDORigid.
  */
 
 export { createWorld, NedoWorld } from './core/World.ts';

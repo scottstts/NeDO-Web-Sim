@@ -266,8 +266,8 @@ export interface ContactOptions {
 export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
 
 /**
- * Configuration for experimental `NeDORigid` rigid-body & articulation support (Newton Neural PR #8).
- * Pass `rigid: true` or a `RigidOptions` object to `createWorld()` to load `NeDORigid` weights.
+ * Configuration for opt-in `NeDORigid` rigid-body, articulation, and two-way coupling support (Newton Neural PR #8).
+ * Pass `rigid: true` or a `RigidOptions` object to `createWorld()` to lazy-load `NeDORigid` weights.
  */
 export interface RigidOptions {
   /** Optional custom `.nedw` v2 rigid weights binary, URL, or Uint8Array. Defaults to bundled `nedo-rigid-pr8`. */
@@ -338,15 +338,15 @@ export interface WorldOptions {
   /** Optional automatic sleeping for settled scenes (default disabled). */
   sleeping?: SleepingOptions;
   /**
-   * Enable experimental `NeDORigid` rigid-body, articulation, and two-way rigid–deformable coupling support.
+   * Enable opt-in `NeDORigid` rigid-body, articulation, rigid–rigid contact, and two-way rigid–deformable coupling support.
    * Pass `true` for defaults (bundled `nedo-rigid-pr8` weights, 10 rigid iterations/substep) or a `RigidOptions` object.
    */
   rigid?: boolean | RigidOptions;
   /**
    * Optional compute pipeline groups to pre-compile asynchronously during `createWorld()`.
    * By default only core pipelines compile upfront in parallel (`createComputePipelineAsync`),
-   * and optional feature groups (`cloth`, `tet`, `selfContact`, `trimesh`, `skinning`) compile
-   * lazily on first use and are cached per `GPUDevice`. Pass `'all'` or a list to pre-warm.
+   * and optional feature groups (`cloth`, `tet`, `selfContact`, `trimesh`, `skinning`, `telemetry`, `rigid`)
+   * compile lazily on first use and are cached per `GPUDevice`. Pass `'all'` or a list to pre-warm.
    */
   preloadPipelines?: PipelineGroupName[] | 'all';
 }

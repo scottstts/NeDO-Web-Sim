@@ -1,9 +1,11 @@
 /**
  * Self-contained WebGPU compute pipeline for NeDORigid (rigid bodies, articulations,
- * primitive-vs-plane contact, two-way deformable coupling, and particle-body attachments).
+ * 6-pair rigid–rigid & rigid–analytic contact manifolds, two-way deformable coupling,
+ * and particle-body attachments).
  *
  * - Strictly <= 8 storage buffers per compute stage
- * - Zero-stall single GPUCommandEncoder encoding
+ * - FP32 baseline and optional shader-f16 (K-blocked vec4<f16>) NN kernels + single-workgroup fusions
+ * - Zero-stall single GPUCommandEncoder encoding with indirect rigid-contact dispatches
  * - Triple-buffered non-blocking MAP_READ staging ring for synchronous zero-alloc transform sync
  *
  * SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers (upstream algorithms)

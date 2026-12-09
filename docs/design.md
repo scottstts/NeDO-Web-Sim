@@ -1,9 +1,14 @@
-# NeDO Web Deformable Physics Library — Architecture & Design Document
+# NeDO Web Physics Library — Architecture & Design Document
 
-**Status:** Settled Architecture & Full-Build Specification (`nedo-web-sim`, Apache-2.0)  
-**Date:** 7 December 2026  
-**Upstream Reference:** [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0)  
-**Pretrained Checkpoint:** `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`)  
+**Status:** Shipped Architecture & Living Technical Specification (`nedo-web-sim`, Apache-2.0 — Deformable Phases 1–4 + `NeDORigid` Phases 0–4 complete and verified)  
+**Last Synced:** 9 December 2026  
+**Upstream References:**
+- [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0) — deformable `NeDO` & Newton-derived DAT
+- [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733` (Apache-2.0) — `NeDORigid`, plain-penalty joints & rigid contacts  
+**Pretrained Checkpoints:**
+- `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`)
+- `nedo_rigid.pt` (`SHA-256: 1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be`)
+- `nedo_deformable.pt` (`SHA-256: 11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005`)  
 **Three.js Reference Audited:** `three@0.187.0` (`WebGPURenderer`, `WebGPUBackend`, `WebGPUAttributeUtils`, `StorageBufferAttribute`)  
 
 ---
@@ -47,24 +52,25 @@ Based on an independent audit of the NeDO paper, official repository (`zhojyu/ne
 | `zhojyu/nedo` | Commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (2026-12-07) | Apache-2.0 | Primary algorithmic reference for clean-room TypeScript/WGSL port. Preserve Apache-2.0 license and copyright attribution in `NOTICE`. |
 | `checkpoints/2026-12-05.pt` | SHA-256 `2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f` (462,235 B) | Apache-2.0 (in `zhojyu/nedo`) | Converted deterministically to `.nedw` binary + manifest; redistributed with full upstream citation and Apache-2.0 attribution. |
 | `nedo/collision/{dat,separators,body}.py` | Adapted from `newton-physics/newton` (`Copyright (c) 2025-2026 The Newton Developers`) | Apache-2.0 | Ported to WGSL with SPDX attribution preserved in `NOTICE` and file headers. |
+| `newton-physics/newton-neural#8` (`nedo_rigid.pt`, `nedo_deformable.pt`) | Commit `64911417bcb9b3fcd5105087c52ba47da4ac3733` (`Copyright (c) 2026 The Newton Developers`) | Apache-2.0 | Clean-room TypeScript/WGSL port for `NeDORigid`, plain-penalty joints, and rigid contact manifolds; checkpoints converted safely to `.nedw` v2 via `scripts/convert-newton-checkpoint.py`. |
 | `zhoujingyu.com/nedo/` web demo | Minified Astro bundles | Unlicensed / proprietary | **Not reused or copied.** Audited only to confirm WebGPU feasibility. |
 | Example assets (`nedo-examples.zip`) | Mixed third-party research assets (Gaia, D-LAYERS, Codim-IPC, ContourCraft) | Research / mixed | **Not redistributed.** All demos and tests use our own procedural mesh generators (cloth grids, layered sheets, Kuhn-split tet boxes, subdivided icosphere tet meshes). |
 
 ### 2.2 Upstream-to-Web Component Map
 
-| Upstream Module (`zhojyu/nedo`) | Web Library Equivalent | Notes / Omissions |
+| Upstream Module (`zhojyu/nedo` / `newton-neural#8`) | Web Library Equivalent | Notes / Implementation Status |
 | --- | --- | --- |
-| `nedo/nn/network.py` & `fused.py` | `src/core/gpu/nn/` (4 fused WGSL stages + TS CPU reference) | Exact parity with `LearnedOptimizer(96, 1)` + multi-group statistics generalization. |
+| `nedo/nn/network.py` & `fused.py` | `src/core/gpu/shaders/nn*.wgsl` + `src/core/cpu/nnRef.ts` | Exact parity with `LearnedOptimizer(96, 1)` + multi-group statistics generalization + 2D register-tiled FP32 / `shader-f16` GEMM kernels. |
 | `nedo/model.py` (`ModelBuilder`, `TetModelBuilder`) | `src/core/mesh/` (`buildClothTopology`, `buildTetTopology`, validators) | Adds strict validation, winding repair, UV-seam welding, and barycentric render-mesh embedding. |
-| `nedo/energy/kernels.py` (`stretching`, `bending`, `vertex_gradient`) | `src/core/gpu/energy/` (WGSL shaders) | Generalized from Y-only gravity to arbitrary 3D `gravity` vector + per-vertex external forces + per-body materials. |
-| `nedo/energy/tet.py` (Stable Neo-Hookean) | `src/core/gpu/energy/tet.wgsl` | Supports heterogeneous per-tet density/stiffness scales and simultaneous cloth + tet bodies in one world. |
-| `nedo/energy/contact.py` (`contact_potential`, `friction_work`) | `src/core/gpu/energy/contact.wgsl` | Exact C² cubic barrier + C¹ smoothed Coulomb friction for both analytic colliders and VT/EE self/inter-body pairs. |
-| `nedo/energy/stitch.py` (`StitchEnergy`) | `src/core/gpu/energy/constraints.wgsl` | Powers interactive grab/pull springs, soft attachments, and garment panel stitching. |
-| `nedo/collision/topology.py` | `src/core/mesh/filters.ts` | Computes `k`-ring VT/EE topological exclusion lists, optional rest-proximity exclusions, and optional Morton vertex reordering. |
-| `nedo/collision/hash.py` & `hash_kernels.py` | `src/core/gpu/collision/spatialHash.wgsl` | Replaced `torch.argsort` with 3-pass GPU Counting Sort + hierarchical Blelloch prefix sum; direct atomic pair emission with explicit overflow tracking. |
-| `nedo/collision/dat.py` & `separators.py` | `src/core/gpu/collision/dat.wgsl` | Ported VT + EE separating-plane DAT with bitcast `u32` `atomicMin` + sphere displacement budget + analytic collider plane truncation. |
-| `nedo/collision/body.py` & `joint.py` | `src/core/gpu/collision/colliders.wgsl` (v1 analytic SDFs; v1.1 GPU flat BVH) | Analytic plane/sphere/capsule/OBB in v1; BVH triangle-mesh collider + joint DAT scheduled for Phase 3/4. |
-| `nedo/solver/solver.py` & `graph.py` | `src/core/World.ts` & `src/core/gpu/GpuSolver.ts` | Decoupled fixed-step accumulator + single-command-encoder indirect-dispatch GPU stepping. |
+| `nedo/energy/kernels.py` (`stretching`, `bending`, `vertex_gradient`) | `src/core/gpu/shaders/energy{Cloth,ClothBend,Vertex}.wgsl`, `gatherGrad.wgsl` | Generalized from Y-only gravity to arbitrary 3D `gravity` vector + per-vertex external forces + Rayleigh strain-rate damping + per-body materials. |
+| `nedo/energy/tet.py` (Stable Neo-Hookean) | `src/core/gpu/shaders/energyTet.wgsl` | Supports heterogeneous per-tet density/stiffness scales, Rayleigh damping, soft C¹ Jacobian barrier, and simultaneous cloth + tet bodies in one world. |
+| `nedo/energy/contact.py` (`contact_potential`, `friction_work`) | `src/core/gpu/shaders/energyContact{Vt,Ee}.wgsl` | Exact C² cubic barrier + C¹ smoothed Coulomb friction for analytic colliders, BVH trimeshes, and VT/EE self/inter-body pairs. |
+| `nedo/energy/stitch.py` (`StitchEnergy`) | `src/core/gpu/shaders/energyConstraints.wgsl` | Powers weighted/radius/barycentric force-capped grab/pull springs, soft attachments, and garment panel stitching. |
+| `nedo/collision/topology.py` | `src/core/mesh/filters.ts` | Computes `k`-ring VT/EE topological exclusion lists and optional rest-proximity exclusions. |
+| `nedo/collision/hash.py` & `hash_kernels.py` | `src/core/gpu/shaders/{spatialHashBuild,prefixSum,spatialHashQueryVt,spatialHashQueryEe}.wgsl` | Adaptive 2,048 / 32,768 GPU Counting Sort + fused Blelloch prefix sum; direct atomic pair emission with explicit overflow tracking. |
+| `nedo/collision/dat.py` & `separators.py` | `src/core/gpu/shaders/dat{Init,TruncateVt,TruncateEe,TruncateTet,Commit}.wgsl` | Ported VT + EE separating-plane DAT + cubic-Bézier Tet-DAT + sphere displacement budget + analytic collider plane truncation. |
+| `nedo/collision/body.py` & `joint.py` | `energyVertex.wgsl` + `bvhTrimesh.wgsl` + `RigidGpuPipeline.ts` (`rigid*.wgsl`) | Full analytic SDFs (`plane`, `sphere`, `capsule`, `box`, `cylinder`), GPU Flat-BVH `trimesh` collider, and complete `NeDORigid` + joints + 6-pair rigid–rigid & rigid–analytic manifolds + two-way coupling. |
+| `nedo/solver/solver.py` & `graph.py` | `src/core/World.ts`, `GpuSolverBackend.ts`, `RigidGpuPipeline.ts` | Decoupled fixed-step accumulator + single-command-encoder indirect-dispatch GPU stepping. |
 
 ---
 
@@ -89,7 +95,7 @@ At each fixed physics substep `dt` (default `1 / 300 s`), given current position
      - For `'adaptive'` (default) with gravity vector $\mathbf{g}$ and $\hat{g} = \mathbf{g}/\|\mathbf{g}\|$:
        $$s_i = \mathrm{clamp}\!\left(\frac{(v_i^n - v_i^{n-1}) \cdot \hat{g}}{\|\mathbf{g}\|\,\Delta t},\, 0,\, 1\right), \quad x_i^{\text{init}} = \tilde{x}_i + s_i\,\Delta t^2\,\mathbf{g}$$
      - Pinned vertices overwrite $\tilde{x}_i = x_i^{\text{init}} = p_i^{\text{target}}$.
-     - When DAT is active, $x^{(0)}$ is obtained by DAT-projecting $x^{\text{init}}$ from $x^n$ (up to 8 sub-projections if refresh triggers).
+     - When DAT is active, $x^{(0)}$ is obtained by DAT-projecting $x^{\text{init}}$ from $x^n$ (up to 3 indirect-gated sub-projections if refresh triggers).
 
 2. **Incremental Potential $\Phi(x)$ and Analytical Gradient $\nabla \Phi(x)$**:
    $$\Phi(x) = \sum_i \left[\frac{m_i}{2\Delta t^2}\|x_i - \tilde{x}_i\|^2 - m_i\,\mathbf{g}\cdot x_i - \mathbf{f}^{\text{ext}}_i \cdot x_i\right] + E_{\text{stretch}} + E_{\text{bend}} + E_{\text{tet}} + E_{\text{collider}} + E_{\text{contact}} + E_{\text{spring}}$$
@@ -223,7 +229,7 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
     1. predict_step            -> inertial, adaptive target (respecting pins)
     2. If DAT enabled:
          cond_detect_contacts  -> indirect dispatch (first step or refresh flag)
-         dat_project_init      -> up to 2–8 indirect-guarded DAT passes on target
+         dat_project_init      -> up to 3 indirect-gated DAT passes on target
     3. For each solver iteration (0..K-1):
          a. eval_elasticity_elements  (cloth stretch + bend; tet SNH) -> corner grads
          b. eval_vertex_grad          (inertia + gravity + extForce + analytic colliders
@@ -253,7 +259,7 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 
 ### 4.4 Spatial Hash, Pipeline Caching & DAT Contact Pipeline Details
 
-- **Async Per-Device Pipeline Cache (`pipelineCache.ts`)**: `GPUShaderModule`s and `GPUComputePipeline`s are cached per `GPUDevice` via a `WeakMap` and compiled in parallel via `createComputePipelineAsync()` for the `core` group at `createWorld()` time, with optional pre-warming via `world.warmPipelines(['tet', 'cloth', 'selfContact', 'trimesh', 'skinning', 'telemetry'])` and lazy on-demand compilation for unused feature groups.
+- **Async Per-Device Pipeline Cache (`pipelineCache.ts`)**: `GPUShaderModule`s and `GPUComputePipeline`s are cached per `GPUDevice` via a `WeakMap` and compiled in parallel via `createComputePipelineAsync()` for the `core` group at `createWorld()` time, with optional pre-warming via `world.warmPipelines(['tet', 'cloth', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid'])` and lazy on-demand compilation for unused feature groups.
 - **1 Compute Pass per Frame (Multi-Substep + Render Export)**: All substeps (`1..maxSubsteps`) plus render export execute inside a **single** `GPUComputePassEncoder` (`nn_scale_head` clears `poolBuckets` and `groupStats` in-place after reading; cloth stretching + bending corner gathers are fused into `gather_corner_grad_pair`; `nnProposeCommitNoDat.wgsl` and `nnProposeDatInit.wgsl` fuse GNN proposal with either direct commit or DAT initialization, eliminating the `proposed` round-trip).
 - **Adaptive Spatial Hash (`2,048` vs `32,768` cells) & Fused Face+Edge Scan**:
   - Small/medium scenes (`<= 2,048` total surface primitives) automatically select the `16×16×7` (`2,048`-cell) hash tier and scan BOTH face and edge histograms simultaneously in **1 dispatch** (`scan_single_2048`).
@@ -270,13 +276,13 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
   - For every analytic collider (`plane`, `sphere`, `capsule`, `box`, `cylinder`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), truncating vertex displacement along $-n$ with factor $\gamma = 0.85$ so fast moving colliders do not tunnel.
 - **GPU Telemetry & Zero-Atomic Cofactor Skinning**:
   - `bodyTelemetry.wgsl` runs 1 workgroup per body to reduce center of mass, total mass, mean velocity, kinetic energy, max speed, world AABB, contact vertex count, grounded mass fraction, and total contact load into an 80-byte-per-body persistent staging buffer (`world.readTelemetry()`).
-  - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72K-vertex barycentric skinning from `0.182 ms` to `0.063 ms/frame`.
+  - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72,361-vertex barycentric skinning from `0.155 ms` to `0.052 ms/frame` on Apple M5 WebGPU.
   - Opt-in `WorldOptions.sleeping` monitors per-body max speeds asynchronously without stalling the GPU queue and skips compute dispatches once all bodies sleep, waking immediately on forces, impulses, pins, grabs, collider motion, gravity changes, or resets.
 
 ### 4.5 Precision Policy (`fp32` vs `f16`)
 
 - **Default: `precision: 'fp32'`** — runs on 100% of WebGPU devices, guarantees numerical parity (`< 1e-5` relative error vs PyTorch FP32 reference).
-- **Optional: `precision: 'f16' | 'auto'`** — when `device.features.has('shader-f16')`, stores the 113K GNN weights and hidden activations (`h0`, `v`) in `f16` while keeping **all physics energies, gradients, RMS reductions, LayerNorm stats, `log_scale`, and DAT in `f32`**. Halves GNN bandwidth (~1.5–2× faster on Apple Silicon and desktop GPUs). Validated against FP32 parity suite before enabling `'auto'`.
+- **Optional: `precision: 'f16' | 'auto'`** — when `device.features.has('shader-f16')`, uses `vec4<f16>` weights and hidden activations in **both** the deformable `NeDO` GNN (113,574 params) and `NeDORigid` GNN (455,048 params) while keeping **all physics energies/forces/contacts, parallel-transported rigid history, gradients, RMS reductions, LayerNorm stats, `log_scale`, and DAT in `f32`**. Halves GNN weight bandwidth and accelerates GNN-bound scenes significantly on Apple Silicon and desktop GPUs, verified against FP32 parity suites for both solvers.
 
 ---
 
@@ -362,19 +368,12 @@ export interface WorldOptions {
   fixedDt?: number;                       // Default: 1 / 300 s
   maxSubsteps?: number;                   // Default: 6 (overload clamp per advance())
   overloadPolicy?: 'drop' | 'slowdown';   // Default: 'drop' (prevents spiral of death)
-  solverIterations?: number;              // Default: 5 (1..50; higher = tighter residual)
+  solverIterations?: number;              // Default: 5 (1..60; higher = tighter residual)
   initialization?: 'adaptive' | 'inertial' | 'gravity'; // Default: 'adaptive'
-  contact?: {
-    dat?: boolean;                        // Default: true (intersection-free truncation)
-    datGamma?: number;                    // Default: 0.85
-    selfContact?: boolean;                // Default: true
-    queryRadius?: number;                 // Default: 0.01 m
-    clothContactRadius?: number;          // Default: 0.002 m
-    clothContactStiffness?: number;       // Default: 1000
-    bodyContactRadius?: number;           // Default: 0.002 m
-    bodyContactStiffness?: number;        // Default: 1000
-    frictionEps?: number;                 // Default: 0.01 m/s
-  };
+  contact?: ContactOptions;               // dat, datGamma, tetInversionGuard, selfContact, refreshMode, queryRadius, radii/stiffnesses, restExclusionRadius, pair capacities
+  sleeping?: SleepingOptions;             // Optional automatic sleep for settled scenes
+  rigid?: boolean | RigidOptions;         // Opt-in NeDORigid rigid bodies, joints, rigid contacts & two-way coupling
+  preloadPipelines?: PipelineGroupName[] | 'all'; // Pre-compile optional groups asynchronously during createWorld()
 }
 
 export async function createWorld(options?: WorldOptions): Promise<World>;
@@ -382,6 +381,7 @@ export async function createWorld(options?: WorldOptions): Promise<World>;
 // ── World Lifecycle & Stepping ───────────────────────────────────────────
 export interface World {
   readonly device: GPUDevice | null;
+  readonly precision: 'fp32' | 'f16';
   readonly simTime: number;
   readonly stepCount: number;
   readonly fixedDt: number;
@@ -389,11 +389,15 @@ export interface World {
 
   addCloth(desc: ClothDescriptor): ClothBody;
   addSoftBody(desc: SoftBodyDescriptor): SoftBody;
+  addRigidBody(desc: RigidBodyDescriptor): RigidBody;
+  addJoint(desc: JointDescriptor): JointHandle;
+  addAttachment(desc: AttachmentDescriptor): AttachmentHandle;
   addCollider(desc: ColliderDescriptor): Collider;
   addSpring(desc: SpringDescriptor): SpringHandle;
   addStitch(desc: StitchDescriptor): StitchHandle;
 
   removeBody(body: DeformableBody): void;
+  removeRigidBody(body: RigidBody): void;
   removeCollider(collider: Collider): void;
 
   /** Advances physics using fixed-step accumulator. Submits 1 GPU command buffer. Returns substeps run. */
@@ -403,13 +407,17 @@ export interface World {
   /** Bare WebGPU power-user hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting. */
   encodeStep(encoder: GPUCommandEncoder, count?: number, options?: { exportRender?: boolean }): void;
 
+  warmPipelines(groups?: PipelineGroupName[] | 'all'): Promise<void>;
   setGravity(g: readonly [number, number, number]): void;
   setSolverIterations(iterations: number): void;
+  wake(): void;
 
   /** Non-blocking latest diagnostics (CPU counters + latest completed GPU telemetry). */
   getStats(): WorldStats;
   /** Async GPU readback of full diagnostics (Grad RMS, contact counts, inverted tets, overflow). */
   readDiagnostics(): Promise<WorldDiagnostics>;
+  /** Compact 80-byte/body GPU telemetry (COM, mass, KE, maxSpeed, AABB, contact load). */
+  readTelemetry(): Promise<BodyTelemetry[]>;
 
   on<K extends keyof WorldEvents>(event: K, cb: (payload: WorldEvents[K]) => void): () => void;
   dispose(): void;
@@ -457,11 +465,12 @@ export interface SoftBody extends DeformableBody {
 }
 
 export type ColliderDescriptor =
-  | { type: 'plane'; normal: readonly [number, number, number]; offset: number; friction?: number }
-  | { type: 'sphere'; center: readonly [number, number, number]; radius: number; friction?: number }
-  | { type: 'capsule'; a: readonly [number, number, number]; b: readonly [number, number, number]; radius: number; friction?: number }
-  | { type: 'box'; center: readonly [number, number, number]; halfExtents: readonly [number, number, number]; rotation?: readonly [number, number, number, number]; friction?: number }
-  | { type: 'trimesh'; positions: Float32Array; indices: Uint32Array; friction?: number; maxQueryDist?: number };
+  | { type: 'plane'; normal: readonly [number, number, number]; offset: number; friction?: number; label?: string }
+  | { type: 'sphere'; center: readonly [number, number, number]; radius: number; friction?: number; label?: string }
+  | { type: 'capsule'; a: readonly [number, number, number]; b: readonly [number, number, number]; radius: number; friction?: number; label?: string }
+  | { type: 'box'; center: readonly [number, number, number]; halfExtents: readonly [number, number, number]; rotation?: readonly [number, number, number, number]; friction?: number; label?: string }
+  | { type: 'cylinder'; center: readonly [number, number, number]; radius: number; halfHeight: number; rotation?: readonly [number, number, number, number]; friction?: number; label?: string }
+  | { type: 'trimesh'; positions: Float32Array; indices: Uint32Array | Uint16Array; friction?: number; maxQueryDist?: number; position?: readonly [number, number, number]; rotation?: readonly [number, number, number, number]; label?: string };
 
 export interface Collider {
   readonly id: number;
@@ -522,6 +531,7 @@ function animate(dt: number) {
      - `assets/weights/nedo-2026-12-05.fp32.nedw` (32-byte header: magic `'NEDW'`, version `1`, dtype `fp32=0 / fp16=1`, `width=96`, `depth=1`, `paramCount=113574`, `initialScale=1e-4`, `crc32` + `454,296 B` raw contiguous tensors in canonical order).
      - `assets/weights/nedo-2026-12-05.fp16.nedw` (IEEE-754 half-precision conversion for `shader-f16` fast path, `227,180 B`).
      - `assets/weights/nedo-2026-12-05.manifest.json` (source URL, upstream commit hash, input/output SHA-256 hashes, exact tensor byte offsets, license & citation).
+- **Newton Neural PR #8 Converter**: `scripts/convert-newton-checkpoint.py` (stdlib Python 3, zero `pickle.load` execution) verifies upstream SHA-256 hashes and emits `.nedw` v2 (64-byte self-describing header) FP32/FP16 binaries + manifests for `nedo-rigid-pr8` (`455,048` params) and `nedo-deformable-local-pr8` (`113,380` params), plus extracts parity fixtures (`tests/fixtures/nedo-rigid-parity.json`, `nedo-distance-joint-parity.json`).
 - **Fixture Generation Script**: `scripts/generate-parity-fixtures.py` (uses `uv run --with torch --with numpy` offline on CPU — no CUDA required!) to run the **exact** upstream `nedo/nn/network.py::LearnedOptimizer` on deterministic test graphs (small cloth patch, tet cube, pinned vertices, extreme gradient scales) and save golden JSON/binary fixtures (`tests/fixtures/gnn-parity.json`) with intermediate tensors (`features`, `h0`, `v`, `mean`, `normalized`, `direction`, `log_scale`, `update`)!
 
 ---
@@ -533,67 +543,76 @@ Single npm package with clean subpath exports and optional `three` peer dependen
 ```text
 nedo-web-sim/
 ├── docs/
-│   ├── nedo-web-agent-brief.md         # Original engineering brief
-│   └── design.md                       # This architecture & ADR document
+│   ├── nedo-web-agent-brief.md         # Original engineering brief (historical input)
+│   └── design.md                       # This architecture & living design document
 ├── scripts/
-│   ├── convert-checkpoint.py           # Safe stdlib .pt -> .nedw converter
-│   └── generate-parity-fixtures.py     # PyTorch CPU reference fixture generator
-├── assets/weights/
-│   ├── nedo-2026-12-05.fp32.nedw       # Bundled pretrained weights (444 KiB)
-│   ├── nedo-2026-12-05.fp16.nedw       # Optional f16 weights (222 KiB)
-│   └── nedo-2026-12-05.manifest.json   # Provenance, hashes & offsets
+│   ├── convert-checkpoint.py           # Safe stdlib .pt -> .nedw v1 converter (2026-12-05)
+│   ├── convert-newton-checkpoint.py    # Safe stdlib .pt -> .nedw v2 converter (NeDORigid / PR #8)
+│   ├── generate-parity-fixtures.py     # PyTorch CPU reference fixture generator
+│   ├── run-browser-tests.mjs           # Playwright WebGPU browser test runner
+│   ├── verify-pkg.mjs                  # npm pack + clean isolated consumer verifier
+│   └── vite-test-server.mjs            # Local Vite server helper for Playwright harness
+├── assets/
+│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg
+│   └── weights/
+│       ├── nedo-2026-12-05.{fp32,fp16}.nedw + .manifest.json
+│       ├── nedo-rigid-pr8.{fp32,fp16}.nedw + .manifest.json
+│       └── nedo-deformable-local-pr8.{fp32,fp16}.nedw + .manifest.json
 ├── src/
-│   ├── index.ts                        # Public core exports
+│   ├── index.ts                        # Public core exports ('nedo-web-sim')
 │   ├── core/
 │   │   ├── types.ts                    # Public interfaces, errors, presets
-│   │   ├── weights.ts                  # .nedw binary loader & validator
-│   │   ├── World.ts                    # Fixed-step scheduler, lifecycle, events
-│   │   ├── Body.ts                     # ClothBody & SoftBody handles
-│   │   ├── Collider.ts                 # Analytic SDF & future BVH colliders
+│   │   ├── weights.ts                  # .nedw v1/v2 binary loader & validator
+│   │   ├── rigidMass.ts                # Analytical compound shape mass/COM/inertia
+│   │   ├── World.ts                    # World, ClothBody, SoftBody, RigidBody, Collider, Joints, Attachments
 │   │   ├── mesh/
-│   │   │   ├── topology.ts             # Edges, hinges, boundary faces, CSR, Morton
+│   │   │   ├── topology.ts             # Edges, hinges, boundary faces, CSR graphs
 │   │   │   ├── filters.ts              # k-ring & rest-radius contact exclusion keys
 │   │   │   ├── validate.ts             # Strict mesh & parameter validators
-│   │   │   ├── embedding.ts            # Barycentric tet-to-visual embedding + welding
+│   │   │   ├── embedding.ts            # Barycentric tet-to-visual embedding, welding, surface sockets
 │   │   │   └── primitives.ts           # Cloth grid, tet box, tet sphere generators
 │   │   ├── cpu/
-│   │   │   ├── CpuReferenceBackend.ts  # Exact FP32/FP64 TS reference solver (for CI tests)
-│   │   │   ├── nnRef.ts                # Reference GNN forward pass
-│   │   │   └── energyRef.ts            # Reference stretching, bending, tet, contact
+│   │   │   ├── CpuReferenceBackend.ts  # Exact FP32/FP64 deformable CPU reference (for CI tests)
+│   │   │   ├── nnRef.ts                # Reference deformable GNN forward pass
+│   │   │   ├── energyRef.ts            # Reference stretching, bending, tet, contact, springs
+│   │   │   ├── datRef.ts               # Reference VT/EE/tet/analytic DAT truncation
+│   │   │   ├── rigidRef.ts             # Reference NeDORigid GNN, joints, attachments & coupling
+│   │   │   └── rigidContacts.ts        # Reference 6-pair rigid–rigid & rigid–analytic manifolds
 │   │   └── gpu/
-│   │       ├── GpuSolverBackend.ts     # WebGPU orchestration, buffer packing, indirect loop
-│   │       ├── shaders/                # Raw .wgsl modules imported via Vite ?raw
-│   │       │   ├── common.wgsl         # Structs, atomicAddF32, safe math, erf/gelu
-│   │       │   ├── predict.wgsl        # Adaptive init & finalize_step
-│   │       │   ├── energyCloth.wgsl    # Stretching + bending element pass + vertex gather
-│   │       │   ├── energyTet.wgsl      # Stable Neo-Hookean element pass
-│   │       │   ├── energyVertex.wgsl   # Inertia, gravity, forces, analytic SDF colliders
-│   │       │   ├── energyContact.wgsl  # VT/EE contact + friction + springs/stitches
-│   │       │   ├── nnReduce.wgsl       # Stage 1: pin mask + per-group RMS partials
-│   │       │   ├── nnEncode.wgsl       # Stage 2: 9D features + encoder + norm1
-│   │       │   ├── nnUpdate.wgsl       # Stage 3: neighbor mean + block + dir + pool partials
-│   │       │   ├── nnFinish.wgsl       # Stage 4: scale_head + proposal + pins
-│   │       │   ├── spatialHash.wgsl    # Counting sort + hierarchical prefix sum + VT/EE query
-│   │       │   ├── dat.wgsl            # VT/EE separating planes + analytic DAT + commit
-│   │       │   └── renderExport.wgsl   # Remap / barycentric skin + smooth GPU normals + AABB
-│   │       └── deviceUtils.ts          # Capability probing, device loss, ring staging
+│   │       ├── GpuSolverBackend.ts     # WebGPU deformable + coupled rigid orchestration
+│   │       ├── RigidGpuPipeline.ts     # Self-contained NeDORigid GPU compute & readback ring
+│   │       ├── pipelineCache.ts        # Per-GPUDevice async & lazy compute pipeline cache
+│   │       ├── bvhBuilder.ts           # Flat-BVH builder for GPU trimesh colliders
+│   │       ├── deviceUtils.ts          # Capability probing, device loss, weight packing
+│   │       └── shaders/                # Raw .wgsl modules imported via Vite ?raw
+│   │           ├── predict.wgsl, energy{Cloth,ClothBend,Tet,Vertex,Constraints}.wgsl, gatherGrad.wgsl
+│   │           ├── energyContact{Vt,Ee}.wgsl, bvhTrimesh.wgsl
+│   │           ├── nn{Reduce,Encode,EncodeF16,Update,UpdateF16,Finish,ProposeCommitNoDat,ProposeDatInit}.wgsl
+│   │           ├── spatialHash{Build,QueryVt,QueryEe}.wgsl, prefixSum.wgsl, indirectCtrl.wgsl, condUtils.wgsl
+│   │           ├── dat{Init,TruncateVt,TruncateEe,TruncateTet,Commit}.wgsl
+│   │           ├── renderExport.wgsl, renderSkin.wgsl, skinNormals.wgsl, vertexPatch.wgsl, bodyTelemetry.wgsl
+│   │           └── rigid*.wgsl         # Complete NeDORigid FP32/F16 NN, joints, manifolds, coupling & DAT
 │   ├── three/
-│   │   ├── index.ts                    # 'pkg/three' subpath entry
-│   │   ├── ThreeBinding.ts             # Auto-detects WebGPURenderer vs WebGLRenderer
+│   │   ├── index.ts                    # 'nedo-web-sim/three' subpath entry
+│   │   ├── ThreeBinding.ts             # WebGPURenderer, WebGLRenderer & ThreeRigidBinding
 │   │   └── gpuBridge.ts                # Encapsulated Three.js r187 GPUBuffer interop
 │   ├── webgl/
-│   │   └── index.ts                    # 'pkg/webgl' async snapshot bridge
-│   └── weights/
-│       └── index.ts                    # 'pkg/weights' inline weight helper
-├── examples/                           # Three.js WebGPURenderer showcases (replaced the original minimal demos)
+│   │   └── index.ts                    # 'nedo-web-sim/webgl' async snapshot bridge
+│   ├── weights/
+│   │   └── index.ts                    # 'nedo-web-sim/weights' bundled .nedw loaders & URLs
+│   └── testing/
+│       └── index.ts                    # 'nedo-web-sim/testing' CPU reference & diagnostics
+├── examples/                           # Three.js WebGPURenderer interactive showcases
 │   ├── atelier/                        # Welded shirt (weld + renderToSim) on a kinematic dress form
 │   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
-│   └── mecanique/                      # NeDORigid: PD-driven gripper + soft ball, revolute pendulum + silk attachments, grabbable weight on a soft cushion
+│   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, pendulum + silk, weight + cushion
+│   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
-│   ├── unit/                           # Vitest Node tests (weights, parity, FD gradients, mesh)
-│   └── browser/                        # Playwright/browser WebGPU parity, contact & perf suite
-├── NOTICE                              # Apache-2.0 attribution for NeDO & Newton
-└── LICENSE                             # Owner-selected license (default proposal: Apache-2.0)
+│   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures
+│   ├── unit/                           # Vitest Node tests (weights, parity, FD gradients, mesh, rigid)
+│   └── browser/                        # Playwright Chrome WebGPU parity, contact, rigid, demos & benchmarks
+├── NOTICE                              # Apache-2.0 attribution for NeDO, Newton & Newton Neural
+└── LICENSE                             # Apache-2.0 license
 ```
 
 ---
@@ -624,18 +643,18 @@ nedo-web-sim/
 - Finalize `World`, `ClothBody`, `SoftBody`, `Collider`, `GrabHandle`, presets, strict validators, `weldSurfaceMesh`, and `computeBarycentricEmbedding`.
 - Implement GPU `renderExport.wgsl` (1:1, seam-unweld remap, barycentric tet skinning, smooth vertex normals, per-body AABB).
 - Implement `src/three/` (`WebGPURenderer` GPU-to-GPU sync + optional TSL `StorageBufferAttribute` export + `WebGLRenderer` async triple-buffered staging ring) and `src/webgl/`.
-- Build 3 minimal, independent integration demos:
-  1. `examples/bare-webgpu/` (zero Three.js)
-  2. `examples/three-webgpu/` (Cloth + Jelly Soft Body + Interactive Pull + Shadows + Three.js `MeshPhysicalMaterial`)
-  3. `examples/three-webgl/` (Three.js `WebGLRenderer` driven by headless WebGPU async readback)
+- Build 3 independent integration showcases (evolved from the initial bare/WebGPU/WebGL smoke demos, while all three renderer paths remain verified in `tests/browser/`):
+  1. `examples/atelier/` (Welded cloth shirt with `renderToSim`, kinematic dress form, wind, interactive grab)
+  2. `examples/gelee/` (Graded-stiffness Neo-Hookean tet desserts with barycentric visual skinning, sleeping, PBR transmission)
+  3. `examples/mecanique/` (`NeDORigid` PD-driven gripper + soft ball, revolute pendulum + self-contacting silk pennant, weight on soft cushion + capsule chain)
 - Configure npm library build (Vite library mode + `vite-plugin-dts` / `tsc` declarations, strict `package.json` `exports`, optional `three` peer dependency) and verify installation from `npm pack` tarball.
 - **Gate 3A:** All 3 demos run cleanly; dynamic add/remove/reset/dispose + simulated WebGPU `device.lost` recovery tested with zero resource leaks.
 
 ### Phase 4 — Performance Optimization, `shader-f16`, Benchmarks & Release Hardening
 **Goal:** Verified real-time performance, optional `f16` fast path, optional triangle-mesh BVH collider, and publication-ready docs.
 - Add optional `precision: 'f16'` GNN shaders (verified against FP32 trajectory drift tolerances) and profile/optimize WGSL workgroup sizes, memory coalescing, and dispatch counts.
-- Evaluate & add Phase-4 GPU Flat-BVH Triangle Mesh Collider (`type: 'trimesh'`) if budget/scope approves.
-- Run comprehensive benchmark suite on Apple M5 macOS (Chrome + Safari) reporting: simulation ms/substep, full frame p50/p95 FPS, real-time factor, memory footprint, and WebGL readback latency across mesh sizes (2K, 5K, 15K verts). Report untested platforms (Windows/NVIDIA, mobile) explicitly as untested.
+- Implement GPU Flat-BVH Triangle Mesh Collider (`type: 'trimesh'`, `bvhBuilder.ts` + `bvhTrimesh.wgsl`) and analytic `cylinder` collider.
+- Run comprehensive benchmark suite (`npm run bench`) on Apple M5 macOS (Chrome WebGPU) reporting: simulation ms/substep, full rendered frame p50/p95 FPS, real-time factor, and WebGL readback latency across cloth, soft-body, rigid, and coupled workloads. Report untested platforms (Windows/NVIDIA, Linux/Vulkan, Safari, Firefox, mobile) explicitly as untested.
 - Write production `README.md`, `NOTICE`, API docs, and agent-friendly quick-start recipes.
 
 ---
@@ -653,7 +672,7 @@ nedo-web-sim/
 
 1. **Package name**: `nedo-web-sim`.
 2. **Project license**: **Apache-2.0** (`LICENSE` + `NOTICE` attributing `zhojyu/nedo` and Newton's DAT).
-3. **Full build scope**: Built out completely — analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, static + kinematic), GPU Flat-BVH `trimesh` colliders (static + kinematic refit), full VT/EE spatial hash + separating-plane DAT, `fp32` + `shader-f16` GNN paths, all 3 renderer integrations (bare WebGPU, Three.js WebGPU, Three.js WebGL), full Node + browser WebGPU test suites, Apple M5 benchmarks, and verified npm tarball packaging.
+3. **Full build scope (delivered & verified)**: Analytic SDF colliders (`plane`, `sphere`, `capsule`, `box`, `cylinder`, static + kinematic), GPU Flat-BVH `trimesh` colliders, full VT/EE spatial hash + separating-plane DAT + Tet-DAT, `NeDORigid` rigid bodies, plain-penalty joints, 6-pair rigid–rigid & rigid–analytic manifolds, two-way rigid↔deformable coupling & attachments, `fp32` + `shader-f16` GNN paths for both solvers, all 3 renderer integrations (bare WebGPU, Three.js WebGPU, Three.js WebGL), full Node + browser WebGPU test suites, Apple M5 benchmarks, and verified npm tarball packaging.
 4. **Three.js peer version**: `three >= 0.180.0` (verified on `0.187.0`).
 5. **Internal build milestones**: Sections 9's stages serve solely as internal engineering verification gates (commit at each green gate) on the way to the complete delivered library.
 

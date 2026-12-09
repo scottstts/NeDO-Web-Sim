@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Rules & Operating Contract for `nedo-web-sim`
 
-This repository builds **`nedo-web-sim`**: a reusable, production-quality, web-native deformable physics simulation library powered by the pretrained Neural Deformable Optimizer (NeDO).
+This repository builds **`nedo-web-sim`**: a reusable, production-quality, web-native deformable, rigid-body, and articulated physics simulation library powered by the pretrained Neural Deformable Optimizer (`NeDO` & `NeDORigid`).
 
 The project is engineered autonomously with strict correctness, numerical verification, performance, and maintainability standards. Follow every rule in this document without exception.
 
@@ -14,11 +14,16 @@ The project is engineered autonomously with strict correctness, numerical verifi
    - Every capability in README/API must be backed by automated tests and measured results on real hardware (explicitly state untested platforms as untested).
 
 2. **Upstream Provenance & Clean-Room Hygiene**
-   - Upstream algorithmic reference: `zhojyu/nedo` @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0) and Newton-derived DAT (`nedo/collision/{dat,separators,body}.py`, Apache-2.0).
-   - Pretrained checkpoint: `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`).
+   - Upstream algorithmic references:
+     - `zhojyu/nedo` @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0) and Newton-derived DAT (`nedo/collision/{dat,separators,body}.py`, Apache-2.0).
+     - `newton-physics/newton-neural#8` @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733` (Apache-2.0) for `NeDORigid`, plain-penalty joints, and rigid contact formulations.
+   - Pretrained checkpoints:
+     - `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`).
+     - `nedo_rigid.pt` (`SHA-256: 1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be`).
+     - `nedo_deformable.pt` (`SHA-256: 11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005`).
    - **Never copy or adapt code from `zhoujingyu.com/nedo/`** (no open-source license grant).
    - **Never redistribute third-party research mesh assets (`nedo-examples.zip`)**. Use our own procedural mesh generators for all demos and tests.
-   - Preserve Apache-2.0 attribution for NeDO and The Newton Developers in `NOTICE` and file headers of ported collision/DAT modules.
+   - Preserve Apache-2.0 attribution for NeDO and The Newton Developers in `NOTICE` and file headers of ported collision/DAT/rigid modules.
 
 3. **Renderer Independence & Dependency Discipline**
    - `src/core/**` MUST have **zero** imports of `three`, DOM globals (`document`, `window`, `HTMLCanvasElement`), or ML runtimes (`onnxruntime-web`, `@tensorflow/tfjs`).
@@ -31,13 +36,18 @@ The project is engineered autonomously with strict correctness, numerical verifi
    - Gravity is an arbitrary 3D vector (default `[0, -9.81, 0] m/s²`).
    - Forces are in Newtons (`N`); impulses are in Newton-seconds (`N·s`, changing velocity by `J / m`).
 
+5. **Documentation & Codebase Synchronization (Mandatory)**
+   - Every verified change to APIs, kernels, precision modes, weights, performance, limitations, examples, or architecture MUST be reflected across the entire codebase before committing — especially `README.md` (Quick Starts, Subpath Exports, Presets, Measured Hardware Benchmarks, Known Limitations), `docs/design.md`, living specs, `package.json` metadata, gallery `index.html`, `NOTICE`, and public JSDoc/file headers. (Historical input briefs such as `docs/nedo-web-agent-brief.md` remain untouched as provenance.)
+   - Never leave stale API examples, outdated limitation claims, obsolete shader/layout descriptions, or superseded benchmark numbers behind after modifying code.
+   - Only document behavior and numbers that are verified by automated tests or fresh measured runs on real hardware.
+
 ---
 
 ## 2. WebGPU & WGSL Rules
 
 1. **Baseline Spec Compatibility (`<= 8` storage buffers per shader stage)**:
    - Every compute pipeline MUST bind at most **8 storage buffers** (WebGPU default `maxStorageBuffersPerShaderStage = 8`) so the library works on every WebGPU adapter without elevated `requiredLimits`.
-   - Pack all 113,574 GNN weights into **one** flat `weights` storage buffer.
+   - Pack all GNN weights for each solver into **one** flat `weights` storage buffer (`113,574` deformable / `455,048` rigid).
 2. **Alignment & Memory Layout**:
    - Never use `array<vec3<f32>>` in WGSL storage buffers (16-byte stride mismatch with packed JS `Float32Array`). Use `array<vec4<f32>>` for aligned simulation state and flat `array<f32>` (`3u * i + c`) only where packed output is explicitly required (e.g., render vertex export).
 3. **Standard Core WGSL Atomics Only**:
@@ -54,7 +64,7 @@ The project is engineered autonomously with strict correctness, numerical verifi
    - Overflow MUST be surfaced via diagnostics/events and trigger automatic capacity growth before subsequent steps.
 6. **Precision Policy**:
    - FP32 is the universal correctness baseline.
-   - Optional `f16` (`shader-f16`) applies ONLY to GNN weights and hidden activations (`h0`, `v`) while keeping physics energies, gradients, RMS reductions, LayerNorm stats, `log_scale`, and DAT strictly in FP32. Always check `device.features.has('shader-f16')` before selecting `f16`.
+   - Optional `f16` (`shader-f16`) applies ONLY to GNN weights and hidden activations (`h0`, `v` in deformable `NeDO`, and `vec4<f16>` linear projections in `NeDORigid`) while keeping physics energies/forces/contacts, parallel-transported history, gradients, RMS reductions, LayerNorm stats, `log_scale`, and DAT strictly in FP32. Always check `device.features.has('shader-f16')` before selecting `f16`.
 
 ---
 
@@ -93,7 +103,7 @@ Every milestone MUST pass its automated verification gate before committing and 
 | --- | --- | --- |
 | **Typecheck** | `npm run typecheck` | 0 TypeScript errors across library, tests, and demos |
 | **Unit & Parity (Node/Vitest)** | `npm run test:unit` | • `.nedw` SHA-256 & header integrity<br>• CPU reference GNN vs PyTorch golden fixtures: `max_abs_err < 1e-5` on every intermediate & output tensor<br>• Central finite-difference checks on stretching, bending, Stable Neo-Hookean tet, contact, friction, spring, stitch energies: relative error `< 1e-4`<br>• Mesh validation, welding, barycentric embedding, fixed-step accumulator, error paths |
-| **Browser WebGPU E2E & Physics** | `npm run test:browser` | Runs in real Chromium with WebGPU enabled (Playwright):<br>• WebGPU GNN & 10-step cloth/tet trajectories vs CPU reference (`< 1e-4`)<br>• `f16` vs `fp32` parity check<br>• 0 self-intersections & 0 inverted tets on layered cloth-on-rotating-sphere & volumetric squishy-ball drop<br>• Heterogeneous cloth + soft-body + kinematic SDF + TriMesh BVH collision checks<br>• Zero silent contact overflow<br>• Three.js WebGPU, Three.js WebGL, and Bare WebGPU integration + add/remove/dispose + `device.lost` recovery |
+| **Browser WebGPU E2E & Physics** | `npm run test:browser` | Runs in real Chromium with WebGPU enabled (Playwright):<br>• WebGPU GNN & 10-step cloth/tet trajectories vs CPU reference (`< 1e-4`)<br>• `f16` vs `fp32` parity check for both deformable `NeDO` and `NeDORigid`<br>• 0 self-intersections & 0 inverted tets on layered cloth-on-rotating-sphere, volumetric squishy-ball drop, and coupled showcases<br>• Heterogeneous cloth + soft-body + dynamic rigid bodies + articulation joints + rigid–rigid contact manifolds + kinematic SDF + TriMesh BVH collision checks<br>• Zero silent contact overflow (deformable VT/EE and rigid contacts)<br>• Three.js WebGPU, Three.js WebGL, and Bare WebGPU integration + add/remove/dispose + `device.lost` recovery |
 | **Benchmarks** | `npm run bench` | Real Apple Silicon WebGPU timings: ms/substep, full rendered frame p50/p95 FPS, real-time factor, memory footprint, WebGL readback latency across mesh sizes |
 | **Package Integrity** | `npm run verify:pkg` | `npm run build` + `npm pack` + install packed `.tgz` into a clean temp consumer project + verify ESM imports, subpath exports (`nedo-web-sim`, `/three`, `/webgl`, `/weights`, `/testing`), and `.d.ts` typecheck |
 
@@ -106,4 +116,4 @@ Every milestone MUST pass its automated verification gate before committing and 
   - Commit at every green milestone after running typecheck + relevant tests.
   - Never commit broken builds, temporary debug dumps, `node_modules/`, `dist/`, `.DS_Store`, or third-party unlicensed assets.
   - Use clear conventional commit messages (`chore:`, `feat:`, `fix:`, `test:`, `perf:`, `docs:`).
-- Keep `docs/design.md` updated if any architectural detail changes during implementation.
+- Keep `README.md`, `docs/design.md`, specs, `package.json`, `NOTICE`, and JSDoc comments synchronized with every verified code, API, kernel, or benchmark change before committing.

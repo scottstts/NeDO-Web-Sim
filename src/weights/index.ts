@@ -73,7 +73,7 @@ export function loadDefaultWeights(dtype: 'fp32' | 'fp16' = 'fp32'): Promise<Par
 
 /**
  * Load and validate the bundled pretrained `NeDORigid` checkpoint (Newton Neural PR #8, Apache-2.0).
- * Experimental rigid-body & articulation optimizer (455,048 params: 1.74 MiB FP32 / 889 KiB FP16).
+ * Rigid-body & articulation optimizer (455,048 params: 1.74 MiB FP32 / 889 KiB FP16).
  */
 export function loadRigidWeights(dtype: 'fp32' | 'fp16' = 'fp32'): Promise<ParsedNedoWeights> {
   if (dtype === 'fp16') {

@@ -2,7 +2,7 @@
  * Per-GPUDevice asynchronous & lazy compute pipeline cache for `nedo-web-sim`.
  *
  * - Compiles shaders in parallel via `device.createComputePipelineAsync()` during `createWorld()`.
- * - Lazily compiles optional feature groups (`cloth`, `tet`, `selfContact`, `trimesh`, `skinning`, `telemetry`)
+ * - Lazily compiles optional feature groups (`cloth`, `tet`, `selfContact`, `trimesh`, `skinning`, `telemetry`, `rigid`)
  *   so worlds that don't use a feature never pay its cold shader compilation cost.
  * - Shares compiled shader modules and pipelines across multiple `World` instances on the same `GPUDevice`
  *   via a `WeakMap<GPUDevice, ...>` (automatically GC'd when the device is collected).
