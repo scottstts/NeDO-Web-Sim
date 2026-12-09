@@ -141,11 +141,9 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stepScale = exp(groupState[g].xyz);
     d = stepScale * direction[i].xyz;
   }
-  dispBuf[i] = vec4<f32>(d, 0.0);
 
-  var tMin = 1.0;
-  let dLenSq = dot(d, d);
-  if (!isPinned && dLenSq > 0.0 && params.numColliders > 0u) {
+  // Analytic collider anti-tunneling sliding DAT projection (normal-only clamp preserves tangential rolling)
+  if (!isPinned && dot(d, d) > 0.0 && params.numColliders > 0u) {
     let bIdx = (flags >> 16u) & 0x0fffu;
     let cullBase = bIdx * CULL_STRIDE;
     let cullCount = bodyCull[cullBase];
@@ -161,11 +159,12 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       let s0 = gn.w - minGap;
       let dn = dot(gn.xyz, d);
       if (s0 > 0.0 && s0 + dn < 0.0) {
-        let t = clamp((s0 / (-dn)) * params.gamma, 0.0, 1.0);
-        tMin = min(tMin, t);
+        let allowedDn = -s0 * params.gamma;
+        d = d + (allowedDn - dn) * gn.xyz;
       }
     }
   }
 
-  atomicStore(&fractionsU32[i], bitcast<u32>(tMin));
+  dispBuf[i] = vec4<f32>(d, 0.0);
+  atomicStore(&fractionsU32[i], bitcast<u32>(1.0));
 }

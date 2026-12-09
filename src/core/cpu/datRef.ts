@@ -684,9 +684,9 @@ export function datProjectCpu(
   snapshot: CpuContactSnapshot | null,
   gamma: number,
   budgetRadius: number,
-  colliderClip?: (vid: number, cx: number, cy: number, cz: number, dx: number, dy: number, dz: number) => number,
+  colliderProject?: (vid: number, cx: number, cy: number, cz: number, disp: Float32Array, offset: number) => void,
   tetGuard?: CpuTetDatGuard | null,
-  surfaceColliderClip?: (fractions: Float32Array, current: Float32Array, disp: Float32Array) => void,
+  surfaceColliderProject?: (current: Float32Array, disp: Float32Array) => void,
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -697,15 +697,14 @@ export function datProjectCpu(
     const dy = proposed[o + 1] - current[o + 1];
     const dz = proposed[o + 2] - current[o + 2];
     disp[o] = dx; disp[o + 1] = dy; disp[o + 2] = dz;
-    let tMin = 1.0;
-    if (!pinned[i] && (dx * dx + dy * dy + dz * dz > 0) && colliderClip) {
-      tMin = colliderClip(i, current[o], current[o + 1], current[o + 2], dx, dy, dz);
+    if (!pinned[i] && (dx * dx + dy * dy + dz * dz > 0) && colliderProject) {
+      colliderProject(i, current[o], current[o + 1], current[o + 2], disp, o);
     }
-    fractions[i] = tMin;
+    fractions[i] = 1.0;
   }
 
-  if (surfaceColliderClip) {
-    surfaceColliderClip(fractions, current, disp);
+  if (surfaceColliderProject) {
+    surfaceColliderProject(current, disp);
   }
 
   if (tetGuard && tetGuard.tets.length > 0) {

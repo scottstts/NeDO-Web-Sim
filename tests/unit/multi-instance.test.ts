@@ -728,4 +728,49 @@ describe('Multi-instance scaling, rebuild-free enable/disable, and per-group sle
 
     world.dispose();
   });
+
+  it('never Zeno-glues an off-center orb onto a frictionless thin bar under analytic collider DAT (cpu-ref)', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 240,
+      solverIterations: 5,
+      contact: {
+        dat: true,
+        datGamma: 0.85,
+        tetInversionGuard: true,
+        tetMinJacobian: 0.06,
+        selfContact: false,
+        bodyContactRadius: 0.004,
+        bodyContactStiffness: 1600,
+        analyticSurfaceContact: true,
+      },
+    });
+    // Smooth frictionless horizontal bar (r=1.0 cm)
+    world.addCollider({ type: 'capsule', a: [-0.5, 0.46, 0.31], b: [0.5, 0.46, 0.31], radius: 0.010, friction: 0.0 });
+    const sp = createTetSphere({ radius: 0.052, resolution: 2, center: [0, 0.72, 0.31 - 0.012] });
+    const orb = world.addSoftBody({
+      positions: sp.positions,
+      tetrahedra: sp.tetrahedra,
+      selfContact: false,
+      material: {
+        ...SoftBodyPresets.rubber,
+        density: 380,
+        youngModulus: 61_000,
+        poissonRatio: 0.41,
+        dampingRate: 0.30,
+        strainDamping: 0.0018,
+        friction: 0.0,
+        lameShift: true,
+      },
+    });
+    // 1.25 seconds: an off-center orb on a frictionless cylindrical bar must slide off and fall well below the bar
+    world.step(300);
+    const p = await orb.readPositions();
+    let meanY = 0;
+    const nV = p.length / 3;
+    for (let i = 0; i < nV; i++) meanY += p[i * 3 + 1]!;
+    meanY /= nV;
+    expect(meanY).toBeLessThan(0.0);
+    world.dispose();
+  }, 15_000);
 });

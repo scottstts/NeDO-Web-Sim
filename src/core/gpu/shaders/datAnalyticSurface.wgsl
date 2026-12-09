@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 The Newton Developers
 // SPDX-License-Identifier: Apache-2.0
-// Surface-triangle analytic collider anti-tunneling DAT truncation for non-plane colliders.
-// Truncates displacements of triangle vertices whenever an edge or face interior approaches
-// a capsule, sphere, box, or cylinder collider, preventing fast orbs or cloth from skewering
-// onto thin rods/pegs in a single substep.
+// Surface-triangle analytic collider anti-tunneling sliding DAT projection for non-plane colliders.
+// Projects ONLY the inward normal displacement of triangle vertices into each convex collider's
+// exterior supporting half-space (preserving 100% of tangential rolling/sliding motion and avoiding
+// Zeno's-paradox tangential sticking while preventing thin rods/pegs from skewering coarse triangles).
 // Storage buffers: 6 (<= 8 WebGPU baseline limit).
 
 struct DatInitParams {
@@ -25,14 +25,33 @@ struct AnalyticCollider {
 
 @group(0) @binding(0) var<uniform> params: DatInitParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> dispBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dispBuf: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> surfFaces: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(5) var<storage, read> bodyCull: array<u32>;
-@group(0) @binding(6) var<storage, read_write> fractionsU32: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> surfCorrU32: array<atomic<u32>>;
 
 const CULL_STRIDE: u32 = 32u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
+
+fn atomic_add_f32(slot: u32, delta: f32) {
+  if (delta == 0.0) { return; }
+  var oldBits = atomicLoad(&surfCorrU32[slot]);
+  loop {
+    let nextBits = bitcast<u32>(bitcast<f32>(oldBits) + delta);
+    let res = atomicCompareExchangeWeak(&surfCorrU32[slot], oldBits, nextBits);
+    if (res.exchanged) { break; }
+    oldBits = res.old_value;
+  }
+}
+
+fn accum_vert_corr(vid: u32, w: f32, corr: vec3<f32>) {
+  let base = vid * 4u;
+  atomic_add_f32(base + 0u, w * corr.x);
+  atomic_add_f32(base + 1u, w * corr.y);
+  atomic_add_f32(base + 2u, w * corr.z);
+  atomic_add_f32(base + 3u, w);
+}
 
 fn filters_match(fA: u32, fB: u32) -> bool {
   return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
@@ -312,7 +331,10 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
   let loopCount = select(cullCount, params.numColliders, isOverflow);
 
-  var tMin = 1.0;
+  let free0 = (flags0 & 1u) == 0u;
+  let free1 = (bitcast<u32>(candPin[t1].w) & 1u) == 0u;
+  let free2 = (bitcast<u32>(candPin[t2].w) & 1u) == 0u;
+  if (!free0 && !free1 && !free2) { return; }
 
   for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
     let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
@@ -364,26 +386,42 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s0 = gap - minGap;
     let dp = bary.x * d0 + bary.y * d1 + bary.z * d2;
     let dn = dot(normal, dp);
-    if (s0 <= 0.0) {
-      if (dn < 0.0) {
-        tMin = 0.0;
+    let allowedDn = select(0.0, -s0 * params.gamma, s0 > 0.0);
+    let deltaDn = allowedDn - dn;
+    if (deltaDn > 0.0) {
+      if (free0 && bary.x > 0.0) {
+        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d0)));
+        if (dv > 0.0) { accum_vert_corr(t0, bary.x * dv, dv * normal); }
       }
-    } else if (s0 + dn < 0.0) {
-      let t = clamp((s0 / (-dn)) * params.gamma, 0.0, 1.0);
-      tMin = min(tMin, t);
+      if (free1 && bary.y > 0.0) {
+        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d1)));
+        if (dv > 0.0) { accum_vert_corr(t1, bary.y * dv, dv * normal); }
+      }
+      if (free2 && bary.z > 0.0) {
+        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d2)));
+        if (dv > 0.0) { accum_vert_corr(t2, bary.z * dv, dv * normal); }
+      }
     }
   }
+}
 
-  if (tMin < 1.0) {
-    let bits = bitcast<u32>(tMin);
-    if ((flags0 & 1u) == 0u) {
-      atomicMin(&fractionsU32[t0], bits);
-    }
-    if ((bitcast<u32>(candPin[t1].w) & 1u) == 0u) {
-      atomicMin(&fractionsU32[t1], bits);
-    }
-    if ((bitcast<u32>(candPin[t2].w) & 1u) == 0u) {
-      atomicMin(&fractionsU32[t2], bits);
-    }
+@compute @workgroup_size(64)
+fn dat_analytic_surface_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.numVerts) { return; }
+  let base = i * 4u;
+  let wBits = atomicLoad(&surfCorrU32[base + 3u]);
+  if (wBits == 0u) { return; }
+  let wSum = bitcast<f32>(wBits);
+  if (wSum > 0.0) {
+    let cx = bitcast<f32>(atomicLoad(&surfCorrU32[base + 0u]));
+    let cy = bitcast<f32>(atomicLoad(&surfCorrU32[base + 1u]));
+    let cz = bitcast<f32>(atomicLoad(&surfCorrU32[base + 2u]));
+    let curD = dispBuf[i];
+    dispBuf[i] = vec4<f32>(curD.xyz + vec3<f32>(cx, cy, cz) / wSum, curD.w);
   }
+  atomicStore(&surfCorrU32[base + 0u], 0u);
+  atomicStore(&surfCorrU32[base + 1u], 0u);
+  atomicStore(&surfCorrU32[base + 2u], 0u);
+  atomicStore(&surfCorrU32[base + 3u], 0u);
 }

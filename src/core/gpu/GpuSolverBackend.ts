@@ -279,6 +279,7 @@ interface TopologyResources {
   fractionsU32: GPUBuffer;
   refPos: GPUBuffer;
   refreshFlag: GPUBuffer;
+  surfDatCorr: GPUBuffer | null;
   // Dynamic colliders & constraints
   analyticColliders: GPUBuffer;
   analyticCapacity: number;
@@ -1006,7 +1007,7 @@ export class GpuSolverBackend {
       edgeCenters, edgeKeys, edgeOrder, edgeHashMeta,
       hashCounts, hashOffsets, hashBlockSums,
       vtPairs, eePairs, counters, indirectArgs,
-      dispBuf, fractionsU32, refPos, refreshFlag,
+      dispBuf, fractionsU32, refPos, refreshFlag, surfDatCorr: null,
       analyticColliders, analyticCapacity, springsBuf, springsCapacity, stitchesBuf, stitchesCapacity,
       uVertexPatch, vertexPatchOps, vertexPatchCapacity,
       packedPos, packedNormU32, diagU32,
@@ -1978,11 +1979,15 @@ export class GpuSolverBackend {
         ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
     }
+    if (!r.surfDatCorr) {
+      r.surfDatCorr = createStorageBuffer(this.device, 'surfDatCorr', r.numVerts * 16);
+      r.allBuffers.push(r.surfDatCorr);
+    }
     if (!r.bgDatAnalyticSurface) {
       r.bgDatAnalyticSurface = this.device.createBindGroup({
-        layout: ap.pDatAnalyticSurface.getBindGroupLayout(0),
+        layout: ap.bglDatAnalyticSurface,
         entries: [
-          r.uDatInit, r.candPin, r.dispBuf, r.surfFaces, r.analyticColliders, r.bodyCull, r.fractionsU32,
+          r.uDatInit, r.candPin, r.dispBuf, r.surfFaces, r.analyticColliders, r.bodyCull, r.surfDatCorr,
         ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
     }
@@ -2025,6 +2030,13 @@ export class GpuSolverBackend {
         pass.dispatchWorkgroupsIndirect(r.indirectArgs, 6 * 4);
       } else {
         pass.dispatchWorkgroups(Math.ceil(r.numSurfFaces / 64));
+      }
+      pass.setPipeline(ap.pDatAnalyticSurfaceApply);
+      pass.setBindGroup(0, r.bgDatAnalyticSurface!);
+      if (conditionalOnPrevRefresh) {
+        pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+      } else {
+        pass.dispatchWorkgroups(vertWg);
       }
     }
 

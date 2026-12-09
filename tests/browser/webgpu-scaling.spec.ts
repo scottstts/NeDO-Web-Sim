@@ -1694,4 +1694,65 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.bSleepingImmediatelyAfterImpulse, 'stitched partner must wake immediately on impulse').toBe(false);
     expect(res.maxDeltaB, 'woken stitched partner must move within first 5 substeps').toBeGreaterThan(1e-4);
   });
+
+  test('never Zeno-glues off-center orbs onto frictionless thin bars under analytic collider DAT on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+      const finalYs: number[] = [];
+      for (const dz of [-0.012, -0.015]) {
+        const w = await Nedo.createWorld({
+          fixedDt: 1 / 240,
+          solverIterations: 5,
+          contact: {
+            dat: true,
+            datGamma: 0.85,
+            tetInversionGuard: true,
+            tetMinJacobian: 0.06,
+            selfContact: false,
+            bodyContactRadius: 0.004,
+            bodyContactStiffness: 1600,
+            analyticSurfaceContact: true,
+          },
+        });
+        w.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+        w.addCollider({ type: 'capsule', a: [-0.5, 0.46, 0.31], b: [0.5, 0.46, 0.31], radius: 0.010, friction: 0.0 });
+        const sp = Nedo.createTetSphere({ radius: 0.052, resolution: 3, center: [0, 0.77, 0.31 + dz] });
+        const orb = w.addSoftBody({
+          positions: sp.positions,
+          tetrahedra: sp.tetrahedra,
+          selfContact: false,
+          material: {
+            ...Nedo.SoftBodyPresets.rubber,
+            density: 380,
+            youngModulus: 61_000,
+            poissonRatio: 0.41,
+            dampingRate: 0.30,
+            strainDamping: 0.0018,
+            friction: 0.0,
+            lameShift: true,
+          },
+        });
+        w.step(576);
+        const p = await orb.readPositions();
+        let meanY = 0;
+        const nV = p.length / 3;
+        for (let i = 0; i < nV; i++) meanY += p[i * 3 + 1]!;
+        meanY /= nV;
+        finalYs.push(meanY);
+        const diag = await w.readDiagnostics();
+        if (diag.nanDetected || diag.invertedTetCount > 0) {
+          gpuErrors.push(`invalid diag: nan=${diag.nanDetected} inv=${diag.invertedTetCount}`);
+        }
+        w.dispose();
+      }
+      return { gpuErrors, finalYs };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.finalYs[0], 'dz=-0.012 orb must slide off frictionless bar instead of sticking at minGap').toBeLessThan(-1.0);
+    expect(res.finalYs[1], 'dz=-0.015 orb must slide off frictionless bar instead of sticking at minGap').toBeLessThan(-1.0);
+  });
 });

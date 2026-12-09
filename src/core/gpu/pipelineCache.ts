@@ -122,8 +122,10 @@ export interface CorePipelines {
 }
 
 export interface AnalyticSurfacePipelines {
+  bglDatAnalyticSurface: GPUBindGroupLayout;
   pAnalyticSurfaceGrad: GPUComputePipeline;
   pDatAnalyticSurface: GPUComputePipeline;
+  pDatAnalyticSurfaceApply: GPUComputePipeline;
 }
 
 export interface ClothPipelines {
@@ -445,9 +447,20 @@ export async function getCorePipelinesAsync(
 export function getAnalyticSurfacePipelinesSync(device: GPUDevice): AnalyticSurfacePipelines {
   const entry = getEntry(device);
   if (entry.analyticSurface) return entry.analyticSurface;
+  const datSurfLayout = mkBgl(device, 'bgl-datAnalyticSurface', [
+    'uniform',
+    'read-only-storage',
+    'storage',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'storage',
+  ]);
   const built: AnalyticSurfacePipelines = {
+    bglDatAnalyticSurface: datSurfLayout.bgl,
     pAnalyticSurfaceGrad: mkSync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
-    pDatAnalyticSurface: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface'),
+    pDatAnalyticSurface: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface', datSurfLayout.pl),
+    pDatAnalyticSurfaceApply: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface_apply', datSurfLayout.pl),
   };
   entry.analyticSurface = built;
   return built;
@@ -458,11 +471,26 @@ export async function getAnalyticSurfacePipelinesAsync(device: GPUDevice): Promi
   if (entry.analyticSurface) return entry.analyticSurface;
   if (entry.analyticSurfacePromise) return entry.analyticSurfacePromise;
   entry.analyticSurfacePromise = (async () => {
-    const [pAnalyticSurfaceGrad, pDatAnalyticSurface] = await Promise.all([
-      mkAsync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
-      mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface'),
+    const datSurfLayout = mkBgl(device, 'bgl-datAnalyticSurface', [
+      'uniform',
+      'read-only-storage',
+      'storage',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'storage',
     ]);
-    const built: AnalyticSurfacePipelines = { pAnalyticSurfaceGrad, pDatAnalyticSurface };
+    const [pAnalyticSurfaceGrad, pDatAnalyticSurface, pDatAnalyticSurfaceApply] = await Promise.all([
+      mkAsync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
+      mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface', datSurfLayout.pl),
+      mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface_apply', datSurfLayout.pl),
+    ]);
+    const built: AnalyticSurfacePipelines = {
+      bglDatAnalyticSurface: datSurfLayout.bgl,
+      pAnalyticSurfaceGrad,
+      pDatAnalyticSurface,
+      pDatAnalyticSurfaceApply,
+    };
     entry.analyticSurface = built;
     return built;
   })();

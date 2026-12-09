@@ -634,14 +634,15 @@ export function stepCpuReference(
     return (vg & cm) !== 0 && (cg & vm) !== 0;
   };
 
-  const colliderClip = (
+  const colliderProject = (
     vid: number,
     cx: number, cy: number, cz: number,
-    dx: number, dy: number, dz: number,
-  ): number => {
-    if (state.colliders.length === 0) return 1.0;
-    let tMin = 1.0;
+    disp: Float32Array,
+    o: number,
+  ): void => {
+    if (state.colliders.length === 0) return;
     const minGap = 1e-5;
+    let dx = disp[o], dy = disp[o + 1], dz = disp[o + 2];
     for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
       const col = state.colliders[cIdx];
       if (!col.enabled) continue;
@@ -650,11 +651,15 @@ export function stepCpuReference(
       const s0 = sdf.gap - minGap;
       const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
       if (s0 > 0 && s0 + dn < 0) {
-        const t = Math.max(0, Math.min(1, (s0 / -dn) * datGamma));
-        if (t < tMin) tMin = t;
+        const push = (-s0 * datGamma) - dn;
+        dx += push * sdf.nx;
+        dy += push * sdf.ny;
+        dz += push * sdf.nz;
       }
     }
-    return tMin;
+    disp[o] = dx;
+    disp[o + 1] = dy;
+    disp[o + 2] = dz;
   };
 
   const doAnalyticSurface =
@@ -663,11 +668,12 @@ export function stepCpuReference(
     state.surfFaces.length > 0 &&
     state.colliders.some((c) => c.enabled && c.type !== 'plane');
 
-  const surfaceColliderClip = doAnalyticSurface
-      ? (fractions: Float32Array, current: Float32Array, disp: Float32Array): void => {
-          const sf: Uint32Array = state.surfFaces!;
+  const surfaceColliderProject = doAnalyticSurface
+      ? (current: Float32Array, disp: Float32Array): void => {
+        const sf: Uint32Array = state.surfFaces!;
         const numFaces = sf.length / 4;
         const minGap = 1e-5;
+        const corrBuf = new Float32Array(N * 4);
         for (let f = 0; f < numFaces; f++) {
           const t0 = sf[f * 4], t1 = sf[f * 4 + 1], t2 = sf[f * 4 + 2];
           if ((state.inactive && state.inactive[t0] !== 0) || (state.disabled && state.disabled[t0] !== 0)) {
@@ -679,10 +685,13 @@ export function stepCpuReference(
           if (d0x * d0x + d0y * d0y + d0z * d0z + d1x * d1x + d1y * d1y + d1z * d1z + d2x * d2x + d2y * d2y + d2z * d2z <= 0) {
             continue;
           }
+          const free0 = state.pinned[t0] === 0;
+          const free1 = state.pinned[t1] === 0;
+          const free2 = state.pinned[t2] === 0;
+          if (!free0 && !free1 && !free2) continue;
           const p0x = current[t0 * 3], p0y = current[t0 * 3 + 1], p0z = current[t0 * 3 + 2];
           const p1x = current[t1 * 3], p1y = current[t1 * 3 + 1], p1z = current[t1 * 3 + 2];
           const p2x = current[t2 * 3], p2y = current[t2 * 3 + 1], p2z = current[t2 * 3 + 2];
-          let tMin = 1.0;
 
           for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
             const col = state.colliders[cIdx];
@@ -735,17 +744,43 @@ export function stepCpuReference(
             const dpy = bu * d0y + bv * d1y + bw * d2y;
             const dpz = bu * d0z + bv * d1z + bw * d2z;
             const dn = nx * dpx + ny * dpy + nz * dpz;
-            if (s0 <= 0) {
-              if (dn < 0) tMin = 0.0;
-            } else if (s0 + dn < 0) {
-              const t = Math.max(0, Math.min(1, (s0 / -dn) * datGamma));
-              if (t < tMin) tMin = t;
+            const allowedDn = s0 > 0 ? -s0 * datGamma : 0;
+            const deltaDn = allowedDn - dn;
+            if (deltaDn > 0) {
+              if (free0 && bu > 0) {
+                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d0x + ny * d0y + nz * d0z)));
+                if (dv > 0) {
+                  const w = bu * dv;
+                  const b = t0 * 4;
+                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                }
+              }
+              if (free1 && bv > 0) {
+                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d1x + ny * d1y + nz * d1z)));
+                if (dv > 0) {
+                  const w = bv * dv;
+                  const b = t1 * 4;
+                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                }
+              }
+              if (free2 && bw > 0) {
+                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d2x + ny * d2y + nz * d2z)));
+                if (dv > 0) {
+                  const w = bw * dv;
+                  const b = t2 * 4;
+                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                }
+              }
             }
           }
-          if (tMin < 1.0) {
-            if (!state.pinned[t0] && tMin < fractions[t0]) fractions[t0] = tMin;
-            if (!state.pinned[t1] && tMin < fractions[t1]) fractions[t1] = tMin;
-            if (!state.pinned[t2] && tMin < fractions[t2]) fractions[t2] = tMin;
+        }
+        for (let i = 0; i < N; i++) {
+          const wSum = corrBuf[i * 4 + 3];
+          if (wSum > 0) {
+            const invW = 1 / wSum;
+            disp[i * 3] += corrBuf[i * 4] * invW;
+            disp[i * 3 + 1] += corrBuf[i * 4 + 1] * invW;
+            disp[i * 3 + 2] += corrBuf[i * 4 + 2] * invW;
           }
         }
       }
@@ -824,9 +859,9 @@ export function stepCpuReference(
         hasSurface ? (state.contactSnapshot ?? null) : null,
         datGamma,
         budgetR,
-        colliderClip,
+        colliderProject,
         tetGuard,
-        surfaceColliderClip,
+        surfaceColliderProject,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
@@ -1217,9 +1252,9 @@ export function stepCpuReference(
         hasSurface ? (state.contactSnapshot ?? null) : null,
         datGamma,
         budgetR,
-        colliderClip,
+        colliderProject,
         tetGuard,
-        surfaceColliderClip,
+        surfaceColliderProject,
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
