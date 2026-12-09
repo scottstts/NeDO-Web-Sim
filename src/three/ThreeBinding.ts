@@ -624,8 +624,17 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
   const directPreps: PreparedDirectSync[] = [];
   const fallbackBindings: ThreeBinding[] = [];
   const aabbIndexByBodyId = new Map<number, number>();
+  const aabbPollEpochs = new Map<number, number>();
   let framesSinceBounds = boundsUpdateInterval;
   let disposed = false;
+
+  const snapshotAabbEpochs = () => {
+    aabbPollEpochs.clear();
+    for (let i = 0; i < bindingsList.length; i++) {
+      const id = bindingsList[i].body.id;
+      aabbPollEpochs.set(id, nedoWorld._getBodyStateEpoch(id));
+    }
+  };
 
   const applyBoundsFromAabbs = (bodyIds: number[], aabbs: Float32Array) => {
     if (disposed) return;
@@ -635,7 +644,12 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
     }
     for (let i = 0; i < bindingsList.length; i++) {
       const b = bindingsList[i];
-      if (b.body.isDisposed) continue;
+      if (b.body.isDisposed || !b.body.isEnabled) continue;
+      // Ignore stale async AABBs for bodies that were reset/re-enabled after the readback was encoded
+      const polledEpoch = aabbPollEpochs.get(b.body.id);
+      if (polledEpoch !== undefined && nedoWorld._getBodyStateEpoch(b.body.id) !== polledEpoch) {
+        continue;
+      }
       const idx = aabbIndexByBodyId.get(b.body.id);
       if (idx === undefined) continue;
       const o = idx * 6;
@@ -765,7 +779,10 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
         framesSinceBounds++;
         if (framesSinceBounds >= boundsUpdateInterval) {
           aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
-          if (aabbMeta) framesSinceBounds = 0;
+          if (aabbMeta) {
+            snapshotAabbEpochs();
+            framesSinceBounds = 0;
+          }
         }
       }
       if (!externalEncoder) {
@@ -804,7 +821,10 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
         framesSinceBounds++;
         if (framesSinceBounds >= boundsUpdateInterval) {
           aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
-          if (aabbMeta) framesSinceBounds = 0;
+          if (aabbMeta) {
+            snapshotAabbEpochs();
+            framesSinceBounds = 0;
+          }
         }
       }
       world.device.queue.submit([enc.finish()]);

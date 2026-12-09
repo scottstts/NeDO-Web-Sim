@@ -1006,4 +1006,165 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.sphereRadius).toBeGreaterThan(0.15);
     expect(res.maxOutside).toBeLessThan(0.02);
   });
+
+  test('wakes sleeping bodies resting on a disabled or reset supporting body while leaving distant sleepers asleep', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        fixedDt: 1 / 200,
+        solverIterations: 4,
+        sleeping: {
+          enabled: true,
+          speedThreshold: 0.08,
+          quietTime: 0.04,
+        },
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.03,
+          clothContactRadius: 0.008,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8 });
+
+      const mat = { ...Nedo.SoftBodyPresets.rubber, dampingRate: 18.0 };
+      const boxBot = Nedo.createTetBox({ size: [0.16, 0.16, 0.16], cells: [2, 2, 2], center: [0, 0.082, 0] });
+      const boxTop = Nedo.createTetBox({ size: [0.16, 0.16, 0.16], cells: [2, 2, 2], center: [0, 0.248, 0] });
+      const boxFar = Nedo.createTetBox({ size: [0.16, 0.16, 0.16], cells: [2, 2, 2], center: [1.5, 0.082, 0] });
+
+      const bot = world.addSoftBody({ positions: boxBot.positions, tetrahedra: boxBot.tetrahedra, material: mat });
+      const top = world.addSoftBody({ positions: boxTop.positions, tetrahedra: boxTop.tetrahedra, material: mat });
+      const far = world.addSoftBody({ positions: boxFar.positions, tetrahedra: boxFar.tetrahedra, material: mat });
+
+      // Wait for all 3 bodies to fall asleep in a resting stack + distant sleeper
+      for (let f = 0; f < 40; f++) {
+        world.step(2);
+        await world.device!.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 4));
+        if (bot.isSleeping && top.isSleeping && far.isSleeping) break;
+      }
+      const allSlept = bot.isSleeping && top.isSleeping && far.isSleeping;
+
+      // Remove support by disabling `bot` (simulating pooled body recycling)
+      bot.setEnabled(false);
+
+      // Step enough for `top` to fall down to the floor
+      for (let f = 0; f < 50; f++) {
+        world.step(2);
+        await world.device!.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 3));
+      }
+
+      const pTop = await top.readPositions();
+      let topAvgY = 0;
+      for (let i = 1; i < pTop.length; i += 3) topAvgY += pTop[i]!;
+      topAvgY /= pTop.length / 3;
+
+      const farStillSleeping = far.isSleeping;
+      const diag = await world.readDiagnostics();
+      world.dispose();
+
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        allSlept,
+        topAvgY,
+        farStillSleeping,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.allSlept).toBe(true);
+    expect(res.topAvgY, 'top body must wake and fall to floor when supporting body is disabled').toBeLessThan(0.14);
+    expect(res.farStillSleeping, 'distant unrelated sleeper must remain asleep').toBe(true);
+  });
+
+  test('prevents thin capsule bars from skewering coarse soft-body triangles when analyticSurfaceContact is enabled', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        fixedDt: 1 / 240,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          tetInversionGuard: true,
+          selfContact: false,
+          bodyContactRadius: 0.004,
+          bodyContactStiffness: 1600,
+          analyticSurfaceContact: true,
+        },
+      });
+      const gpuErrors: string[] = [];
+      world.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // Thin vertical peg (r = 1.2 cm) pointing straight up into the center of a bottom face of a
+      // coarse 64-vert sphere (r = 5.8 cm) — reproduces Image 1 peg-tip skewering without surface contact!
+      const pegTopY = 0.25;
+      const pegR = 0.012;
+      world.addCollider({
+        type: 'capsule',
+        a: [0, 0.05, 0],
+        b: [0, pegTopY, 0],
+        radius: pegR,
+        friction: 0.25,
+      });
+
+      const sphere = Nedo.createTetSphere({ radius: 0.058, resolution: 3, center: [0.004, pegTopY + 0.16, 0.004] });
+      const orb = world.addSoftBody({
+        positions: sphere.positions,
+        tetrahedra: sphere.tetrahedra,
+        selfContact: false,
+        material: {
+          ...Nedo.SoftBodyPresets.rubber,
+          density: 380,
+          youngModulus: 60_000,
+          poissonRatio: 0.41,
+          dampingRate: 0.35,
+          strainDamping: 0.002,
+        },
+      });
+
+      // Drop directly onto the thin peg tip and track minimum distance from orb COM to the peg segment
+      let minComDistToPeg = Infinity;
+      for (let k = 0; k < 12; k++) {
+        world.step(20);
+        const pos = await orb.readPositions();
+        let avgX = 0, avgY = 0, avgZ = 0;
+        const nV = pos.length / 3;
+        for (let i = 0; i < nV; i++) {
+          avgX += pos[i * 3]!;
+          avgY += pos[i * 3 + 1]!;
+          avgZ += pos[i * 3 + 2]!;
+        }
+        avgX /= nV; avgY /= nV; avgZ /= nV;
+        const clY = Math.max(0.05, Math.min(pegTopY, avgY));
+        const d = Math.hypot(avgX, avgY - clY, avgZ);
+        if (d < minComDistToPeg) minComDistToPeg = d;
+      }
+      const diag = await world.readDiagnostics();
+      await world.device!.queue.onSubmittedWorkDone();
+      world.dispose();
+
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        invertedTets: diag.invertedTetCount,
+        minComDistToPeg,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.invertedTets).toBe(0);
+    // Sphere center (r=0.058) must stay strictly outside the peg tip (r=0.012); never skewered!
+    expect(res.minComDistToPeg, 'coarse orb must not be skewered by thin peg tip').toBeGreaterThan(0.045);
+  });
 });

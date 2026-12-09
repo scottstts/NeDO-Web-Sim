@@ -147,6 +147,8 @@ interface InternalBodyRecord {
   embeddedSkinRefs: number;
   directRenderRefs: number;
   flagsDirty: boolean;
+  wakeNeighborsPending: boolean;
+  stateEpoch: number;
   disposed: boolean;
   /** True once this body's state has been uploaded into live GPU or CPU solver buffers. */
   hasLiveState: boolean;
@@ -360,6 +362,7 @@ const RESOLVED_CONTACT_DEFAULTS: Required<ContactOptions> = {
   clothContactStiffness: 1000.0,
   bodyContactRadius: 0.002,
   bodyContactStiffness: 1000.0,
+  analyticSurfaceContact: false,
   frictionEps: 0.01,
   edgeEps: 1e-5,
   filterRings: 1,
@@ -401,7 +404,10 @@ export class NedoWorld implements World {
   private readonly sleepingCfg: Required<SleepingOptions>;
   private groupQuietTime: number[] = [];
   private groupSleeping: boolean[] = [];
+  private groupWakeEpoch: number[] = [];
+  private sleepPollEpochs = new Uint32Array(8);
   private sleepStepsSincePoll = 0;
+  private gpuWakePendingSteps = 0;
 
   private nextId = 1;
   private bodies: InternalBodyRecord[] = [];
@@ -700,11 +706,15 @@ export class NedoWorld implements World {
         });
       }
       if (this.sleepingCfg.enabled && this.gpu.hasTopology) {
+        if (this.gpuWakePendingSteps > 0) {
+          this.gpuWakePendingSteps = Math.max(0, this.gpuWakePendingSteps - count);
+        }
         this.sleepStepsSincePoll += count;
         if (this.sleepStepsSincePoll >= 10) {
           const elapsed = this.sleepStepsSincePoll * this.fixedDt;
+          const epochCount = this.snapshotSleepPollEpochs();
           const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds, wokeFlags) => {
-            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags);
+            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags, epochCount);
           });
           if (launched) {
             this.sleepStepsSincePoll = 0;
@@ -724,8 +734,24 @@ export class NedoWorld implements World {
     b.flagsDirty = false;
   }
 
+  private snapshotSleepPollEpochs(): number {
+    const n = Math.max(this.packedNumGroups, this.groupWakeEpoch.length);
+    if (this.sleepPollEpochs.length < n) {
+      this.sleepPollEpochs = new Uint32Array(Math.max(n, this.sleepPollEpochs.length * 2));
+    }
+    for (let g = 0; g < n; g++) {
+      this.sleepPollEpochs[g] = this.groupWakeEpoch[g] ?? 0;
+    }
+    return n;
+  }
+
   wakeAll(): void {
     let changed = false;
+    const n = Math.max(this.packedNumGroups, this.groupSleeping.length);
+    while (this.groupWakeEpoch.length < n) this.groupWakeEpoch.push(0);
+    for (let g = 0; g < n; g++) {
+      this.groupWakeEpoch[g] = (this.groupWakeEpoch[g] + 1) >>> 0;
+    }
     for (let g = 0; g < this.groupSleeping.length; g++) {
       if (this.groupSleeping[g]) {
         this.groupSleeping[g] = false;
@@ -745,6 +771,10 @@ export class NedoWorld implements World {
   }
 
   private wakeGroup(groupId: number): void {
+    if (groupId >= 0) {
+      while (this.groupWakeEpoch.length <= groupId) this.groupWakeEpoch.push(0);
+      this.groupWakeEpoch[groupId] = (this.groupWakeEpoch[groupId] + 1) >>> 0;
+    }
     if (groupId >= 0 && groupId < this.groupSleeping.length) {
       const wasSleeping = this.groupSleeping[groupId];
       this.groupSleeping[groupId] = false;
@@ -758,6 +788,50 @@ export class NedoWorld implements World {
           }
         }
         this.bodyFlagsDirty = true;
+      }
+    }
+  }
+
+  /** @internal Monotonic epoch incremented on body reset/enable transitions (used by ThreeSyncGroup stale-AABB guard). */
+  _getBodyStateEpoch(bodyId: number): number {
+    for (let i = 0; i < this.bodies.length; i++) {
+      if (this.bodies[i].id === bodyId) return this.bodies[i].stateEpoch;
+    }
+    return 0;
+  }
+
+  private wakeCpuNeighborsOf(target: InternalBodyRecord): void {
+    const st = this.cpuState;
+    if (!st || !this.sleepingCfg.enabled || !target.hasLiveState) return;
+    const pos = st.positions;
+    const pad = Math.max(this.contact.queryRadius, this.contact.bodyContactRadius) + 0.05;
+    let tMinX = Infinity, tMinY = Infinity, tMinZ = Infinity;
+    let tMaxX = -Infinity, tMaxY = -Infinity, tMaxZ = -Infinity;
+    const tEnd = target.vertOffset + target.vertexCount;
+    for (let v = target.vertOffset; v < tEnd; v++) {
+      const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
+      if (x < tMinX) tMinX = x; if (x > tMaxX) tMaxX = x;
+      if (y < tMinY) tMinY = y; if (y > tMaxY) tMaxY = y;
+      if (z < tMinZ) tMinZ = z; if (z > tMaxZ) tMaxZ = z;
+    }
+    tMinX -= pad; tMinY -= pad; tMinZ -= pad;
+    tMaxX += pad; tMaxY += pad; tMaxZ += pad;
+    for (let i = 0; i < this.bodies.length; i++) {
+      const b = this.bodies[i];
+      if (b === target || !b.enabled || !b.hasLiveState) continue;
+      if (!this.groupSleeping[b.solverGroup]) continue;
+      if (!((b.collisionGroup & target.collisionMask) !== 0 && (target.collisionGroup & b.collisionMask) !== 0)) continue;
+      let bMinX = Infinity, bMinY = Infinity, bMinZ = Infinity;
+      let bMaxX = -Infinity, bMaxY = -Infinity, bMaxZ = -Infinity;
+      const bEnd = b.vertOffset + b.vertexCount;
+      for (let v = b.vertOffset; v < bEnd; v++) {
+        const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
+        if (x < bMinX) bMinX = x; if (x > bMaxX) bMaxX = x;
+        if (y < bMinY) bMinY = y; if (y > bMaxY) bMaxY = y;
+        if (z < bMinZ) bMinZ = z; if (z > bMaxZ) bMaxZ = z;
+      }
+      if (bMaxX >= tMinX && bMinX <= tMaxX && bMaxY >= tMinY && bMinY <= tMaxY && bMaxZ >= tMinZ && bMinZ <= tMaxZ) {
+        this.wakeGroup(b.solverGroup);
       }
     }
   }
@@ -835,6 +909,7 @@ export class NedoWorld implements World {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0 || this.rigidBodies.length > 0) return false;
     if (
       this.topologyDirty ||
+      this.gpuWakePendingSteps > 0 ||
       this.extForceDirty ||
       this.materialDirty ||
       this.collidersDirty ||
@@ -844,6 +919,9 @@ export class NedoWorld implements World {
       this.pendingRangeImpulses.length > 0
     ) {
       return false;
+    }
+    for (let i = 0; i < this.bodies.length; i++) {
+      if (this.bodies[i].wakeNeighborsPending) return false;
     }
     for (let i = 0; i < this.springs.length; i++) {
       const sp = this.springs[i];
@@ -865,12 +943,16 @@ export class NedoWorld implements World {
     bodyMaxSpeeds: Float32Array,
     elapsedSec: number,
     bodyWokeFlags?: Uint8Array,
+    pollEpochCount = -1,
   ): void {
     if (!this.sleepingCfg.enabled || this.bodies.length === 0) return;
     const numGroups = this.packedNumGroups;
     while (this.groupSleeping.length < numGroups) {
       this.groupSleeping.push(false);
       this.groupQuietTime.push(0);
+    }
+    while (this.groupWakeEpoch.length < numGroups) {
+      this.groupWakeEpoch.push(0);
     }
     if (this.sleepGroupMaxScratch.length < numGroups) {
       this.sleepGroupMaxScratch = new Float32Array(numGroups);
@@ -901,6 +983,10 @@ export class NedoWorld implements World {
     }
     for (let g = 0; g < numGroups; g++) {
       if (!groupHasEnabled[g]) continue;
+      // Ignore stale async speed samples for groups woken/reset/re-enabled after the poll started
+      if (pollEpochCount >= 0 && (g >= pollEpochCount || this.groupWakeEpoch[g] !== this.sleepPollEpochs[g])) {
+        continue;
+      }
       const prevSleep = this.groupSleeping[g];
       if (groupHasForce[g] || groupMax[g] > this.sleepingCfg.speedThreshold) {
         this.groupQuietTime[g] = 0;
@@ -1111,6 +1197,8 @@ export class NedoWorld implements World {
       embeddedSkinRefs: 0,
       directRenderRefs: 0,
       flagsDirty: false,
+      wakeNeighborsPending: false,
+      stateEpoch: 0,
       disposed: false,
       hasLiveState: false,
       extForceDirtyMin: Infinity,
@@ -1202,6 +1290,8 @@ export class NedoWorld implements World {
       embeddedSkinRefs: 0,
       directRenderRefs: 0,
       flagsDirty: false,
+      wakeNeighborsPending: false,
+      stateEpoch: 0,
       disposed: false,
       hasLiveState: false,
       extForceDirtyMin: Infinity,
@@ -1241,10 +1331,14 @@ export class NedoWorld implements World {
       setEnabled(enabled: boolean) {
         if (rec.disposed || world._isDisposed || rec.enabled === enabled) return;
         rec.enabled = enabled;
+        rec.stateEpoch = (rec.stateEpoch + 1) >>> 0;
         rec.flagsDirty = true;
         world.bodyFlagsDirty = true;
         if (enabled) {
           world.wakeGroup(rec.solverGroup);
+        } else if (world.sleepingCfg.enabled) {
+          rec.wakeNeighborsPending = true;
+          if (world.cpuState) world.wakeCpuNeighborsOf(rec);
         }
         world.gpu?.invalidateContactSnapshot();
         if (world.cpuState) {
@@ -1818,6 +1912,10 @@ export class NedoWorld implements World {
 
       reset(positions?: Float32Array, velocities?: Float32Array) {
         if (rec.disposed || world._isDisposed) return;
+        rec.stateEpoch = (rec.stateEpoch + 1) >>> 0;
+        if (world.sleepingCfg.enabled && world.cpuState) {
+          world.wakeCpuNeighborsOf(rec);
+        }
         world.wakeGroup(rec.solverGroup);
         rec.positions.set(positions ?? rec.restPositions);
         if (velocities) rec.velocities.set(velocities);
@@ -1862,7 +1960,22 @@ export class NedoWorld implements World {
             cp[i * 4 + 2] = rec.positions[i * 3 + 2];
             cp[i * 4 + 3] = u32AsF32(flags);
           }
-          world.gpu.resetBodyState(rec.vertOffset, rec.vertexCount, rec.solverGroup, pm, v0, cp);
+          const wakePad = Math.max(world.contact.queryRadius, world.contact.bodyContactRadius) + 0.05;
+          if (world.sleepingCfg.enabled) {
+            world.gpuWakePendingSteps = Math.max(world.gpuWakePendingSteps, 12);
+            world.sleepStepsSincePoll = 10;
+          }
+          world.gpu.resetBodyState(
+            rec.vertOffset,
+            rec.vertexCount,
+            rec.solverGroup,
+            pm,
+            v0,
+            cp,
+            bodyIdx,
+            world.sleepingCfg.enabled,
+            wakePad,
+          );
         } else if (!world.topologyDirty && rec.hasLiveState && world.cpuState) {
           const vo3 = rec.vertOffset * 3;
           world.cpuState.positions.set(rec.positions, vo3);
@@ -3588,12 +3701,27 @@ export class NedoWorld implements World {
           this.gpu.encodeRangeFlags(encoder, b.vertOffset, b.vertexCount, clearMask, setMask);
           b.flagsDirty = false;
         }
+        // Wake any sleeping bodies whose previous AABB overlapped a freshly disabled supporting body
+        // (runs AFTER encodeRangeFlags so newly-slept neighbors are also woken, and BEFORE reduce_body_aabbs
+        // overwrites the disabled body's previous AABB!)
+        const wakePad = Math.max(this.contact.queryRadius, this.contact.bodyContactRadius) + 0.05;
+        for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+          const b = this.bodies[bIdx];
+          if (!b.wakeNeighborsPending) continue;
+          if (b.hasLiveState && this.sleepingCfg.enabled) {
+            this.gpu.encodeWakeNeighborsOfBody(encoder, bIdx, wakePad);
+            this.gpuWakePendingSteps = Math.max(this.gpuWakePendingSteps, 12);
+            this.sleepStepsSincePoll = 10;
+          }
+          b.wakeNeighborsPending = false;
+        }
       } else if (this.cpuState) {
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
           if (b.flagsDirty && b.hasLiveState) {
             this.syncCpuBodyFlags(b);
           }
+          b.wakeNeighborsPending = false;
         }
       }
       this.bodyFlagsDirty = false;
@@ -4414,6 +4542,7 @@ export class NedoWorld implements World {
       bodyContactRadius: this.contact.bodyContactRadius,
       maxBodyContactRadius,
       bodyContactStiffness: this.contact.bodyContactStiffness,
+      analyticSurfaceContact: this.contact.analyticSurfaceContact,
       frictionEps: this.contact.frictionEps,
       edgeEps: this.contact.edgeEps,
       numAnalyticColliders: this.analyticColliders.length,
@@ -4523,11 +4652,15 @@ export class NedoWorld implements World {
       }
       // Non-blocking sleep monitor when sleeping.enabled === true
       if (this.sleepingCfg.enabled && this.gpu.hasTopology) {
+        if (this.gpuWakePendingSteps > 0) {
+          this.gpuWakePendingSteps = Math.max(0, this.gpuWakePendingSteps - count);
+        }
         this.sleepStepsSincePoll += count;
         if (this.sleepStepsSincePoll >= 10) {
           const elapsed = this.sleepStepsSincePoll * this.fixedDt;
+          const epochCount = this.snapshotSleepPollEpochs();
           const launched = this.gpu.pollBodyMaxSpeedsAsync((speeds, wokeFlags) => {
-            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags);
+            this.updateSleepFromBodySpeeds(speeds, elapsed, wokeFlags, epochCount);
           });
           if (launched) {
             this.sleepStepsSincePoll = 0;

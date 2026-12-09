@@ -240,6 +240,14 @@ export interface ContactOptions {
   bodyContactRadius?: number;
   /** Collider contact barrier stiffness. Default: 1000. */
   bodyContactStiffness?: number;
+  /**
+   * Evaluate exact surface-triangle / edge analytic SDF contacts and DAT truncation against
+   * non-plane analytic colliders (`capsule`, `sphere`, `box`, `cylinder`) in addition to vertex contacts.
+   * Prevents thin bars, rods, pegs, and small spheres from skewering through the interior of coarse
+   * cloth or tetrahedral surface triangles. Skips infinite planes (convexity guarantees vertex optimality).
+   * Default: `false` (upstream vertex-only parity baseline).
+   */
+  analyticSurfaceContact?: boolean;
   /** Smoothed Coulomb friction velocity threshold in m/s. Default: 0.01. */
   frictionEps?: number;
   /** Edge-edge closest-point degeneracy epsilon. Default: 1e-5. */
@@ -263,7 +271,15 @@ export interface ContactOptions {
   eePairCapacity?: number;
 }
 
-export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
+export type PipelineGroupName =
+  | 'cloth'
+  | 'tet'
+  | 'selfContact'
+  | 'trimesh'
+  | 'skinning'
+  | 'telemetry'
+  | 'analyticSurface'
+  | 'rigid';
 
 /**
  * Configuration for opt-in `NeDORigid` rigid-body, articulation, and two-way coupling support (Newton Neural PR #8).

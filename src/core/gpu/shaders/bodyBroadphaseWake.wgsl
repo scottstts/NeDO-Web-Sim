@@ -1,6 +1,7 @@
 // Clears FLAG_INACTIVE (0x8000u) on vertices belonging to any body auto-woken
-// by cull_body_broadphase so it reacts immediately on the exact contact substep.
-// Storage buffers: 2 (<= 8 WebGPU baseline limit).
+// by cull_body_broadphase (or by wake_overlapping_body when a supporting body is
+// disabled or reset) so sleepers react immediately without floating in mid-air.
+// Storage buffers: <= 2 (<= 8 WebGPU baseline limit).
 
 struct BroadphaseParams {
   numBodies: u32,
@@ -10,8 +11,11 @@ struct BroadphaseParams {
   dt: f32,
   aabbPad: f32,
   sleepingEnabled: u32,
-  _pad0: u32,
+  targetBodyIdx: u32, // used by wake_overlapping_body
 }
+
+const META_DISABLED: u32 = 1u;
+const META_INACTIVE: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> params: BroadphaseParams;
 @group(0) @binding(1) var<storage, read> wakeSticky: array<u32>;

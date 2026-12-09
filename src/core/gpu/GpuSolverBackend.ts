@@ -39,6 +39,8 @@ import {
   getTriMeshPipelinesSync,
   preloadPipelineGroups,
   type ClothPipelines,
+  type AnalyticSurfacePipelines,
+  getAnalyticSurfacePipelinesSync,
   type CorePipelines,
   type PipelineGroupName,
   type SelfContactPipelines,
@@ -136,6 +138,7 @@ export interface GpuStepUniforms {
   bodyContactRadius: number;
   maxBodyContactRadius: number;
   bodyContactStiffness: number;
+  analyticSurfaceContact: boolean;
   frictionEps: number;
   edgeEps: number;
   numAnalyticColliders: number;
@@ -359,6 +362,9 @@ interface TopologyResources {
   bgReduceBodyAabbs: GPUBindGroup;
   bgCullBodyBroadphase: GPUBindGroup;
   bgApplyBroadphaseWake: GPUBindGroup;
+  bgWakeNeighbors: GPUBindGroup;
+  bgAnalyticSurfaceGrad: GPUBindGroup | null;
+  bgDatAnalyticSurface: GPUBindGroup | null;
   selfContactBound: boolean;
   // Owned disposable buffer list
   allBuffers: GPUBuffer[];
@@ -374,6 +380,7 @@ export class GpuSolverBackend {
   private _tetPipelines: TetPipelines | null = null;
   private _selfContactPipelines: SelfContactPipelines | null = null;
   private _triMeshPipelines: TriMeshPipelines | null = null;
+  private _analyticSurfacePipelines: AnalyticSurfacePipelines | null = null;
   private _skinningPipelines: SkinningPipelines | null = null;
   private _telemetryPipelines: TelemetryPipelines | null = null;
 
@@ -469,7 +476,7 @@ export class GpuSolverBackend {
   ): Promise<GpuSolverBackend> {
     const groups: readonly PipelineGroupName[] =
       preloadGroups === 'all'
-        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid']
+        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'analyticSurface', 'rigid']
         : (preloadGroups ?? []);
     const [core] = await Promise.all([
       getCorePipelinesAsync(device, precision),
@@ -481,7 +488,7 @@ export class GpuSolverBackend {
   async warmPipelines(groups?: readonly PipelineGroupName[] | 'all'): Promise<void> {
     const list: readonly PipelineGroupName[] =
       !groups || groups === 'all'
-        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'rigid']
+        ? ['cloth', 'tet', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'analyticSurface', 'rigid']
         : groups;
     await preloadPipelineGroups(this.device, list, this.precision);
   }
@@ -961,6 +968,7 @@ export class GpuSolverBackend {
     const bgReduceBodyAabbs = bg(c.pReduceBodyAabbs, [uBroadphase, bodyRanges, posMass, velCurr, candPin, bodyAabbs, refreshFlag]);
     const bgCullBodyBroadphase = bg(c.pCullBodyBroadphase, [uBroadphase, bodyAabbs, analyticColliders, bodyCull, hashOffsets, refreshFlag, wakeSticky]);
     const bgApplyBroadphaseWake = bg(c.pApplyBroadphaseWake, [uBroadphase, wakeSticky, candPin]);
+    const bgWakeNeighbors = bg(c.pWakeNeighbors, [uBroadphase, bodyAabbs, wakeSticky]);
 
     this.res = {
       numVerts: data.numVerts,
@@ -1006,6 +1014,7 @@ export class GpuSolverBackend {
       bgIndirectForce: null, bgIndirectCond: null,
       bgUtilZeroHash: null, bgUtilCopyRefPos: null,
       bgExport, bgExportForce, bgVertexPatch, bgReduceBodyAabbs, bgCullBodyBroadphase, bgApplyBroadphaseWake,
+      bgWakeNeighbors, bgAnalyticSurfaceGrad: null, bgDatAnalyticSurface: null,
       selfContactBound: false,
       allBuffers,
     };
@@ -1309,6 +1318,37 @@ export class GpuSolverBackend {
     if (bodyParams && bodyParams.byteLength) this.stageCopy(encoder, this.res.bodyParams, 0, bodyParams, bodyParams.byteLength);
   }
 
+  encodeWakeNeighborsOfBody(
+    encoder: GPUCommandEncoder,
+    targetBodyIdx: number,
+    aabbPad = 0.05,
+  ): void {
+    const r = this.res;
+    if (!r || r.numBodies < 2 || targetBodyIdx < 0 || targetBodyIdx >= r.numBodies) return;
+    const u = this._u32Scratch;
+    const f = this._f32Scratch;
+    u[0] = r.numBodies;
+    u[1] = r.numVerts;
+    u[2] = 0;
+    u[3] = (r.hashCells + 2) * 2;
+    f[4] = 0;
+    f[5] = aabbPad;
+    u[6] = 1;
+    u[7] = targetBodyIdx >>> 0;
+    this.stageCopy(encoder, r.uBroadphase, 0, u, 32);
+    // Mark step uniforms dirty so encodeStepUniforms restores uBroadphase (numColliders, dt, aabbPad) on next step
+    this.stepUniformsSynced = false;
+
+    const pass = encoder.beginComputePass({ label: 'nedo-wake-neighbors' });
+    pass.setPipeline(this.core.pWakeNeighbors);
+    pass.setBindGroup(0, r.bgWakeNeighbors);
+    pass.dispatchWorkgroups(Math.ceil(r.numBodies / 64));
+    pass.setPipeline(this.core.pApplyBroadphaseWake);
+    pass.setBindGroup(0, r.bgApplyBroadphaseWake);
+    pass.dispatchWorkgroups(Math.ceil(r.numVerts / 64));
+    pass.end();
+  }
+
   resetBodyState(
     vertOffset: number,
     vertCount: number,
@@ -1316,6 +1356,9 @@ export class GpuSolverBackend {
     posMass: Float32Array,
     vel: Float32Array,
     candPin: Float32Array,
+    bodyIdx = -1,
+    wakeNeighbors = false,
+    aabbPad = 0.05,
   ): void {
     if (!this.res) return;
     const r = this.res;
@@ -1334,6 +1377,10 @@ export class GpuSolverBackend {
     q.writeBuffer(r.groupState, groupId * 16, gs);
     this.hasInitialSnapshot = false;
     const enc = this.device.createCommandEncoder({ label: 'nedo-reset-export' });
+    if (wakeNeighbors && bodyIdx >= 0) {
+      // bodyAabbs still holds this body's previous AABB until the next substep's reduce_body_aabbs
+      this.encodeWakeNeighborsOfBody(enc, bodyIdx, aabbPad);
+    }
     this.encodeRenderExport(enc, true);
     q.submit([enc.finish()]);
   }
@@ -1412,6 +1459,8 @@ export class GpuSolverBackend {
             r.uBroadphase, r.bodyAabbs, r.analyticColliders, r.bodyCull, r.hashOffsets, r.refreshFlag, r.wakeSticky,
           ].map((buffer, binding) => ({ binding, resource: { buffer } })),
         });
+        r.bgAnalyticSurfaceGrad = null;
+        r.bgDatAnalyticSurface = null;
         r.bgTelemetry = null;
       }
       this.stageCopy(encoder, r.analyticColliders, 0, data, count * ANALYTIC_COLLIDER_FLOATS * 4);
@@ -1734,7 +1783,7 @@ export class GpuSolverBackend {
       f[6] = cfg.frictionEps * cfg.dt;
       u[7] = r.numVerts;
       u[8] = cfg.numAnalyticColliders;
-      u[9] = 0; u[10] = 0; u[11] = 0;
+      u[9] = r.numSurfFaces; u[10] = 0; u[11] = 0;
       this.stageCopy(encoder, r.uVertexBase, 0, u, 48);
 
       // uConstraints (16 B): numSprings, numStitches, invDt, pad
@@ -1907,6 +1956,30 @@ export class GpuSolverBackend {
     pass.dispatchWorkgroups(1);
   }
 
+  private ensureAnalyticSurfaceBound(r: TopologyResources): AnalyticSurfacePipelines {
+    if (!this._analyticSurfacePipelines) {
+      this._analyticSurfacePipelines = getAnalyticSurfacePipelinesSync(this.device);
+    }
+    const ap = this._analyticSurfacePipelines;
+    if (!r.bgAnalyticSurfaceGrad) {
+      r.bgAnalyticSurfaceGrad = this.device.createBindGroup({
+        layout: ap.pAnalyticSurfaceGrad.getBindGroupLayout(0),
+        entries: [
+          r.uVertexBase, r.posMass, r.candPin, r.surfFaces, r.vertProps, r.analyticColliders, r.bodyCull, r.gradBuf,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+    }
+    if (!r.bgDatAnalyticSurface) {
+      r.bgDatAnalyticSurface = this.device.createBindGroup({
+        layout: ap.pDatAnalyticSurface.getBindGroupLayout(0),
+        entries: [
+          r.uDatInit, r.candPin, r.dispBuf, r.surfFaces, r.analyticColliders, r.bodyCull, r.fractionsU32,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+    }
+    return ap;
+  }
+
   private encodeDatProject(
     pass: GPUComputePassEncoder,
     writeHistory: boolean,
@@ -1915,6 +1988,7 @@ export class GpuSolverBackend {
     fusedPropose = false,
     refreshAfterCommit = true,
     tetInversionGuard = false,
+    analyticSurface = false,
   ): void {
     const r = this.res!;
     const c = this.core;
@@ -1932,6 +2006,13 @@ export class GpuSolverBackend {
       } else {
         pass.dispatchWorkgroups(vertWg);
       }
+    }
+
+    if (analyticSurface && r.numSurfFaces > 0) {
+      const ap = this.ensureAnalyticSurfaceBound(r);
+      pass.setPipeline(ap.pDatAnalyticSurface);
+      pass.setBindGroup(0, r.bgDatAnalyticSurface!);
+      pass.dispatchWorkgroups(Math.ceil(r.numSurfFaces / 64));
     }
 
     if (this.rigid && this.rigid.shapeCount > 0) {
@@ -2057,6 +2138,8 @@ export class GpuSolverBackend {
     const nnWgY = Math.ceil(nnWgTotal / MAX_WG_X);
 
     const doSelf = cfg.selfContact && (res.numSurfFaces > 0 || res.numSurfEdges > 0);
+    const doAnalyticSurface = cfg.analyticSurfaceContact && res.numSurfFaces > 0 && cfg.numNonPlaneColliders > 0;
+    const surfFaceWg = Math.ceil(res.numSurfFaces / 64);
     const exactRefresh = cfg.refreshMode === 'dat-exact';
     const clothP = (res.numClothFaces > 0 || res.numHinges > 0) ? this.getClothP() : null;
     const tetP = res.numTets > 0 ? this.getTetP() : null;
@@ -2106,7 +2189,7 @@ export class GpuSolverBackend {
       if (cfg.dat) {
         const predictSweeps = (doSelf && exactRefresh) ? 3 : 1;
         for (let sw = 0; sw < predictSweeps; sw++) {
-          this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard);
+          this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface);
         }
       }
 
@@ -2120,6 +2203,14 @@ export class GpuSolverBackend {
           pass.setPipeline(c.pVertexBase);
           pass.setBindGroup(0, res.bgVertexBase);
           pass.dispatchWorkgroups(vertWg);
+
+          // 1b. Optional surface-triangle analytic SDF contact for non-plane colliders (prevents thin-bar skewering)
+          if (doAnalyticSurface && cfg.bodyContactStiffness > 0) {
+            const ap = this.ensureAnalyticSurfaceBound(res);
+            pass.setPipeline(ap.pAnalyticSurfaceGrad);
+            pass.setBindGroup(0, res.bgAnalyticSurfaceGrad!);
+            pass.dispatchWorkgroups(surfFaceWg);
+          }
 
           // 2. GPU Flat-BVH Triangle Mesh Colliders
           if (triMeshP) {
@@ -2247,7 +2338,7 @@ export class GpuSolverBackend {
           pass.dispatchWorkgroups(res.numGroups);
 
           if (cfg.dat) {
-            this.encodeDatProject(pass, true, doSelf, false, true, exactRefresh, cfg.tetInversionGuard);
+            this.encodeDatProject(pass, true, doSelf, false, true, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface);
           } else {
             pass.setPipeline(c.pNnProposeCommitNoDat);
             pass.setBindGroup(0, res.bgNnProposeCommitNoDat);

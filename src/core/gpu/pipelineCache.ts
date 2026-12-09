@@ -44,6 +44,9 @@ import vertexPatchWgsl from './shaders/vertexPatch.wgsl?raw';
 import bodyAabbReduceWgsl from './shaders/bodyAabbReduce.wgsl?raw';
 import bodyBroadphaseCullWgsl from './shaders/bodyBroadphaseCull.wgsl?raw';
 import bodyBroadphaseWakeWgsl from './shaders/bodyBroadphaseWake.wgsl?raw';
+import bodyWakeNeighborsWgsl from './shaders/bodyWakeNeighbors.wgsl?raw';
+import energyAnalyticSurfaceWgsl from './shaders/energyAnalyticSurface.wgsl?raw';
+import datAnalyticSurfaceWgsl from './shaders/datAnalyticSurface.wgsl?raw';
 import bodyTelemetryWgsl from './shaders/bodyTelemetry.wgsl?raw';
 import rigidPredictWgsl from './shaders/rigidPredict.wgsl?raw';
 import rigidJointAnglesWgsl from './shaders/rigidJointAngles.wgsl?raw';
@@ -73,7 +76,15 @@ import rigidCommitWgsl from './shaders/rigidCommit.wgsl?raw';
 import rigidApplyCommitSingleWgWgsl from './shaders/rigidApplyCommitSingleWg.wgsl?raw';
 import rigidFinalizeWgsl from './shaders/rigidFinalize.wgsl?raw';
 
-export type PipelineGroupName = 'cloth' | 'tet' | 'selfContact' | 'trimesh' | 'skinning' | 'telemetry' | 'rigid';
+export type PipelineGroupName =
+  | 'cloth'
+  | 'tet'
+  | 'selfContact'
+  | 'trimesh'
+  | 'skinning'
+  | 'telemetry'
+  | 'analyticSurface'
+  | 'rigid';
 
 export interface CorePipelines {
   bglPredict: GPUBindGroupLayout;
@@ -107,6 +118,12 @@ export interface CorePipelines {
   pReduceBodyAabbs: GPUComputePipeline;
   pCullBodyBroadphase: GPUComputePipeline;
   pApplyBroadphaseWake: GPUComputePipeline;
+  pWakeNeighbors: GPUComputePipeline;
+}
+
+export interface AnalyticSurfacePipelines {
+  pAnalyticSurfaceGrad: GPUComputePipeline;
+  pDatAnalyticSurface: GPUComputePipeline;
 }
 
 export interface ClothPipelines {
@@ -208,6 +225,8 @@ interface DeviceCacheEntry {
   skinningPromise?: Promise<SkinningPipelines>;
   telemetry?: TelemetryPipelines;
   telemetryPromise?: Promise<TelemetryPipelines>;
+  analyticSurface?: AnalyticSurfacePipelines;
+  analyticSurfacePromise?: Promise<AnalyticSurfacePipelines>;
   rigidFp32?: RigidPipelines;
   rigidFp32Promise?: Promise<RigidPipelines>;
   rigidF16?: RigidPipelines;
@@ -348,6 +367,7 @@ export async function getCorePipelinesAsync(
       pReduceBodyAabbs,
       pCullBodyBroadphase,
       pApplyBroadphaseWake,
+      pWakeNeighbors,
     ] = await Promise.all([
       mkAsync(device, entry, 'predict', predictWgsl, 'predict_step', predictLayout.pl),
       mkAsync(device, entry, 'predict', predictWgsl, 'finalize_step', predictLayout.pl),
@@ -375,6 +395,7 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'bodyAabbReduce', bodyAabbReduceWgsl, 'reduce_body_aabbs'),
       mkAsync(device, entry, 'bodyBroadphaseCull', bodyBroadphaseCullWgsl, 'cull_body_broadphase'),
       mkAsync(device, entry, 'bodyBroadphaseWake', bodyBroadphaseWakeWgsl, 'apply_broadphase_wake'),
+      mkAsync(device, entry, 'bodyWakeNeighbors', bodyWakeNeighborsWgsl, 'wake_overlapping_body'),
     ]);
 
     const built: CorePipelines = {
@@ -409,6 +430,7 @@ export async function getCorePipelinesAsync(
       pReduceBodyAabbs,
       pCullBodyBroadphase,
       pApplyBroadphaseWake,
+      pWakeNeighbors,
     };
     if (precision === 'f16') entry.coreF16 = built;
     else entry.coreFp32 = built;
@@ -418,6 +440,33 @@ export async function getCorePipelinesAsync(
   if (precision === 'f16') entry.coreF16Promise = p;
   else entry.coreFp32Promise = p;
   return p;
+}
+
+export function getAnalyticSurfacePipelinesSync(device: GPUDevice): AnalyticSurfacePipelines {
+  const entry = getEntry(device);
+  if (entry.analyticSurface) return entry.analyticSurface;
+  const built: AnalyticSurfacePipelines = {
+    pAnalyticSurfaceGrad: mkSync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
+    pDatAnalyticSurface: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface'),
+  };
+  entry.analyticSurface = built;
+  return built;
+}
+
+export async function getAnalyticSurfacePipelinesAsync(device: GPUDevice): Promise<AnalyticSurfacePipelines> {
+  const entry = getEntry(device);
+  if (entry.analyticSurface) return entry.analyticSurface;
+  if (entry.analyticSurfacePromise) return entry.analyticSurfacePromise;
+  entry.analyticSurfacePromise = (async () => {
+    const [pAnalyticSurfaceGrad, pDatAnalyticSurface] = await Promise.all([
+      mkAsync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
+      mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface'),
+    ]);
+    const built: AnalyticSurfacePipelines = { pAnalyticSurfaceGrad, pDatAnalyticSurface };
+    entry.analyticSurface = built;
+    return built;
+  })();
+  return entry.analyticSurfacePromise;
 }
 
 export function getClothPipelinesSync(device: GPUDevice): ClothPipelines {
@@ -876,6 +925,7 @@ export async function preloadPipelineGroups(
     else if (g === 'trimesh') tasks.push(getTriMeshPipelinesAsync(device));
     else if (g === 'skinning') tasks.push(getSkinningPipelinesAsync(device));
     else if (g === 'telemetry') tasks.push(getTelemetryPipelinesAsync(device));
+    else if (g === 'analyticSurface') tasks.push(getAnalyticSurfacePipelinesAsync(device));
     else if (g === 'rigid') tasks.push(getRigidPipelinesAsync(device, precision));
   }
   await Promise.all(tasks);
