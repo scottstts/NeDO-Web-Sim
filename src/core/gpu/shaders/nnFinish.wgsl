@@ -8,6 +8,10 @@ struct NnStageParams {
   numGroups: u32,
   wgStride: u32,
   poolBuckets: u32,
+  maxLogScale: f32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 const MIN_LOG_SCALE: f32 = -20.0;
@@ -84,7 +88,8 @@ fn nn_scale_head(
     let prevVal = prev[c];
     let prevFinite = (prevVal == prevVal) && (abs(prevVal) < 1e30);
     let prevSafe = select(-9.0, prevVal, prevFinite);
-    smemOut[c] = clamp(prevSafe + ctrl, MIN_LOG_SCALE, MAX_LOG_SCALE);
+    let upperLogScale = clamp(params.maxLogScale, MIN_LOG_SCALE, MAX_LOG_SCALE);
+    smemOut[c] = clamp(prevSafe + ctrl, MIN_LOG_SCALE, upperLogScale);
   }
   workgroupBarrier();
 

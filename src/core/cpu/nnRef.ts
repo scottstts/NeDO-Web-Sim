@@ -145,6 +145,7 @@ export function nedoForwardRef(
   groupIds?: Uint32Array,
   numGroups = 1,
   inactive?: Uint8Array,
+  maxLogScale = NEDO_MAX_LOG_SCALE,
 ): NnForwardDebug {
   const N = pinned.length;
   const W = NEDO_WIDTH;
@@ -341,16 +342,17 @@ export function nedoForwardRef(
       weights, WEIGHT_OFFSETS.scale2W, WEIGHT_OFFSETS.scale2B,
       W, 3, 'none',
     );
+    const upperLogScale = Math.max(NEDO_MIN_LOG_SCALE, Math.min(NEDO_MAX_LOG_SCALE, maxLogScale));
     for (let c = 0; c < 3; c++) {
       const zOut = tmpScaleOut[c];
       const prev = history.logScale[g * 3 + c];
       if (!Number.isFinite(zOut) || !Number.isFinite(prev)) {
         const safePrev = Number.isFinite(prev) ? prev : -9.0;
-        nextLogScale[g * 3 + c] = Math.min(NEDO_MAX_LOG_SCALE, Math.max(safePrev, NEDO_MIN_LOG_SCALE));
+        nextLogScale[g * 3 + c] = Math.min(upperLogScale, Math.max(safePrev, NEDO_MIN_LOG_SCALE));
       } else {
         const controller = 2.0 * Math.tanh(zOut * 0.5) - 1.0;
         nextLogScale[g * 3 + c] = Math.min(
-          NEDO_MAX_LOG_SCALE,
+          upperLogScale,
           Math.max(prev + controller, NEDO_MIN_LOG_SCALE),
         );
       }

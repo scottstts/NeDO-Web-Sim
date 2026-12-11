@@ -209,6 +209,7 @@ async function init(): Promise<void> {
     measureSubstepMs: (batches?: number, substepsPerBatch?: number) =>
       clothSim.measureSubstepMs(batches, substepsPerBatch),
     checkGownStretch: () => clothSim.measureGownStretch(),
+    checkCapeStretch: () => clothSim.measureCapeStretch(),
   };
 
   // Rolling 500 ms FPS counter via renderer.setAnimationLoop (clean WebGPU frame lifecycle)

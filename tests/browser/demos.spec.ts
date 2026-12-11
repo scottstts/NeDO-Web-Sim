@@ -694,6 +694,15 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
           maxY: number;
           edgeCount: number;
         }>;
+        checkCapeStretch: () => Promise<{
+          maxStretchRatio: number;
+          p99StretchRatio: number;
+          minY: number;
+          maxY: number;
+          freeMaxY?: number;
+          lowerMaxY?: number;
+          edgeCount: number;
+        }>;
         reset: () => Promise<void>;
       }
       const d = (window as unknown as { __dancer: DancerHook }).__dancer;
@@ -712,6 +721,10 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         maxSpeed: number;
         p99Stretch: number;
         maxStretch: number;
+        capeFreeMaxY: number;
+        capeLowerMaxY: number;
+        capeP99Stretch: number;
+        capeMaxStretch: number;
         minLegTriGap: number;
         piercedLegTris: number;
         deepPiercedLegTris: number;
@@ -731,6 +744,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         const bodyPen = await d.checkBodyPenetration();
         const skinPoke = await d.checkSkinPokeThrough();
         const stretch = await d.checkGownStretch();
+        const capeStretch = await d.checkCapeStretch();
         let maxLs = -Infinity;
         for (const ls of diag.groupLogScale) {
           for (const v of ls) maxLs = Math.max(maxLs, v);
@@ -748,6 +762,10 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
           maxSpeed: Number(diag.maxSpeed.toFixed(2)),
           p99Stretch: Number(stretch.p99StretchRatio.toFixed(3)),
           maxStretch: Number(stretch.maxStretchRatio.toFixed(3)),
+          capeFreeMaxY: Number((capeStretch.freeMaxY ?? capeStretch.maxY).toFixed(3)),
+          capeLowerMaxY: Number((capeStretch.lowerMaxY ?? 0).toFixed(3)),
+          capeP99Stretch: Number(capeStretch.p99StretchRatio.toFixed(3)),
+          capeMaxStretch: Number(capeStretch.maxStretchRatio.toFixed(3)),
           minLegTriGap: Number(bodyPen.minLegTriGap.toFixed(4)),
           piercedLegTris: bodyPen.piercedLegTris,
           deepPiercedLegTris: bodyPen.deepPiercedLegTris,
@@ -849,9 +867,13 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       if (cp.vtOv > 0) violations.push(`${tag}: vtOverflow=${cp.vtOv}`);
       if (cp.eeOv > 0) violations.push(`${tag}: eeOverflow=${cp.eeOv}`);
       if (cp.cullOv > 0) violations.push(`${tag}: colliderCullOverflow=${cp.cullOv}`);
-      if (cp.maxLogScale > 2.0) violations.push(`${tag}: maxLogScale=${cp.maxLogScale}`);
-      if (cp.maxSpeed >= 35) violations.push(`${tag}: maxSpeed=${cp.maxSpeed}`);
+      if (cp.maxLogScale > -4.18) violations.push(`${tag}: maxLogScale=${cp.maxLogScale} (> dat-exact budget ceiling)`);
+      if (cp.maxSpeed >= 12) violations.push(`${tag}: maxSpeed=${cp.maxSpeed}`);
       if (cp.p99Stretch >= 1.45) violations.push(`${tag}: p99Stretch=${cp.p99Stretch}`);
+      if (cp.capeFreeMaxY > 1.85) violations.push(`${tag}: capeFreeMaxY=${cp.capeFreeMaxY}m (cape upward blow-up!)`);
+      if (cp.capeLowerMaxY > 1.72) violations.push(`${tag}: capeLowerMaxY=${cp.capeLowerMaxY}m (lower cape launch!)`);
+      if (cp.capeP99Stretch >= 1.75) violations.push(`${tag}: capeP99Stretch=${cp.capeP99Stretch}`);
+      if (cp.capeMaxStretch >= 2.8) violations.push(`${tag}: capeMaxStretch=${cp.capeMaxStretch}`);
       if (cp.deepPiercedLegTris > 0) {
         violations.push(`${tag}: deepPiercedLegTris=${cp.deepPiercedLegTris} (${cp.worstLegLabel}: ${cp.minLegTriGap}m)`);
       }

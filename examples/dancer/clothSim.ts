@@ -274,6 +274,10 @@ export interface GownStretchMetrics {
   readonly p99StretchRatio: number;
   readonly minY: number;
   readonly maxY: number;
+  readonly freeMaxY?: number;
+  readonly lowerMaxY?: number;
+  readonly maxUpLift?: number;
+  readonly maxUpLiftRestY?: number;
   readonly edgeCount: number;
   readonly worstRestY: number;
   readonly worstPinned: [boolean, boolean];
@@ -309,6 +313,7 @@ export interface DressClothSimulation {
   stepFrame(frameDt: number): number;
   stepFixed(substeps: number): Promise<void>;
   measureGownStretch(): Promise<GownStretchMetrics>;
+  measureCapeStretch(): Promise<GownStretchMetrics>;
   measureBodyPenetration(): Promise<BodyPenetrationMetrics>;
   measureSkinPokeThrough(): Promise<SkinPokeThroughMetrics>;
   measureSubstepMs(batches?: number, substepsPerBatch?: number): Promise<number>;
@@ -506,6 +511,35 @@ export async function createDressClothSimulation(
   const gownEdgeAU32 = new Uint32Array(gownEdgeA);
   const gownEdgeBU32 = new Uint32Array(gownEdgeB);
   const gownEdgeRestF32 = new Float32Array(gownEdgeRestLen);
+
+  // Precompute unique cape edges & rest lengths for regression stretch verification
+  const capeEdgeSeen = new Set<string>();
+  const capeEdgeA: number[] = [];
+  const capeEdgeB: number[] = [];
+  const capeEdgeRestLen: number[] = [];
+  for (let t = 0; t < capeWelded.simTriangles.length; t += 3) {
+    const tri = [capeWelded.simTriangles[t], capeWelded.simTriangles[t + 1], capeWelded.simTriangles[t + 2]];
+    for (let e = 0; e < 3; e++) {
+      const a = Math.min(tri[e], tri[(e + 1) % 3]);
+      const b = Math.max(tri[e], tri[(e + 1) % 3]);
+      const key = `${a},${b}`;
+      if (capeEdgeSeen.has(key)) continue;
+      capeEdgeSeen.add(key);
+      const len = Math.hypot(
+        capeRestPos[a * 3] - capeRestPos[b * 3],
+        capeRestPos[a * 3 + 1] - capeRestPos[b * 3 + 1],
+        capeRestPos[a * 3 + 2] - capeRestPos[b * 3 + 2],
+      );
+      if (len > 1e-4) {
+        capeEdgeA.push(a);
+        capeEdgeB.push(b);
+        capeEdgeRestLen.push(len);
+      }
+    }
+  }
+  const capeEdgeAU32 = new Uint32Array(capeEdgeA);
+  const capeEdgeBU32 = new Uint32Array(capeEdgeB);
+  const capeEdgeRestF32 = new Float32Array(capeEdgeRestLen);
 
   // 6. Coupled Full-Length Satin Gown + Sheer Chiffon Cape ClothBodies
   const gownBody = world.addCloth({
@@ -744,6 +778,64 @@ export async function createDressClothSimulation(
       edgeCount: nEdges,
       worstRestY: 0.5 * (gownRestPos[wa * 3 + 1] + gownRestPos[wb * 3 + 1]) - PLATFORM_TOP_Y,
       worstPinned: [gownPinnedSet.has(wa), gownPinnedSet.has(wb)],
+    };
+  }
+
+  async function measureCapeStretch(): Promise<GownStretchMetrics> {
+    const pos = await capeBody.readPositions();
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let freeMaxY = -Infinity;
+    let lowerMaxY = -Infinity;
+    let maxUpLift = -Infinity;
+    let maxUpLiftRestY = 0;
+    const nVerts = pos.length / 3;
+    for (let v = 0; v < nVerts; v++) {
+      const y = pos[v * 3 + 1];
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (!capePinnedSet.has(v)) {
+        if (y > freeMaxY) freeMaxY = y;
+        const ry = capeRestPos[v * 3 + 1];
+        if (ry < PLATFORM_TOP_Y + 1.0 && y > lowerMaxY) lowerMaxY = y;
+        const lift = y - ry;
+        if (lift > maxUpLift) {
+          maxUpLift = lift;
+          maxUpLiftRestY = ry - PLATFORM_TOP_Y;
+        }
+      }
+    }
+    const nEdges = capeEdgeAU32.length;
+    const ratios = new Float32Array(nEdges);
+    let maxStretchRatio = 0;
+    let worstEdgeIdx = 0;
+    for (let e = 0; e < nEdges; e++) {
+      const a = capeEdgeAU32[e] * 3;
+      const b = capeEdgeBU32[e] * 3;
+      const len = Math.hypot(pos[a] - pos[b], pos[a + 1] - pos[b + 1], pos[a + 2] - pos[b + 2]);
+      const r = len / capeEdgeRestF32[e];
+      ratios[e] = r;
+      if (r > maxStretchRatio) {
+        maxStretchRatio = r;
+        worstEdgeIdx = e;
+      }
+    }
+    ratios.sort();
+    const p99Idx = Math.min(nEdges - 1, Math.floor(nEdges * 0.99));
+    const wa = capeEdgeAU32[worstEdgeIdx] ?? 0;
+    const wb = capeEdgeBU32[worstEdgeIdx] ?? 0;
+    return {
+      maxStretchRatio,
+      p99StretchRatio: nEdges > 0 ? ratios[p99Idx] : 1,
+      minY,
+      maxY,
+      freeMaxY,
+      lowerMaxY,
+      maxUpLift,
+      maxUpLiftRestY,
+      edgeCount: nEdges,
+      worstRestY: 0.5 * (capeRestPos[wa * 3 + 1] + capeRestPos[wb * 3 + 1]) - PLATFORM_TOP_Y,
+      worstPinned: [capePinnedSet.has(wa), capePinnedSet.has(wb)],
     };
   }
 
@@ -1021,6 +1113,7 @@ export async function createDressClothSimulation(
     stepFrame,
     stepFixed,
     measureGownStretch,
+    measureCapeStretch,
     measureBodyPenetration,
     measureSkinPokeThrough,
     measureSubstepMs,

@@ -3,7 +3,7 @@
  * and small-mesh (< 200 vertex) verification without WebGPU.
  */
 
-import type { ParsedNedoWeights } from '../weights.ts';
+import { NEDO_MAX_LOG_SCALE, NEDO_MIN_LOG_SCALE, type ParsedNedoWeights } from '../weights.ts';
 import type { CSRGraph } from '../mesh/topology.ts';
 import {
   computeLameParameters,
@@ -1628,7 +1628,7 @@ export function stepCpuReference(
     refreshSnapshot(candidate);
   }
   if (datEnabled) {
-    const predictSweeps = hasSurface && exactRefresh ? 3 : 1;
+    const predictSweeps = hasSurface && exactRefresh ? 6 : 1;
     for (let sw = 0; sw < predictSweeps; sw++) {
       const needsRef = datProjectCpu(
         candidate,
@@ -2003,6 +2003,12 @@ export function stepCpuReference(
     }
 
     if (runDef) {
+    // When dat-exact snapshot budget is active (budgetR > 0), datProjectCpu caps every vertex's
+    // per-iteration step to budgetR. Bounding logScale <= ln(budgetR) keeps exp(logScale)
+    // realizable so histUpd / exp(logScale) never collapses toward 0 under local pinches.
+    const maxLogScale = budgetR > 0
+      ? Math.max(NEDO_MIN_LOG_SCALE, Math.min(NEDO_MAX_LOG_SCALE, Math.log(2.5 * budgetR)))
+      : NEDO_MAX_LOG_SCALE;
     // NeDO neural optimizer forward
     const nnOut = nedoForwardRef(
       weights.fp32,
@@ -2013,6 +2019,7 @@ export function stepCpuReference(
       state.groupIds,
       state.numGroups,
       inactive,
+      maxLogScale,
     );
     lastGradRms = nnOut.groupGradRms;
 

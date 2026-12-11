@@ -12,7 +12,7 @@
  * - Packed float32x3 GPU position + smooth vertex normal export + body telemetry + diagnostics readback
  */
 
-import type { ParsedNedoWeights } from '../weights.ts';
+import { NEDO_MAX_LOG_SCALE, NEDO_MIN_LOG_SCALE, type ParsedNedoWeights } from '../weights.ts';
 import type { FlatBvhData } from './bvhBuilder.ts';
 import {
   alignBufferSize,
@@ -199,6 +199,7 @@ interface TopologyResources {
   numBodies: number;
   bodyIds: number[];
   maxGroupSpan: number;
+  nnWgStride: number;
   vtCap: number;
   eeCap: number;
   // Core state buffers
@@ -957,7 +958,7 @@ export class GpuSolverBackend {
     const uConstraints = mkUniform('uConstraints', 16);
     const uContactEval = mkUniform('uContactEval', 32);
     const uNnReduce = mkUniform('uNnReduce', 16);
-    const uNnStage = mkUniform('uNnStage', 16);
+    const uNnStage = mkUniform('uNnStage', 32);
     const uPropose = mkUniform('uPropose', 16);
     const uScan = mkUniform('uScan', 16);
     const uHashFace = mkUniform('uHashFace', 32);
@@ -995,7 +996,17 @@ export class GpuSolverBackend {
     const nnVertsPerWg = 32;
     const nnWgTotal = Math.ceil(data.numVerts / nnVertsPerWg);
     const wgStride = Math.min(nnWgTotal, MAX_WG_X);
-    writeU32(uNnStage, [data.numVerts, data.numGroups, wgStride, POOL_BUCKETS]);
+    {
+      const ab = new ArrayBuffer(32);
+      const u32v = new Uint32Array(ab);
+      const f32v = new Float32Array(ab);
+      u32v[0] = data.numVerts;
+      u32v[1] = data.numGroups;
+      u32v[2] = wgStride;
+      u32v[3] = POOL_BUCKETS;
+      f32v[4] = NEDO_MAX_LOG_SCALE;
+      dev.queue.writeBuffer(uNnStage, 0, ab);
+    }
     writeU32(uPropose, [data.numVerts, 0, 0, 0]);
     writeU32(uScan, [hashCells, hashCells + 3, hashCells / 256, 0]);
     writeU32(uUtilHashCells, [hashCells * 2, 0, 0, 0]);
@@ -1068,6 +1079,7 @@ export class GpuSolverBackend {
       numBodies,
       bodyIds,
       maxGroupSpan: data.maxGroupSpan,
+      nnWgStride: wgStride,
       vtCap,
       eeCap,
       posMass, velCurr, velPrev, inertial, candPin, pinTargets, extForce, vertProps, bodyParams,
@@ -2012,6 +2024,13 @@ export class GpuSolverBackend {
       const useExactBudget = hasSelf && cfg.refreshMode === 'dat-exact';
       const budgetR = useExactBudget ? 0.5 * cfg.datGamma * cfg.queryRadius : 0.0;
       const refreshR = budgetR * (1.0 - 1e-6);
+      const maxLogScale = budgetR > 0
+        ? Math.max(NEDO_MIN_LOG_SCALE, Math.min(NEDO_MAX_LOG_SCALE, Math.log(2.5 * budgetR)))
+        : NEDO_MAX_LOG_SCALE;
+      u[0] = r.numVerts; u[1] = r.numGroups; u[2] = r.nnWgStride; u[3] = POOL_BUCKETS;
+      f[4] = maxLogScale; u[5] = 0; u[6] = 0; u[7] = 0;
+      this.stageCopy(encoder, r.uNnStage, 0, u, 32);
+
       u[0] = r.numVerts; f[1] = budgetR; f[2] = refreshR; u[3] = 1;
       this.stageCopy(encoder, r.uDatCommitIter, 0, u, 16);
       u[3] = 0;
@@ -2469,7 +2488,7 @@ export class GpuSolverBackend {
         }
       }
       if (cfg.dat) {
-        const predictSweeps = (doSelf && exactRefresh) ? 3 : 1;
+        const predictSweeps = (doSelf && exactRefresh) ? 6 : 1;
         for (let sw = 0; sw < predictSweeps; sw++) {
           const pinSweepMode = doSelf ? (sw < predictSweeps - 1 ? 'retry' : 'final') : 'none';
           this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface, sw === 0, pinSweepMode);

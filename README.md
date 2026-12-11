@@ -505,7 +505,7 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
 | **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.7 ms** (60.5 FPS) | **2.205 ms** | **90.7 FPS** | **1.51×** | 0 |
 | **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 33.2 ms** (57.7 FPS) | **1.617 ms** | **123.7 FPS** | **2.06×** | 0 |
-| **Dancer** (Dance 2, 2-layer couture gown + cape, 50 colliders, `analyticSurfaceContact: true`, `1/180 s`) | 2,520 v / 4,560 tris | welded UV seams / 2 bindings | `f16` | **16.7 / 19.5 ms** (59.5 FPS) | **2.521 ms** | **132.2 FPS** (3 substeps/frame) | **2.20×** | 0 |
+| **Dancer** (Dance 2, 2-layer couture gown + cape, 50 colliders, `analyticSurfaceContact: true`, `1/180 s`) | 2,520 v / 4,560 tris | welded UV seams / 2 bindings | `f16` | **16.7 / 33.4 ms** (52.8 FPS) | **2.737 ms** | **121.8 FPS** (3 substeps/frame) | **2.03×** | 0 |
 
 - **Pipeline Initialization (per-`GPUDevice` async cache)**: **`12.3 ms`** cold core compilation (`+19.3 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
 - **72,361-Vertex Barycentric GPU Skinning**: **`0.172 ms/frame`** with `normalMode: 'recompute'` vs. **`0.067 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**2.6× faster**).

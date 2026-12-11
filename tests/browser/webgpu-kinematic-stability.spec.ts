@@ -2941,4 +2941,151 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.cpuZB).toBeGreaterThan(res.cpuZA);
     expect(res.maxDiff).toBeLessThan(1e-4);
   });
+
+  test('bounds NeDO log_scale to dat-exact step budget under local pinch and decelerates fast ballistic cloth without predict-shortfall energy injection (WebGPU/CPU parity)', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+      const dt = 1 / 180;
+      const queryRadius = 0.014;
+      const datGamma = 0.85;
+      const budgetR = 0.5 * datGamma * queryRadius;
+      const maxExpectedLogScale = Math.log(2.5 * budgetR) + 1e-4;
+
+      async function runBallistic(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: dt,
+          solverIterations: 5,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          contact: {
+            dat: true,
+            datGamma,
+            selfContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius,
+            clothContactRadius: 0.0025,
+            clothContactStiffness: 400,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}-bal:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        const grid = createClothGrid({ width: 0.24, height: 0.24, segmentsX: 3, segmentsY: 3, center: [0, 1.0, 0], orientation: 'xz' });
+        const initVel = new Float32Array(grid.vertexCount * 3);
+        for (let i = 0; i < grid.vertexCount; i++) initVel[i * 3 + 1] = 5.5;
+        const cloth = world.addCloth({
+          positions: grid.positions,
+          triangles: grid.triangles,
+          material: { ...ClothPresets.silk, dampingRate: 0.0 },
+        });
+        cloth.reset(grid.positions, initVel);
+
+        let maxVy = 0;
+        for (let s = 0; s < 30; s++) {
+          world.step(1);
+          const vel = await cloth.readVelocities();
+          let meanVy = 0;
+          for (let i = 0; i < grid.vertexCount; i++) meanVy += vel[i * 3 + 1]!;
+          meanVy /= grid.vertexCount;
+          maxVy = Math.max(maxVy, meanVy);
+        }
+        const pos = Array.from(await cloth.readPositions());
+        const vel = await cloth.readVelocities();
+        let finalMeanVy = 0;
+        for (let i = 0; i < grid.vertexCount; i++) finalMeanVy += vel[i * 3 + 1]!;
+        finalMeanVy /= grid.vertexCount;
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+        return { pos, maxVy, finalMeanVy };
+      }
+
+      async function runPinch(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: dt,
+          solverIterations: 5,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          contact: {
+            dat: true,
+            datGamma,
+            selfContact: true,
+            analyticSurfaceContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius,
+            clothContactRadius: 0.0025,
+            clothContactStiffness: 400,
+            bodyContactRadius: 0.009,
+            bodyContactStiffness: 1600,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}-pinch:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        const sx = 4;
+        const sy = 6;
+        const grid = createClothGrid({ width: 0.36, height: 0.9, segmentsX: sx, segmentsY: sy, center: [0, 0.8, 0.0], orientation: 'xy' });
+        const pinned: number[] = [];
+        for (let c = 0; c <= sx; c++) pinned.push(c);
+        const cloth = world.addCloth({
+          positions: grid.positions,
+          triangles: grid.triangles,
+          pinnedVertices: pinned,
+          material: { ...ClothPresets.silk, dampingRate: 0.75, strainDamping: 0.0022, contactRadius: 0.009 },
+        });
+        world.addCollider({ type: 'capsule', a: [-0.20, 0.85, -0.065], b: [0.20, 0.85, -0.065], radius: 0.060 });
+        const arm = world.addCollider({ type: 'capsule', a: [-0.08, 0.85, +0.055], b: [0.08, 0.85, +0.055], radius: 0.036 });
+
+        let peakLogScale = -Infinity;
+        for (let s = 0; s < 24; s++) {
+          const z = s < 12 ? 0.055 - (0.040 * (s + 1)) / 12 : 0.015 + (0.045 * (s - 11)) / 12;
+          arm.setTransform([0, 0.85, z]);
+          world.step(1);
+          const diag = await world.readDiagnostics();
+          for (const ls of diag.groupLogScale) for (const v of ls) peakLogScale = Math.max(peakLogScale, v);
+        }
+        const pos = Array.from(await cloth.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+        return { pos, peakLogScale, nan: diag.nanDetected };
+      }
+
+      const gpuBal = await runBallistic('webgpu');
+      const cpuBal = await runBallistic('cpu-ref');
+      let balMaxDiff = 0;
+      for (let i = 0; i < gpuBal.pos.length; i++) balMaxDiff = Math.max(balMaxDiff, Math.abs(gpuBal.pos[i]! - cpuBal.pos[i]!));
+
+      const gpuPinch = await runPinch('webgpu');
+      const cpuPinch = await runPinch('cpu-ref');
+
+      return {
+        gpuErrors,
+        maxExpectedLogScale,
+        balMaxDiff,
+        gpuBalMaxVy: gpuBal.maxVy,
+        gpuBalFinalVy: gpuBal.finalMeanVy,
+        gpuPeakLs: gpuPinch.peakLogScale,
+        cpuPeakLs: cpuPinch.peakLogScale,
+        gpuPinchNan: gpuPinch.nan,
+        cpuPinchNan: cpuPinch.nan,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.gpuPinchNan).toBe(false);
+    expect(res.cpuPinchNan).toBe(false);
+    expect(res.balMaxDiff).toBeLessThan(1e-4);
+    expect(res.gpuBalMaxVy).toBeLessThan(5.55);
+    expect(res.gpuBalFinalVy).toBeGreaterThan(3.4);
+    expect(res.gpuBalFinalVy).toBeLessThan(4.2);
+    expect(res.gpuPeakLs).toBeLessThanOrEqual(res.maxExpectedLogScale);
+    expect(res.cpuPeakLs).toBeLessThanOrEqual(res.maxExpectedLogScale);
+  });
 });

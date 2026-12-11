@@ -2054,4 +2054,164 @@ describe('Kinematic stability, bounded deep contact, NaN containment & substep i
     expect(zB).toBeGreaterThan(zA);
     world.dispose();
   });
+
+  it('prevents NeDO log_scale runaway and unpinched-cloth launch when a local patch is pinched under dat-exact budget', async () => {
+    const queryRadius = 0.014;
+    const datGamma = 0.85;
+    const budgetR = 0.5 * datGamma * queryRadius;
+    const maxExpectedLogScale = Math.log(2.5 * budgetR) + 1e-4;
+
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 180,
+      solverIterations: 5,
+      gravity: [0, -9.81, 0],
+      contact: {
+        dat: true,
+        datGamma,
+        selfContact: true,
+        analyticSurfaceContact: true,
+        refreshMode: 'dat-exact',
+        queryRadius,
+        clothContactRadius: 0.0025,
+        clothContactStiffness: 400,
+        bodyContactRadius: 0.009,
+        bodyContactStiffness: 1600,
+      },
+    });
+
+    // Hanging cloth sheet (6x10 grid = 77 verts, top edge pinned at y = 1.4m, bottom hem at y = 0.2m)
+    const sx = 6;
+    const sy = 10;
+    const grid = createClothGrid({
+      width: 0.45,
+      height: 1.2,
+      segmentsX: sx,
+      segmentsY: sy,
+      center: [0, 0.8, 0.0],
+      orientation: 'xy',
+    });
+    const pinned: number[] = [];
+    for (let c = 0; c <= sx; c++) pinned.push(c);
+    const restPos = new Float32Array(grid.positions);
+    const cloth = world.addCloth({
+      positions: grid.positions,
+      triangles: grid.triangles,
+      pinnedVertices: pinned,
+      material: {
+        density: 0.11,
+        triKe: 12,
+        triKa: 24,
+        edgeKe: 0.00014,
+        dampingRate: 0.75,
+        strainDamping: 0.0022,
+        contactRadius: 0.009,
+      },
+    });
+
+    // Backing rigid torso capsule behind the cloth at z = -0.065, radius 0.060 (surface at z = -0.005)
+    world.addCollider({
+      type: 'capsule',
+      a: [-0.25, 0.85, -0.065],
+      b: [0.25, 0.85, -0.065],
+      radius: 0.060,
+    });
+    // Advancing arm capsule from the front that pinches the middle cloth row against the backing capsule
+    const arm = world.addCollider({
+      type: 'capsule',
+      a: [-0.08, 0.85, +0.055],
+      b: [0.08, 0.85, +0.055],
+      radius: 0.036,
+    });
+
+    let peakLogScale = -Infinity;
+    let peakLowerY = -Infinity;
+    let peakLowerSpeed = 0;
+
+    // 18 substeps pressing arm inward to z = +0.015 (overlapping backing capsule by 16mm), then 18 substeps releasing
+    for (let s = 0; s < 36; s++) {
+      let z = 0.055;
+      if (s < 18) z = 0.055 - (0.040 * (s + 1)) / 18;
+      else z = 0.015 + (0.055 * (s - 17)) / 18;
+      arm.setTransform([0, 0.85, z]);
+      world.step(1);
+
+      const diag = await world.readDiagnostics();
+      for (const ls of diag.groupLogScale) {
+        for (const v of ls) peakLogScale = Math.max(peakLogScale, v);
+      }
+      const [pos, vel] = await Promise.all([cloth.readPositions(), cloth.readVelocities()]);
+      for (let v = 0; v < grid.vertexCount; v++) {
+        if (restPos[v * 3 + 1] < 0.35) {
+          peakLowerY = Math.max(peakLowerY, pos[v * 3 + 1]!);
+          peakLowerSpeed = Math.max(peakLowerSpeed, Math.hypot(vel[v * 3]!, vel[v * 3 + 1]!, vel[v * 3 + 2]!));
+        }
+      }
+    }
+
+    expect(peakLogScale).toBeLessThanOrEqual(maxExpectedLogScale);
+    expect(peakLowerY).toBeLessThan(0.65);
+    expect(peakLowerSpeed).toBeLessThan(7.0);
+    world.dispose();
+  });
+
+  it('decelerates fast (> 3*budgetR/dt) free cloth cleanly under gravity without dat-exact predict-shortfall energy injection', async () => {
+    const dt = 1 / 180;
+    const queryRadius = 0.014;
+    const datGamma = 0.85;
+    // 3 * budgetR / dt = 3.213 m/s; launch at 5.5 m/s upward so 3 predict sweeps would fall short of x_inert
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: dt,
+      solverIterations: 5,
+      gravity: [0, -9.81, 0],
+      contact: {
+        dat: true,
+        datGamma,
+        selfContact: true,
+        refreshMode: 'dat-exact',
+        queryRadius,
+        clothContactRadius: 0.0025,
+        clothContactStiffness: 400,
+      },
+    });
+
+    const grid = createClothGrid({
+      width: 0.24,
+      height: 0.24,
+      segmentsX: 3,
+      segmentsY: 3,
+      center: [0, 1.0, 0],
+      orientation: 'xz',
+    });
+    const initVel = new Float32Array(grid.vertexCount * 3);
+    for (let i = 0; i < grid.vertexCount; i++) initVel[i * 3 + 1] = 5.5;
+    const cloth = world.addCloth({
+      positions: grid.positions,
+      triangles: grid.triangles,
+      material: { ...ClothPresets.silk, dampingRate: 0.0 },
+    });
+    cloth.reset(grid.positions, initVel);
+
+    // Step 30 substeps (1/6 s): exact ballistic vy(t) = 5.5 - 9.81/6 = 3.865 m/s
+    let maxVy = 0;
+    for (let s = 0; s < 30; s++) {
+      world.step(1);
+      const vel = await cloth.readVelocities();
+      let meanVy = 0;
+      for (let i = 0; i < grid.vertexCount; i++) meanVy += vel[i * 3 + 1]!;
+      meanVy /= grid.vertexCount;
+      maxVy = Math.max(maxVy, meanVy);
+    }
+    const finalVel = await cloth.readVelocities();
+    let finalMeanVy = 0;
+    for (let i = 0; i < grid.vertexCount; i++) finalMeanVy += finalVel[i * 3 + 1]!;
+    finalMeanVy /= grid.vertexCount;
+
+    // Must never inject upward energy above initial 5.5 m/s, and must decelerate close to 3.865 m/s
+    expect(maxVy).toBeLessThan(5.55);
+    expect(finalMeanVy).toBeGreaterThan(3.4);
+    expect(finalMeanVy).toBeLessThan(4.2);
+    world.dispose();
+  });
 });
