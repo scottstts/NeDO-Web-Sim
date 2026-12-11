@@ -2556,4 +2556,124 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.maxDiffSmall).toBeLessThan(1e-4);
     expect(res.maxDiffLarge).toBeLessThan(1e-4);
   });
+
+  test('moving pinned cloth carries adjacent free cloth under DAT with WebGPU/CPU-ref parity and zero piercing', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+
+      async function runPinSweep(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: 1 / 180,
+          solverIterations: 5,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          contact: {
+            dat: true,
+            selfContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius: 0.014,
+            bodyContactRadius: 0.004,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        const freeGrid = createClothGrid({
+          width: 0.20,
+          height: 0.20,
+          segmentsX: 4,
+          segmentsY: 4,
+          center: [0.007, 0.004, 0.009],
+          orientation: 'xz',
+        });
+        const freeCloth = world.addCloth({
+          positions: freeGrid.positions,
+          triangles: freeGrid.triangles,
+          material: ClothPresets.silk,
+          solverGroup: 0,
+        });
+
+        const pinGrid = createClothGrid({
+          width: 0.36,
+          height: 0.36,
+          segmentsX: 2,
+          segmentsY: 2,
+          center: [0, 0.0, 0],
+          orientation: 'xz',
+        });
+        const allPinIndices = Array.from({ length: pinGrid.positions.length / 3 }, (_, i) => i);
+        const pinCloth = world.addCloth({
+          positions: pinGrid.positions,
+          triangles: pinGrid.triangles,
+          pinnedVertices: allPinIndices,
+          material: ClothPresets.denim,
+          solverGroup: 1,
+        });
+
+        const targets = new Float32Array(pinGrid.positions);
+        let pinY = 0.0;
+        let step1FreePos: number[] = [];
+        for (let s = 0; s < 6; s++) {
+          pinY += 0.012; // 2.16 m/s (> 2x budgetRadius = 5.95 mm)
+          for (let i = 0; i < allPinIndices.length; i++) targets[i * 3 + 1] = pinY;
+          pinCloth.setPinTargets(allPinIndices, targets);
+          world.step(1);
+          if (s === 0) step1FreePos = Array.from(await freeCloth.readPositions());
+        }
+
+        const freePos = Array.from(await freeCloth.readPositions());
+        const pinPos = Array.from(await pinCloth.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+
+        let maxPinErr = 0;
+        for (let i = 0; i < allPinIndices.length; i++) {
+          maxPinErr = Math.max(maxPinErr, Math.abs(pinPos[i * 3 + 1] - pinY));
+        }
+        let minFreeY = Infinity;
+        for (let i = 0; i < freePos.length / 3; i++) {
+          if (freePos[i * 3 + 1] < minFreeY) minFreeY = freePos[i * 3 + 1];
+        }
+        return { step1FreePos, freePos, pinPos, pinY, maxPinErr, minFreeY, nan: diag.nanDetected };
+      }
+
+      const gpu = await runPinSweep('webgpu');
+      const cpu = await runPinSweep('cpu-ref');
+      let step1Diff = 0;
+      let maxDiff = 0;
+      for (let i = 0; i < gpu.freePos.length; i++) {
+        step1Diff = Math.max(step1Diff, Math.abs(gpu.step1FreePos[i] - cpu.step1FreePos[i]));
+        maxDiff = Math.max(maxDiff, Math.abs(gpu.freePos[i] - cpu.freePos[i]));
+      }
+      return {
+        gpuErrors,
+        pinY: gpu.pinY,
+        gpuMaxPinErr: gpu.maxPinErr,
+        cpuMaxPinErr: cpu.maxPinErr,
+        gpuMinFreeY: gpu.minFreeY,
+        cpuMinFreeY: cpu.minFreeY,
+        gpuNan: gpu.nan,
+        cpuNan: cpu.nan,
+        step1Diff,
+        maxDiff,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.gpuNan).toBe(false);
+    expect(res.cpuNan).toBe(false);
+    expect(res.gpuMaxPinErr).toBeLessThan(1e-5);
+    expect(res.cpuMaxPinErr).toBeLessThan(1e-5);
+    expect(res.gpuMinFreeY).toBeGreaterThan(res.pinY);
+    expect(res.cpuMinFreeY).toBeGreaterThan(res.pinY);
+    expect(Math.abs(res.gpuMinFreeY - res.cpuMinFreeY)).toBeLessThan(2e-4);
+    expect(res.step1Diff).toBeLessThan(1e-4);
+    expect(res.maxDiff).toBeLessThan(5e-3);
+  });
 });

@@ -34,6 +34,7 @@ import datInitWgsl from './shaders/datInit.wgsl?raw';
 import datTruncateTetWgsl from './shaders/datTruncateTet.wgsl?raw';
 import datTruncateVtWgsl from './shaders/datTruncateVt.wgsl?raw';
 import datTruncateEeWgsl from './shaders/datTruncateEe.wgsl?raw';
+import datPinSweepWgsl from './shaders/datPinSweep.wgsl?raw';
 import datCommitWgsl from './shaders/datCommit.wgsl?raw';
 import indirectCtrlWgsl from './shaders/indirectCtrl.wgsl?raw';
 import condUtilsWgsl from './shaders/condUtils.wgsl?raw';
@@ -151,6 +152,7 @@ export interface SelfContactPipelines {
   bglHashBuild: GPUBindGroupLayout;
   bglIndirectCtrl: GPUBindGroupLayout;
   bglCondUtils: GPUBindGroupLayout;
+  bglDatPinSweep: GPUBindGroupLayout;
   pScanSingle2048: GPUComputePipeline;
   pScanBlocks: GPUComputePipeline;
   pScanBlockSums: GPUComputePipeline;
@@ -164,6 +166,9 @@ export interface SelfContactPipelines {
   pContactEe: GPUComputePipeline;
   pDatVt: GPUComputePipeline;
   pDatEe: GPUComputePipeline;
+  pDatPinSweepVt: GPUComputePipeline;
+  pDatPinSweepEe: GPUComputePipeline;
+  pDatPinSweepApply: GPUComputePipeline;
   pIndirectRefresh: GPUComputePipeline;
   pIndirectFinalizePairs: GPUComputePipeline;
   pCondZeroU32: GPUComputePipeline;
@@ -620,11 +625,15 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
   const utilLayout = mkBgl(device, 'bgl-condUtils', [
     'uniform', 'storage', 'read-only-storage', 'storage',
   ]);
+  const pinSweepLayout = mkBgl(device, 'bgl-datPinSweep', [
+    'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'storage',
+  ]);
   const built: SelfContactPipelines = {
     bglPrefixSum: scanLayout.bgl,
     bglHashBuild: hashLayout.bgl,
     bglIndirectCtrl: indLayout.bgl,
     bglCondUtils: utilLayout.bgl,
+    bglDatPinSweep: pinSweepLayout.bgl,
     pScanSingle2048: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_single_2048', scanLayout.pl),
     pScanBlocks: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_blocks', scanLayout.pl),
     pScanBlockSums: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_block_sums', scanLayout.pl),
@@ -638,6 +647,9 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
     pContactEe: mkSync(device, entry, 'energyContactEe', energyContactEeWgsl, 'cloth_ee_gradient'),
     pDatVt: mkSync(device, entry, 'datTruncateVt', datTruncateVtWgsl, 'dat_vt_truncate'),
     pDatEe: mkSync(device, entry, 'datTruncateEe', datTruncateEeWgsl, 'dat_ee_truncate'),
+    pDatPinSweepVt: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_vt', pinSweepLayout.pl),
+    pDatPinSweepEe: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_ee', pinSweepLayout.pl),
+    pDatPinSweepApply: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_apply', pinSweepLayout.pl),
     pIndirectRefresh: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indLayout.pl),
     pIndirectFinalizePairs: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
     pCondZeroU32: mkSync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
@@ -662,6 +674,9 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
     const utilLayout = mkBgl(device, 'bgl-condUtils', [
       'uniform', 'storage', 'read-only-storage', 'storage',
     ]);
+    const pinSweepLayout = mkBgl(device, 'bgl-datPinSweep', [
+      'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'storage',
+    ]);
     const [
       pScanSingle2048,
       pScanBlocks,
@@ -676,6 +691,9 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pContactEe,
       pDatVt,
       pDatEe,
+      pDatPinSweepVt,
+      pDatPinSweepEe,
+      pDatPinSweepApply,
       pIndirectRefresh,
       pIndirectFinalizePairs,
       pCondZeroU32,
@@ -694,6 +712,9 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       mkAsync(device, entry, 'energyContactEe', energyContactEeWgsl, 'cloth_ee_gradient'),
       mkAsync(device, entry, 'datTruncateVt', datTruncateVtWgsl, 'dat_vt_truncate'),
       mkAsync(device, entry, 'datTruncateEe', datTruncateEeWgsl, 'dat_ee_truncate'),
+      mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_vt', pinSweepLayout.pl),
+      mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_ee', pinSweepLayout.pl),
+      mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_apply', pinSweepLayout.pl),
       mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indLayout.pl),
       mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
       mkAsync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
@@ -704,6 +725,7 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       bglHashBuild: hashLayout.bgl,
       bglIndirectCtrl: indLayout.bgl,
       bglCondUtils: utilLayout.bgl,
+      bglDatPinSweep: pinSweepLayout.bgl,
       pScanSingle2048,
       pScanBlocks,
       pScanBlockSums,
@@ -717,6 +739,9 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pContactEe,
       pDatVt,
       pDatEe,
+      pDatPinSweepVt,
+      pDatPinSweepEe,
+      pDatPinSweepApply,
       pIndirectRefresh,
       pIndirectFinalizePairs,
       pCondZeroU32,

@@ -1791,4 +1791,84 @@ describe('Kinematic stability, bounded deep contact, NaN containment & substep i
     }
     world.dispose();
   });
+
+  it('moving pinned cloth carries adjacent free cloth under DAT without piercing or detaching (cpu-ref)', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 180,
+      solverIterations: 5,
+      gravity: [0, -9.81, 0],
+      contact: {
+        dat: true,
+        selfContact: true,
+        refreshMode: 'dat-exact',
+        queryRadius: 0.014,
+        bodyContactRadius: 0.004,
+      },
+    });
+
+    // Free cloth resting 4 mm above a moving all-pinned collar/paddle sheet
+    const freeGrid = createClothGrid({
+      width: 0.20,
+      height: 0.20,
+      segmentsX: 4,
+      segmentsY: 4,
+      center: [0.007, 0.004, 0.009],
+      orientation: 'xz',
+    });
+    const freeCloth = world.addCloth({
+      positions: freeGrid.positions,
+      triangles: freeGrid.triangles,
+      material: ClothPresets.silk,
+      solverGroup: 0,
+    });
+
+    const pinGrid = createClothGrid({
+      width: 0.36,
+      height: 0.36,
+      segmentsX: 2,
+      segmentsY: 2,
+      center: [0, 0.0, 0],
+      orientation: 'xz',
+    });
+    const allPinIndices = Array.from({ length: pinGrid.positions.length / 3 }, (_, i) => i);
+    const pinCloth = world.addCloth({
+      positions: pinGrid.positions,
+      triangles: pinGrid.triangles,
+      pinnedVertices: allPinIndices,
+      material: ClothPresets.denim,
+      solverGroup: 1,
+    });
+
+    const targets = new Float32Array(pinGrid.positions);
+    let pinY = 0.0;
+    // Sweep upward at 12 mm/substep (2.16 m/s > 2x budgetRadius = 5.95 mm) for 6 substeps!
+    for (let s = 0; s < 6; s++) {
+      pinY += 0.012;
+      for (let i = 0; i < allPinIndices.length; i++) {
+        targets[i * 3 + 1] = pinY;
+      }
+      pinCloth.setPinTargets(allPinIndices, targets);
+      world.step(1);
+    }
+
+    const freePos = await freeCloth.readPositions();
+    const pinPos = await pinCloth.readPositions();
+
+    // 1. Pinned cloth must reach exact pinTarget with zero detachment
+    let maxPinErr = 0;
+    for (let i = 0; i < allPinIndices.length; i++) {
+      maxPinErr = Math.max(maxPinErr, Math.abs(pinPos[i * 3 + 1] - pinY));
+    }
+    expect(maxPinErr).toBeLessThan(1e-5);
+
+    // 2. EVERY free vertex must stay strictly above the moving pinned sheet (zero tunneling/piercing!)
+    let minFreeY = Infinity;
+    for (let i = 0; i < freePos.length / 3; i++) {
+      if (freePos[i * 3 + 1] < minFreeY) minFreeY = freePos[i * 3 + 1];
+    }
+    expect(minFreeY).toBeGreaterThan(pinY);
+
+    world.dispose();
+  });
 });

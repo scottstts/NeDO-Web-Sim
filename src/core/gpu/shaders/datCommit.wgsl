@@ -8,7 +8,7 @@ struct DatCommitParams {
   numVerts: u32,
   budgetRadius: f32,    // 0.5 * gamma * queryRadius
   refreshRadius: f32,   // budgetRadius * (1 - 1e-6)
-  writeHistory: u32,    // 1 during solver iterations, 0 during predict-init DAT
+  writeHistory: u32,    // 1 = solver iter (write history), 0 = predict final sweep, 2 = predict retry sweep (clamp pinned to 0.75 * budgetRadius)
 }
 
 @group(0) @binding(0) var<uniform> params: DatCommitParams;
@@ -40,12 +40,14 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
   let offset = point - refP;
   let hashActive = atomicLoad(&refreshFlag[1]) != 0u;
   let radius = select(0.0, params.budgetRadius, hashActive);
+  let clampPinBudget = (params.writeHistory == 2u);
+  let effRadius = select(radius, radius * 0.75, isPinned);
   let a = dot(direction, direction);
   let b = 2.0 * dot(offset, direction);
-  let c = dot(offset, offset) - radius * radius;
+  let c = dot(offset, offset) - effRadius * effRadius;
 
   var budget = 1.0;
-  if (!isPinned && radius > 0.0 && length(offset + direction) > radius && a > 0.0) {
+  if ((!isPinned || clampPinBudget) && effRadius > 0.0 && length(offset + direction) > effRadius && a > 0.0) {
     let disc = sqrt(max(b * b - 4.0 * a * c, 0.0));
     var root = 0.0;
     if (b >= 0.0) {
@@ -59,7 +61,7 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nextPos = point + direction * budget;
   candPin[i] = vec4<f32>(nextPos, cur.w);
 
-  if (params.writeHistory != 0u) {
+  if (params.writeHistory == 1u) {
     histGrad[i] = vec4<f32>(rawGrad[i].xyz, 0.0);
     histUpd[i] = vec4<f32>(nextPos - point, 0.0);
   }

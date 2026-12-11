@@ -708,6 +708,7 @@ export function datProjectCpu(
   tetGuard?: CpuTetDatGuard | null,
   surfaceColliderProject?: (current: Float32Array, disp: Float32Array) => void,
   rigidDatTruncate?: (current: Float32Array, disp: Float32Array, fractions: Float32Array) => void,
+  pinSweepOptions?: { enable: boolean; clampPinBudget: boolean },
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -728,6 +729,295 @@ export function datProjectCpu(
     surfaceColliderProject(current, disp);
   }
 
+  // Swept moving-pinned-vertex vs free-cloth push (mirrors datPinSweep.wgsl):
+  // Moving pinned vertices are Dirichlet BCs (frac = 1.0) and cannot truncate behind a static separating plane;
+  // carry adjacent free cloth ahead of their swept path so moving collars/cuffs never pierce free cloth layers.
+  if (snapshot && pinSweepOptions?.enable) {
+    // On retry sweeps (clampPinBudget), cap pinned step to 0.75 * budgetRadius so free cloth has
+    // 25% headroom inside budgetRadius for tangential sliding + clearance without being overtaken!
+    const pinMaxStep = pinSweepOptions.clampPinBudget && budgetRadius > 0 ? budgetRadius * 0.75 : 0;
+    const capDisp = (dx: number, dy: number, dz: number, maxLen: number): [number, number, number] => {
+      if (maxLen > 0) {
+        const lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq > maxLen * maxLen) {
+          const s = maxLen / Math.sqrt(lenSq);
+          return [dx * s, dy * s, dz * s];
+        }
+      }
+      return [dx, dy, dz];
+    };
+    const capPinDisp = (dx: number, dy: number, dz: number): [number, number, number] => capDisp(dx, dy, dz, pinMaxStep);
+    const capFreeDisp = (dx: number, dy: number, dz: number): [number, number, number] => capDisp(dx, dy, dz, budgetRadius);
+    // Component-wise posMax - negMax accumulation (bit-for-bit deterministic, zero under-push,
+    // exact L-corner clearance, and pinch-safe cancellation on opposing walls; mirrors atomicMax in WGSL).
+    const pushPos = new Float32Array(N * 3);
+    const pushNeg = new Float32Array(N * 3);
+    let anyPush = false;
+    const accumPush = (vid: number, nx: number, ny: number, nz: number, need: number) => {
+      if (need <= 0 || pinned[vid]) return;
+      const px = nx * need, py = ny * need, pz = nz * need;
+      const o = vid * 3;
+      if (px > pushPos[o]) pushPos[o] = px;
+      if (-px > pushNeg[o]) pushNeg[o] = -px;
+      if (py > pushPos[o + 1]) pushPos[o + 1] = py;
+      if (-py > pushNeg[o + 1]) pushNeg[o + 1] = -py;
+      if (pz > pushPos[o + 2]) pushPos[o + 2] = pz;
+      if (-pz > pushNeg[o + 2]) pushNeg[o + 2] = -pz;
+      anyPush = true;
+    };
+
+    // VT moving-pin sweep
+    for (let pIdx = 0; pIdx < snapshot.vtCount; pIdx++) {
+      const v: number = snapshot.vtPairs[pIdx * 2];
+      const f: number = snapshot.vtPairs[pIdx * 2 + 1];
+      const t0 = surfFaces[f * 4], t1 = surfFaces[f * 4 + 1], t2 = surfFaces[f * 4 + 2];
+      const vPin = pinned[v] !== 0;
+      const p0Pin = pinned[t0] !== 0, p1Pin = pinned[t1] !== 0, p2Pin = pinned[t2] !== 0;
+      if (vPin && p0Pin && p1Pin && p2Pin) continue;
+
+      const dvx = disp[v * 3], dvy = disp[v * 3 + 1], dvz = disp[v * 3 + 2];
+      const dt0x = disp[t0 * 3], dt0y = disp[t0 * 3 + 1], dt0z = disp[t0 * 3 + 2];
+      const dt1x = disp[t1 * 3], dt1y = disp[t1 * 3 + 1], dt1z = disp[t1 * 3 + 2];
+      const dt2x = disp[t2 * 3], dt2y = disp[t2 * 3 + 1], dt2z = disp[t2 * 3 + 2];
+      const dv2 = dvx * dvx + dvy * dvy + dvz * dvz;
+      const dt02 = dt0x * dt0x + dt0y * dt0y + dt0z * dt0z;
+      const dt12 = dt1x * dt1x + dt1y * dt1y + dt1z * dt1z;
+      const dt22 = dt2x * dt2x + dt2y * dt2y + dt2z * dt2z;
+      const anyPinOnV = vPin && dv2 > 0;
+      const anyPinOnT = (p0Pin && dt02 > 0) || (p1Pin && dt12 > 0) || (p2Pin && dt22 > 0);
+      if (!anyPinOnV && !anyPinOnT) continue;
+
+      const pvx = current[v * 3], pvy = current[v * 3 + 1], pvz = current[v * 3 + 2];
+      const p0x = current[t0 * 3], p0y = current[t0 * 3 + 1], p0z = current[t0 * 3 + 2];
+      const p1x = current[t1 * 3], p1y = current[t1 * 3 + 1], p1z = current[t1 * 3 + 2];
+      const p2x = current[t2 * 3], p2y = current[t2 * 3 + 1], p2z = current[t2 * 3 + 2];
+
+      const [evx, evy, evz] = vPin ? capPinDisp(dvx, dvy, dvz) : capFreeDisp(dvx, dvy, dvz);
+      const [et0x, et0y, et0z] = p0Pin ? capPinDisp(dt0x, dt0y, dt0z) : capFreeDisp(dt0x, dt0y, dt0z);
+      const [et1x, et1y, et1z] = p1Pin ? capPinDisp(dt1x, dt1y, dt1z) : capFreeDisp(dt1x, dt1y, dt1z);
+      const [et2x, et2y, et2z] = p2Pin ? capPinDisp(dt2x, dt2y, dt2z) : capFreeDisp(dt2x, dt2y, dt2z);
+
+      // Swept AABB overlap reject so side-neighbor triangles outside the swept path never apply spurious sideways nudges
+      const vLoX = Math.min(pvx, pvx + evx), vHiX = Math.max(pvx, pvx + evx);
+      const vLoY = Math.min(pvy, pvy + evy), vHiY = Math.max(pvy, pvy + evy);
+      const vLoZ = Math.min(pvz, pvz + evz), vHiZ = Math.max(pvz, pvz + evz);
+      const tLoX = Math.min(p0x, p1x, p2x, p0x + et0x, p1x + et1x, p2x + et2x);
+      const tHiX = Math.max(p0x, p1x, p2x, p0x + et0x, p1x + et1x, p2x + et2x);
+      const tLoY = Math.min(p0y, p1y, p2y, p0y + et0y, p1y + et1y, p2y + et2y);
+      const tHiY = Math.max(p0y, p1y, p2y, p0y + et0y, p1y + et1y, p2y + et2y);
+      const tLoZ = Math.min(p0z, p1z, p2z, p0z + et0z, p1z + et1z, p2z + et2z);
+      const tHiZ = Math.max(p0z, p1z, p2z, p0z + et0z, p1z + et1z, p2z + et2z);
+      const aabbSlack = 5e-4;
+      if (vHiX + aabbSlack < tLoX || tHiX + aabbSlack < vLoX ||
+          vHiY + aabbSlack < tLoY || tHiY + aabbSlack < vLoY ||
+          vHiZ + aabbSlack < tLoZ || tHiZ + aabbSlack < vLoZ) {
+        continue;
+      }
+
+      const pairScale = Math.max(
+        1.0,
+        Math.abs(pvx), Math.abs(pvy), Math.abs(pvz),
+        Math.abs(p0x), Math.abs(p0y), Math.abs(p0z),
+        Math.abs(p1x), Math.abs(p1y), Math.abs(p1z),
+        Math.abs(p2x), Math.abs(p2y), Math.abs(p2z),
+      );
+      const eps = separationEps(pairScale);
+
+      const cl = triangleClosestPoint(p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, pvx, pvy, pvz);
+      let best = certifyVtUnoriented(pvx - cl.x, pvy - cl.y, pvz - cl.z, pvx, pvy, pvz, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z);
+      if (!best.valid) best.gap = 0;
+      if (!best.valid || best.gap < 2.0 * eps) {
+        const [fnx, fny, fnz] = featureCross(p1x - p0x, p1y - p0y, p1z - p0z, p2x - p0x, p2y - p0y, p2z - p0z);
+        const axes: [number, number, number][] = [
+          [fnx, fny, fnz],
+          [fny * (p1z - p0z) - fnz * (p1y - p0y), fnz * (p1x - p0x) - fnx * (p1z - p0z), fnx * (p1y - p0y) - fny * (p1x - p0x)],
+          [fny * (p2z - p0z) - fnz * (p2y - p0y), fnz * (p2x - p0x) - fnx * (p2z - p0z), fnx * (p2y - p0y) - fny * (p2x - p0x)],
+          [fny * (p2z - p1z) - fnz * (p2y - p1y), fnz * (p2x - p1x) - fnx * (p2z - p1z), fnx * (p2y - p1y) - fny * (p2x - p1x)],
+        ];
+        for (const [ax, ay, az] of axes) {
+          const cand = certifyVtUnoriented(ax, ay, az, pvx, pvy, pvz, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z);
+          if (cand.valid && cand.gap > best.gap) best = cand;
+        }
+      }
+      if (!best.valid || best.gap <= 0) continue;
+
+      const margin = Math.max(2.0 * eps, Math.min(best.gap * (1.0 - gamma), 2e-4));
+      const nx = best.nx, ny = best.ny, nz = best.nz;
+
+      if (anyPinOnV && (!p0Pin || !p1Pin || !p2Pin)) {
+        if (nx * evx + ny * evy + nz * evz < 0) {
+          const vNextProj = nx * (pvx + evx) + ny * (pvy + evy) + nz * (pvz + evz);
+          if (!p0Pin) accumPush(t0, -nx, -ny, -nz, (nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z)) - (vNextProj - margin));
+          if (!p1Pin) accumPush(t1, -nx, -ny, -nz, (nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z)) - (vNextProj - margin));
+          if (!p2Pin) accumPush(t2, -nx, -ny, -nz, (nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z)) - (vNextProj - margin));
+        }
+      }
+      if (!vPin && anyPinOnT) {
+        let pinMaxProj = -Infinity;
+        let approaching = false;
+        if (p0Pin) {
+          if (nx * et0x + ny * et0y + nz * et0z > 0) approaching = true;
+          pinMaxProj = Math.max(pinMaxProj, nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z));
+        }
+        if (p1Pin) {
+          if (nx * et1x + ny * et1y + nz * et1z > 0) approaching = true;
+          pinMaxProj = Math.max(pinMaxProj, nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z));
+        }
+        if (p2Pin) {
+          if (nx * et2x + ny * et2y + nz * et2z > 0) approaching = true;
+          pinMaxProj = Math.max(pinMaxProj, nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z));
+        }
+        if (approaching) {
+          const vEndProj = nx * (pvx + evx) + ny * (pvy + evy) + nz * (pvz + evz);
+          accumPush(v, nx, ny, nz, (pinMaxProj + margin) - vEndProj);
+        }
+      }
+    }
+
+    // EE moving-pin sweep
+    for (let pIdx = 0; pIdx < snapshot.eeCount; pIdx++) {
+      const e0: number = snapshot.eePairs[pIdx * 2];
+      const e1: number = snapshot.eePairs[pIdx * 2 + 1];
+      const a0 = surfEdges[e0 * 2], a1 = surfEdges[e0 * 2 + 1];
+      const b0 = surfEdges[e1 * 2], b1 = surfEdges[e1 * 2 + 1];
+      const a0Pin = pinned[a0] !== 0, a1Pin = pinned[a1] !== 0;
+      const b0Pin = pinned[b0] !== 0, b1Pin = pinned[b1] !== 0;
+      if (a0Pin && a1Pin && b0Pin && b1Pin) continue;
+
+      const da0x = disp[a0 * 3], da0y = disp[a0 * 3 + 1], da0z = disp[a0 * 3 + 2];
+      const da1x = disp[a1 * 3], da1y = disp[a1 * 3 + 1], da1z = disp[a1 * 3 + 2];
+      const db0x = disp[b0 * 3], db0y = disp[b0 * 3 + 1], db0z = disp[b0 * 3 + 2];
+      const db1x = disp[b1 * 3], db1y = disp[b1 * 3 + 1], db1z = disp[b1 * 3 + 2];
+      const anyPinOnA = (a0Pin && da0x * da0x + da0y * da0y + da0z * da0z > 0) || (a1Pin && da1x * da1x + da1y * da1y + da1z * da1z > 0);
+      const anyPinOnB = (b0Pin && db0x * db0x + db0y * db0y + db0z * db0z > 0) || (b1Pin && db1x * db1x + db1y * db1y + db1z * db1z > 0);
+      if (!anyPinOnA && !anyPinOnB) continue;
+
+      const pa0x = current[a0 * 3], pa0y = current[a0 * 3 + 1], pa0z = current[a0 * 3 + 2];
+      const pa1x = current[a1 * 3], pa1y = current[a1 * 3 + 1], pa1z = current[a1 * 3 + 2];
+      const pb0x = current[b0 * 3], pb0y = current[b0 * 3 + 1], pb0z = current[b0 * 3 + 2];
+      const pb1x = current[b1 * 3], pb1y = current[b1 * 3 + 1], pb1z = current[b1 * 3 + 2];
+
+      const [ea0x, ea0y, ea0z] = a0Pin ? capPinDisp(da0x, da0y, da0z) : capFreeDisp(da0x, da0y, da0z);
+      const [ea1x, ea1y, ea1z] = a1Pin ? capPinDisp(da1x, da1y, da1z) : capFreeDisp(da1x, da1y, da1z);
+      const [eb0x, eb0y, eb0z] = b0Pin ? capPinDisp(db0x, db0y, db0z) : capFreeDisp(db0x, db0y, db0z);
+      const [eb1x, eb1y, eb1z] = b1Pin ? capPinDisp(db1x, db1y, db1z) : capFreeDisp(db1x, db1y, db1z);
+
+      const aLoX = Math.min(pa0x, pa1x, pa0x + ea0x, pa1x + ea1x);
+      const aHiX = Math.max(pa0x, pa1x, pa0x + ea0x, pa1x + ea1x);
+      const aLoY = Math.min(pa0y, pa1y, pa0y + ea0y, pa1y + ea1y);
+      const aHiY = Math.max(pa0y, pa1y, pa0y + ea0y, pa1y + ea1y);
+      const aLoZ = Math.min(pa0z, pa1z, pa0z + ea0z, pa1z + ea1z);
+      const aHiZ = Math.max(pa0z, pa1z, pa0z + ea0z, pa1z + ea1z);
+      const bLoX = Math.min(pb0x, pb1x, pb0x + eb0x, pb1x + eb1x);
+      const bHiX = Math.max(pb0x, pb1x, pb0x + eb0x, pb1x + eb1x);
+      const bLoY = Math.min(pb0y, pb1y, pb0y + eb0y, pb1y + eb1y);
+      const bHiY = Math.max(pb0y, pb1y, pb0y + eb0y, pb1y + eb1y);
+      const bLoZ = Math.min(pb0z, pb1z, pb0z + eb0z, pb1z + eb1z);
+      const bHiZ = Math.max(pb0z, pb1z, pb0z + eb0z, pb1z + eb1z);
+      const aabbSlack = 5e-4;
+      if (aHiX + aabbSlack < bLoX || bHiX + aabbSlack < aLoX ||
+          aHiY + aabbSlack < bLoY || bHiY + aabbSlack < aLoY ||
+          aHiZ + aabbSlack < bLoZ || bHiZ + aabbSlack < aLoZ) {
+        continue;
+      }
+
+      const pairScale = Math.max(
+        1.0,
+        Math.abs(pa0x), Math.abs(pa0y), Math.abs(pa0z),
+        Math.abs(pa1x), Math.abs(pa1y), Math.abs(pa1z),
+        Math.abs(pb0x), Math.abs(pb0y), Math.abs(pb0z),
+        Math.abs(pb1x), Math.abs(pb1y), Math.abs(pb1z),
+      );
+      const eps = separationEps(pairScale);
+
+      const dax = pa1x - pa0x, day = pa1y - pa0y, daz = pa1z - pa0z;
+      const dbx = pb1x - pb0x, dby = pb1y - pb0y, dbz = pb1z - pb0z;
+      const st = closestEdgeEdge(pa0x, pa0y, pa0z, pa1x, pa1y, pa1z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z, SMALL_LEN_EPS * SMALL_LEN_EPS);
+      const a0x = st.sepX, a0y = st.sepY, a0z = st.sepZ;
+      let best = certifyEeUnoriented(a0x, a0y, a0z, pa0x, pa0y, pa0z, pa1x, pa1y, pa1z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z);
+      if (!best.valid) best.gap = 0;
+      if (!best.valid || best.gap < 2.0 * eps) {
+        const da2 = dax * dax + day * day + daz * daz;
+        const db2 = dbx * dbx + dby * dby + dbz * dbz;
+        const crAxis = featureCross(dbx, dby, dbz, dax, day, daz);
+        const c2 = closestOnSegment(pa0x, pa0y, pa0z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z);
+        const c3 = closestOnSegment(pa1x, pa1y, pa1z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z);
+        const c4 = closestOnSegment(pb0x, pb0y, pb0z, pa0x, pa0y, pa0z, pa1x, pa1y, pa1z);
+        const c5 = closestOnSegment(pb1x, pb1y, pb1z, pa0x, pa0y, pa0z, pa1x, pa1y, pa1z);
+        const dotA = da2 > SMALL_LEN_EPS * SMALL_LEN_EPS ? (a0x * dax + a0y * day + a0z * daz) / da2 : 0;
+        const dotB = db2 > SMALL_LEN_EPS * SMALL_LEN_EPS ? (a0x * dbx + a0y * dby + a0z * dbz) / db2 : 0;
+        const axes: [number, number, number][] = [
+          crAxis,
+          [pa0x - c2[0], pa0y - c2[1], pa0z - c2[2]],
+          [pa1x - c3[0], pa1y - c3[1], pa1z - c3[2]],
+          [c4[0] - pb0x, c4[1] - pb0y, c4[2] - pb0z],
+          [c5[0] - pb1x, c5[1] - pb1y, c5[2] - pb1z],
+          da2 > SMALL_LEN_EPS * SMALL_LEN_EPS ? [a0x - dotA * dax, a0y - dotA * day, a0z - dotA * daz] : [0, 0, 0],
+          db2 > SMALL_LEN_EPS * SMALL_LEN_EPS ? [a0x - dotB * dbx, a0y - dotB * dby, a0z - dotB * dbz] : [0, 0, 0],
+        ];
+        for (const [ax, ay, az] of axes) {
+          const cand = certifyEeUnoriented(ax, ay, az, pa0x, pa0y, pa0z, pa1x, pa1y, pa1z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z);
+          if (cand.valid && cand.gap > best.gap) best = cand;
+        }
+      }
+      if (!best.valid || best.gap <= 0) continue;
+
+      const margin = Math.max(2.0 * eps, Math.min(best.gap * (1.0 - gamma), 2e-4));
+      const nx = best.nx, ny = best.ny, nz = best.nz;
+
+      if (anyPinOnA && (!b0Pin || !b1Pin)) {
+        let aMinProj = Infinity;
+        let approaching = false;
+        if (a0Pin) {
+          if (nx * ea0x + ny * ea0y + nz * ea0z < 0) approaching = true;
+          aMinProj = Math.min(aMinProj, nx * (pa0x + ea0x) + ny * (pa0y + ea0y) + nz * (pa0z + ea0z));
+        }
+        if (a1Pin) {
+          if (nx * ea1x + ny * ea1y + nz * ea1z < 0) approaching = true;
+          aMinProj = Math.min(aMinProj, nx * (pa1x + ea1x) + ny * (pa1y + ea1y) + nz * (pa1z + ea1z));
+        }
+        if (approaching) {
+          if (!b0Pin) accumPush(b0, -nx, -ny, -nz, (nx * (pb0x + eb0x) + ny * (pb0y + eb0y) + nz * (pb0z + eb0z)) - (aMinProj - margin));
+          if (!b1Pin) accumPush(b1, -nx, -ny, -nz, (nx * (pb1x + eb1x) + ny * (pb1y + eb1y) + nz * (pb1z + eb1z)) - (aMinProj - margin));
+        }
+      }
+      if (anyPinOnB && (!a0Pin || !a1Pin)) {
+        let bMaxProj = -Infinity;
+        let approaching = false;
+        if (b0Pin) {
+          if (nx * eb0x + ny * eb0y + nz * eb0z > 0) approaching = true;
+          bMaxProj = Math.max(bMaxProj, nx * (pb0x + eb0x) + ny * (pb0y + eb0y) + nz * (pb0z + eb0z));
+        }
+        if (b1Pin) {
+          if (nx * eb1x + ny * eb1y + nz * eb1z > 0) approaching = true;
+          bMaxProj = Math.max(bMaxProj, nx * (pb1x + eb1x) + ny * (pb1y + eb1y) + nz * (pb1z + eb1z));
+        }
+        if (approaching) {
+          if (!a0Pin) accumPush(a0, nx, ny, nz, (bMaxProj + margin) - (nx * (pa0x + ea0x) + ny * (pa0y + ea0y) + nz * (pa0z + ea0z)));
+          if (!a1Pin) accumPush(a1, nx, ny, nz, (bMaxProj + margin) - (nx * (pa1x + ea1x) + ny * (pa1y + ea1y) + nz * (pa1z + ea1z)));
+        }
+      }
+    }
+
+    if (anyPush) {
+      for (let i = 0; i < N; i++) {
+        if (pinned[i]) continue;
+        const o = i * 3;
+        const dx = pushPos[o] - pushNeg[o];
+        const dy = pushPos[o + 1] - pushNeg[o + 1];
+        const dz = pushPos[o + 2] - pushNeg[o + 2];
+        if (dx !== 0 || dy !== 0 || dz !== 0) {
+          disp[o] += dx;
+          disp[o + 1] += dy;
+          disp[o + 2] += dz;
+          proposed[o] = current[o] + disp[o];
+          proposed[o + 1] = current[o + 1] + disp[o + 1];
+          proposed[o + 2] = current[o + 2] + disp[o + 2];
+        }
+      }
+    }
+  }
+
   if (rigidDatTruncate) {
     rigidDatTruncate(current, disp, fractions);
   }
@@ -739,8 +1029,8 @@ export function datProjectCpu(
   if (snapshot) {
     // VT truncation
     for (let pIdx = 0; pIdx < snapshot.vtCount; pIdx++) {
-      const v = snapshot.vtPairs[pIdx * 2];
-      const f = snapshot.vtPairs[pIdx * 2 + 1];
+      const v: number = snapshot.vtPairs[pIdx * 2];
+      const f: number = snapshot.vtPairs[pIdx * 2 + 1];
       const t0 = surfFaces[f * 4], t1 = surfFaces[f * 4 + 1], t2 = surfFaces[f * 4 + 2];
       const dvx = disp[v * 3], dvy = disp[v * 3 + 1], dvz = disp[v * 3 + 2];
       const dt0x = disp[t0 * 3], dt0y = disp[t0 * 3 + 1], dt0z = disp[t0 * 3 + 2];
@@ -816,8 +1106,8 @@ export function datProjectCpu(
 
     // EE truncation
     for (let pIdx = 0; pIdx < snapshot.eeCount; pIdx++) {
-      const e0 = snapshot.eePairs[pIdx * 2];
-      const e1 = snapshot.eePairs[pIdx * 2 + 1];
+      const e0: number = snapshot.eePairs[pIdx * 2];
+      const e1: number = snapshot.eePairs[pIdx * 2 + 1];
       const a0 = surfEdges[e0 * 2], a1 = surfEdges[e0 * 2 + 1];
       const b0 = surfEdges[e1 * 2], b1 = surfEdges[e1 * 2 + 1];
 
@@ -914,19 +1204,21 @@ export function datProjectCpu(
   let needsRefresh = false;
   const refPos = snapshot?.refPos ?? null;
 
+  const clampPinBudget = Boolean(pinSweepOptions?.clampPinBudget);
   for (let i = 0; i < N; i++) {
     const o = i * 3;
     const px = current[o], py = current[o + 1], pz = current[o + 2];
     const frac = pinned[i] ? 1.0 : fractions[i];
     const dx = disp[o] * frac, dy = disp[o + 1] * frac, dz = disp[o + 2] * frac;
     let budget = 1.0;
-    if (refPos && !pinned[i] && budgetRadius > 0) {
+    const effBudgetR = pinned[i] ? budgetRadius * 0.75 : budgetRadius;
+    if (refPos && (!pinned[i] || clampPinBudget) && effBudgetR > 0) {
       const ox = px - refPos[o], oy = py - refPos[o + 1], oz = pz - refPos[o + 2];
       const a = dx * dx + dy * dy + dz * dz;
       const nx = ox + dx, ny = oy + dy, nz = oz + dz;
-      if (Math.hypot(nx, ny, nz) > budgetRadius && a > 0) {
+      if (Math.hypot(nx, ny, nz) > effBudgetR && a > 0) {
         const b = 2.0 * (ox * dx + oy * dy + oz * dz);
-        const c = (ox * ox + oy * oy + oz * oz) - budgetRadius * budgetRadius;
+        const c = (ox * ox + oy * oy + oz * oz) - effBudgetR * effBudgetR;
         const disc = Math.sqrt(Math.max(b * b - 4.0 * a * c, 0));
         const root = b >= 0 ? (-2.0 * c) / Math.max(b + disc, 1e-30) : (-b + disc) / Math.max(2.0 * a, 1e-30);
         budget = Math.max(0, Math.min(1, root));

@@ -284,6 +284,7 @@ interface TopologyResources {
   refPos: GPUBuffer;
   refreshFlag: GPUBuffer;
   surfDatCorr: GPUBuffer | null;
+  pinDatCorr: GPUBuffer | null;
   surfColPairs: GPUBuffer | null;
   surfColIndirect: GPUBuffer | null;
   surfColCap: number;
@@ -322,9 +323,12 @@ interface TopologyResources {
   uDatInitPredict: GPUBuffer;
   uDatInitIter: GPUBuffer;
   uDatPair: GPUBuffer;
+  uDatPinSweepRetry: GPUBuffer;
+  uDatPinSweepFinal: GPUBuffer;
   uDatTet: GPUBuffer;
   uDatCommitIter: GPUBuffer;
   uDatCommitInit: GPUBuffer;
+  uDatCommitRetry: GPUBuffer;
   uIndirectForce: GPUBuffer;
   uIndirectCond: GPUBuffer;
   uUtilHashCells: GPUBuffer;
@@ -361,8 +365,13 @@ interface TopologyResources {
   bgDatTet: GPUBindGroup | null;
   bgDatVt: GPUBindGroup | null;
   bgDatEe: GPUBindGroup | null;
+  bgDatPinSweepVtRetry: GPUBindGroup | null;
+  bgDatPinSweepEeRetry: GPUBindGroup | null;
+  bgDatPinSweepVtFinal: GPUBindGroup | null;
+  bgDatPinSweepEeFinal: GPUBindGroup | null;
   bgDatCommitIter: GPUBindGroup;
   bgDatCommitInit: GPUBindGroup;
+  bgDatCommitRetry: GPUBindGroup;
   bgIndirectForce: GPUBindGroup | null;
   bgIndirectCond: GPUBindGroup | null;
   bgUtilZeroHash: GPUBindGroup | null;
@@ -958,9 +967,12 @@ export class GpuSolverBackend {
     const uDatInitPredict = mkUniform('uDatInitPredict', 32);
     const uDatInitIter = mkUniform('uDatInitIter', 32);
     const uDatPair = mkUniform('uDatPair', 16);
+    const uDatPinSweepRetry = mkUniform('uDatPinSweepRetry', 32);
+    const uDatPinSweepFinal = mkUniform('uDatPinSweepFinal', 32);
     const uDatTet = mkUniform('uDatTet', 16);
     const uDatCommitIter = mkUniform('uDatCommitIter', 16);
     const uDatCommitInit = mkUniform('uDatCommitInit', 16);
+    const uDatCommitRetry = mkUniform('uDatCommitRetry', 16);
     const uIndirectForce = mkUniform('uIndirectForce', 48);
     const uIndirectCond = mkUniform('uIndirectCond', 48);
     const uUtilHashCells = mkUniform('uUtilHashCells', 16);
@@ -1035,6 +1047,7 @@ export class GpuSolverBackend {
     const bgDatInitIter = bg(c.pDatInit, [uDatInitIter, candPin, proposed, analyticColliders, dispBuf, fractionsU32, bodyCull]);
     const bgDatCommitIter = bg(c.pDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
     const bgDatCommitInit = bg(c.pDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+    const bgDatCommitRetry = bg(c.pDatCommit, [uDatCommitRetry, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
 
     const bgExport = bgL(c.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
     const bgExportForce = bgL(c.bglExport, [uExportForce, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
@@ -1071,21 +1084,23 @@ export class GpuSolverBackend {
       edgeCenters, edgeOrder, edgeHashMeta,
       hashCounts, hashOffsets, hashBlockSums,
       vtPairs, eePairs, counters, indirectArgs,
-      dispBuf, fractionsU32, refPos, refreshFlag, surfDatCorr: null,
+      dispBuf, fractionsU32, refPos, refreshFlag, surfDatCorr: null, pinDatCorr: null,
       surfColPairs: null, surfColIndirect: null, surfColCap,
       analyticColliders, analyticCapacity, springsBuf, springsCapacity, stitchesBuf, stitchesCapacity,
       uVertexPatch, vertexPatchOps, vertexPatchCapacity,
       packedPos, packedNormU32, diagU32,
       uPredict, uClothStretch, uClothBend, uTet, uVertexBase, uGather, uConstraints, uContactEval,
       uNnReduce, uNnStage, uPropose, uScan, uHashFace, uHashEdge, uQueryVt, uQueryEe,
-      uDatInitPredict, uDatInitIter, uDatPair, uDatTet, uDatCommitIter, uDatCommitInit, uIndirectForce, uIndirectCond,
+      uDatInitPredict, uDatInitIter, uDatPair, uDatPinSweepRetry, uDatPinSweepFinal, uDatTet, uDatCommitIter, uDatCommitInit, uDatCommitRetry, uIndirectForce, uIndirectCond,
       uUtilHashCells, uUtilVerts, uExport, uExportForce, uSurfCull,
       bgPredict, bgClothStretch, bgClothBend, bgTet, bgVertexBase,
       bgGatherFace, bgGatherHinge, bgGatherClothPair, bgGatherTet, bgConstraints,
       bgContactVt: null, bgContactEe: null,
       bgNnReduce, bgNnEncode, bgNnUpdate, bgNnFinish, bgNnProposeCommitNoDat, bgNnProposeDatInit,
       bgHashFace: null, bgHashEdge: null, bgScan: null, bgQueryVt: null, bgQueryEe: null,
-      bgDatInitPredict, bgDatInitIter, bgDatTet, bgDatVt: null, bgDatEe: null, bgDatCommitIter, bgDatCommitInit,
+      bgDatInitPredict, bgDatInitIter, bgDatTet, bgDatVt: null, bgDatEe: null,
+      bgDatPinSweepVtRetry: null, bgDatPinSweepEeRetry: null, bgDatPinSweepVtFinal: null, bgDatPinSweepEeFinal: null,
+      bgDatCommitIter, bgDatCommitInit, bgDatCommitRetry,
       bgIndirectForce: null, bgIndirectCond: null,
       bgUtilZeroHash: null, bgUtilCopyRefPos: null,
       bgExport, bgExportForce, bgVertexPatch, bgReduceBodyAabbs, bgCullBodyBroadphase, bgApplyBroadphaseWake,
@@ -1239,8 +1254,16 @@ export class GpuSolverBackend {
     r.bgScan = bgL(sp.bglPrefixSum, [r.uScan, r.hashCounts, r.hashOffsets, r.hashBlockSums]);
     r.bgQueryVt = bg(sp.pQueryVt, [r.uQueryVt, r.candPin, r.surfFaces, r.hashOffsets, r.faceOrder, r.vtFilterRowPtr, r.vtFilterColIdx, r.vtPairs, r.counters]);
     r.bgQueryEe = bg(sp.pQueryEe, [r.uQueryEe, r.candPin, r.surfEdges, r.hashOffsets, r.edgeOrder, r.eeFilterRowPtr, r.eeFilterColIdx, r.eePairs, r.counters]);
+    if (!r.pinDatCorr) {
+      r.pinDatCorr = createStorageBuffer(dev, 'pinDatCorr', Math.max(1, r.numVerts) * 6 * 4);
+      r.allBuffers.push(r.pinDatCorr);
+    }
     r.bgDatVt = bg(sp.pDatVt, [r.uDatPair, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.fractionsU32]);
     r.bgDatEe = bg(sp.pDatEe, [r.uDatPair, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.fractionsU32]);
+    r.bgDatPinSweepVtRetry = bgL(sp.bglDatPinSweep, [r.uDatPinSweepRetry, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.pinDatCorr, r.proposed]);
+    r.bgDatPinSweepEeRetry = bgL(sp.bglDatPinSweep, [r.uDatPinSweepRetry, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
+    r.bgDatPinSweepVtFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.pinDatCorr, r.proposed]);
+    r.bgDatPinSweepEeFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
     r.bgIndirectForce = bgL(sp.bglIndirectCtrl, [r.uIndirectForce, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta]);
     r.bgIndirectCond = bgL(sp.bglIndirectCtrl, [r.uIndirectCond, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta]);
     r.bgUtilZeroHash = bgL(sp.bglCondUtils, [r.uUtilHashCells, r.hashCounts, r.candPin, r.refPos]);
@@ -1752,6 +1775,17 @@ export class GpuSolverBackend {
         r.bgContactEe = bg(sp.pContactEe, [r.uContactEval, r.candPin, r.posMass, r.vertProps, r.surfEdges, r.eePairs, r.counters, r.gradBuf]);
         r.bgDatVt = bg(sp.pDatVt, [r.uDatPair, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.fractionsU32]);
         r.bgDatEe = bg(sp.pDatEe, [r.uDatPair, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.fractionsU32]);
+        if (r.pinDatCorr) {
+          const bgL = (layout: GPUBindGroupLayout, entries: GPUBuffer[]) =>
+            this.device.createBindGroup({
+              layout,
+              entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
+            });
+          r.bgDatPinSweepVtRetry = bgL(sp.bglDatPinSweep, [r.uDatPinSweepRetry, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.pinDatCorr, r.proposed]);
+          r.bgDatPinSweepEeRetry = bgL(sp.bglDatPinSweep, [r.uDatPinSweepRetry, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
+          r.bgDatPinSweepVtFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.pinDatCorr, r.proposed]);
+          r.bgDatPinSweepEeFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
+        }
       }
       this.hasInitialSnapshot = false;
       this.stepUniformsSynced = false;
@@ -1973,7 +2007,7 @@ export class GpuSolverBackend {
       f[0] = cfg.datGamma; u[1] = r.vtCap; u[2] = r.eeCap; u[3] = 0;
       this.stageCopy(encoder, r.uDatPair, 0, u, 16);
 
-      // uDatCommitIter & uDatCommitInit (16 B)
+      // uDatCommitIter, uDatCommitInit & uDatCommitRetry (16 B) + uDatPinSweepRetry/Final (32 B)
       const hasSelf = cfg.selfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0);
       const useExactBudget = hasSelf && cfg.refreshMode === 'dat-exact';
       const budgetR = useExactBudget ? 0.5 * cfg.datGamma * cfg.queryRadius : 0.0;
@@ -1982,6 +2016,14 @@ export class GpuSolverBackend {
       this.stageCopy(encoder, r.uDatCommitIter, 0, u, 16);
       u[3] = 0;
       this.stageCopy(encoder, r.uDatCommitInit, 0, u, 16);
+      u[3] = 2;
+      this.stageCopy(encoder, r.uDatCommitRetry, 0, u, 16);
+
+      f[0] = cfg.datGamma; u[1] = r.vtCap; u[2] = r.eeCap; u[3] = r.numVerts;
+      f[4] = budgetR * 0.75; f[5] = budgetR; u[6] = 0; u[7] = 0;
+      this.stageCopy(encoder, r.uDatPinSweepRetry, 0, u, 32);
+      f[4] = 0.0;
+      this.stageCopy(encoder, r.uDatPinSweepFinal, 0, u, 32);
 
       // uIndirectForce & uIndirectCond (48 B)
       u[0] = r.numVerts; u[1] = r.numSurfFaces; u[2] = r.numSurfEdges;
@@ -2167,6 +2209,7 @@ export class GpuSolverBackend {
     tetInversionGuard = false,
     analyticSurface = false,
     isPredict = false,
+    pinSweepMode: 'none' | 'retry' | 'final' = 'none',
   ): void {
     const r = this.res!;
     const c = this.core;
@@ -2232,6 +2275,25 @@ export class GpuSolverBackend {
 
     if (useSelfContact && (r.numSurfFaces > 0 || r.numSurfEdges > 0)) {
       const sp = this.ensureSelfContactBound(r);
+      if (pinSweepMode !== 'none') {
+        const bgVt = pinSweepMode === 'retry' ? r.bgDatPinSweepVtRetry! : r.bgDatPinSweepVtFinal!;
+        const bgEe = pinSweepMode === 'retry' ? r.bgDatPinSweepEeRetry! : r.bgDatPinSweepEeFinal!;
+        pass.setPipeline(sp.pDatPinSweepVt);
+        pass.setBindGroup(0, bgVt);
+        pass.dispatchWorkgroupsIndirect(r.indirectArgs, conditionalOnPrevRefresh ? 24 * 4 : 0);
+
+        pass.setPipeline(sp.pDatPinSweepEe);
+        pass.setBindGroup(0, bgEe);
+        pass.dispatchWorkgroupsIndirect(r.indirectArgs, conditionalOnPrevRefresh ? 27 * 4 : 3 * 4);
+
+        pass.setPipeline(sp.pDatPinSweepApply);
+        pass.setBindGroup(0, bgVt);
+        if (conditionalOnPrevRefresh) {
+          pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
+        } else {
+          pass.dispatchWorkgroups(vertWg);
+        }
+      }
       pass.setPipeline(sp.pDatVt);
       pass.setBindGroup(0, r.bgDatVt!);
       pass.dispatchWorkgroupsIndirect(r.indirectArgs, conditionalOnPrevRefresh ? 24 * 4 : 0);
@@ -2242,7 +2304,7 @@ export class GpuSolverBackend {
     }
 
     pass.setPipeline(c.pDatCommit);
-    pass.setBindGroup(0, writeHistory ? r.bgDatCommitIter : r.bgDatCommitInit);
+    pass.setBindGroup(0, writeHistory ? r.bgDatCommitIter : (pinSweepMode === 'retry' ? r.bgDatCommitRetry : r.bgDatCommitInit));
     if (conditionalOnPrevRefresh) {
       pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
     } else {
@@ -2409,7 +2471,8 @@ export class GpuSolverBackend {
       if (cfg.dat) {
         const predictSweeps = (doSelf && exactRefresh) ? 3 : 1;
         for (let sw = 0; sw < predictSweeps; sw++) {
-          this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface, sw === 0);
+          const pinSweepMode = doSelf ? (sw < predictSweeps - 1 ? 'retry' : 'final') : 'none';
+          this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface, sw === 0, pinSweepMode);
         }
         if (doSelf && !exactRefresh) {
           // Refresh spatial-hash snapshot once per substep AFTER predict + swept collider push,

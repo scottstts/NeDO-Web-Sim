@@ -1363,6 +1363,7 @@ export function stepCpuReference(
         tetGuard,
         sw === 0 ? surfaceColliderProjectPredict : surfaceColliderProjectIter,
         rigidDatTruncate,
+        { enable: hasSurface, clampPinBudget: sw < predictSweeps - 1 },
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);
