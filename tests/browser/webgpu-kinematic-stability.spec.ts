@@ -2407,4 +2407,153 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.cpuTrappedB).toBe(0);
     expect(res.maxDiff).toBeLessThan(2e-3);
   });
+
+  test('2-tier adaptive AABB spatial hash matches CPU reference across fine/coarse/mega-scale meshes with zero duplicates', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+
+      async function runMixedScale(backend: 'webgpu' | 'cpu-ref', fineSegs: number) {
+        const world = await createWorld({
+          backend,
+          fixedDt: 1 / 120,
+          solverIterations: 4,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          contact: {
+            dat: true,
+            selfContact: true,
+            queryRadius: 0.012,
+            bodyContactRadius: 0.004,
+            refreshMode: 'dat-exact',
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        // Tier 0 (Fine): dense cloth starting inside queryRadius of Tier 1
+        const fineGrid = createClothGrid({
+          width: 0.24,
+          height: 0.24,
+          segmentsX: fineSegs,
+          segmentsY: fineSegs,
+          center: [0.013, 0.029, 0.017],
+          orientation: 'xz',
+        });
+        const fine = world.addCloth({
+          positions: fineGrid.positions,
+          triangles: fineGrid.triangles,
+          material: ClothPresets.cotton,
+          solverGroup: 0,
+        });
+
+        // Tier 1 (Coarse): 12 cm edge-length cloth inside queryRadius of Tier 2 (pinned at corners)
+        const coarseGrid = createClothGrid({
+          width: 0.48,
+          height: 0.48,
+          segmentsX: 4,
+          segmentsY: 4,
+          center: [0, 0.019, 0],
+          orientation: 'xz',
+        });
+        const coarsePins = [0, 4, 20, 24];
+        const coarse = world.addCloth({
+          positions: coarseGrid.positions,
+          triangles: coarseGrid.triangles,
+          pinnedVertices: coarsePins,
+          material: ClothPresets.denim,
+          solverGroup: 1,
+        });
+
+        // Tier 2 (Mega-outlier -> ovBucket): 4.0 m giant triangle sheet below coarse cloth (pinned)
+        const megaGrid = createClothGrid({
+          width: 4.0,
+          height: 4.0,
+          segmentsX: 1,
+          segmentsY: 1,
+          center: [0.17, 0.008, 0.03],
+          orientation: 'xz',
+        });
+        world.addCloth({
+          positions: megaGrid.positions,
+          triangles: megaGrid.triangles,
+          pinnedVertices: [0, 1, 2, 3],
+          material: ClothPresets.denim,
+          solverGroup: 2,
+        });
+
+        world.step(4);
+        const posFine = Array.from(await fine.readPositions());
+        const posCoarse = Array.from(await coarse.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+
+        // Check that fine cloth stays above coarse/mega sheets (zero pass-through)
+        let minFineY = Infinity;
+        for (let i = 0; i < posFine.length / 3; i++) {
+          if (posFine[i * 3 + 1] < minFineY) minFineY = posFine[i * 3 + 1];
+        }
+        return {
+          posFine,
+          posCoarse,
+          minFineY,
+          vt: diag.activeVtPairs,
+          ee: diag.activeEePairs,
+          vtOv: diag.vtOverflow,
+          eeOv: diag.eeOverflow,
+          nan: diag.nanDetected,
+        };
+      }
+
+      // Small-tier (<= 2,048 prims: 16x16x6 fine + 8x8x4 coarse + ovBucket)
+      const gpuSmall = await runMixedScale('webgpu', 12);
+      const cpuSmall = await runMixedScale('cpu-ref', 12);
+      let maxDiffSmall = 0;
+      for (let i = 0; i < gpuSmall.posFine.length; i++) {
+        maxDiffSmall = Math.max(maxDiffSmall, Math.abs(gpuSmall.posFine[i] - cpuSmall.posFine[i]));
+      }
+      for (let i = 0; i < gpuSmall.posCoarse.length; i++) {
+        maxDiffSmall = Math.max(maxDiffSmall, Math.abs(gpuSmall.posCoarse[i] - cpuSmall.posCoarse[i]));
+      }
+
+      // Large-tier (> 2,048 prims: 32x32x29 fine + 16x16x8 coarse + ovBucket; 28x28 = 2,408 edges)
+      const gpuLarge = await runMixedScale('webgpu', 28);
+      const cpuLarge = await runMixedScale('cpu-ref', 28);
+      let maxDiffLarge = 0;
+      for (let i = 0; i < gpuLarge.posFine.length; i++) {
+        maxDiffLarge = Math.max(maxDiffLarge, Math.abs(gpuLarge.posFine[i] - cpuLarge.posFine[i]));
+      }
+      for (let i = 0; i < gpuLarge.posCoarse.length; i++) {
+        maxDiffLarge = Math.max(maxDiffLarge, Math.abs(gpuLarge.posCoarse[i] - cpuLarge.posCoarse[i]));
+      }
+
+      return {
+        gpuErrors,
+        maxDiffSmall,
+        maxDiffLarge,
+        gpuSmallVt: gpuSmall.vt,
+        gpuSmallEe: gpuSmall.ee,
+        gpuLargeVt: gpuLarge.vt,
+        gpuLargeEe: gpuLarge.ee,
+        ov: gpuSmall.vtOv + gpuSmall.eeOv + gpuLarge.vtOv + gpuLarge.eeOv,
+        nan: gpuSmall.nan || gpuLarge.nan,
+        minFineY: Math.min(gpuSmall.minFineY, gpuLarge.minFineY),
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nan).toBe(false);
+    expect(res.ov).toBe(0);
+    expect(res.gpuSmallVt).toBeGreaterThan(20);
+    expect(res.gpuSmallEe).toBeGreaterThan(20);
+    expect(res.gpuLargeVt).toBeGreaterThan(100);
+    expect(res.gpuLargeEe).toBeGreaterThan(100);
+    expect(res.minFineY).toBeGreaterThan(0.008);
+    expect(res.maxDiffSmall).toBeLessThan(1e-4);
+    expect(res.maxDiffLarge).toBeLessThan(1e-4);
+  });
 });

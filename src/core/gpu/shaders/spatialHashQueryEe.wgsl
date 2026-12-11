@@ -1,9 +1,10 @@
-// 27-cell adaptive spatial hash + oversized-bucket Edge-Edge (EE) broadphase & narrowphase query.
+// Adaptive 2-Tier AABB-rasterized multi-cell + oversized-bucket Edge-Edge (EE) broadphase & narrowphase query.
 // Supports per-body `selfContact` opt-out (bit 30 of candPin.w) while keeping inter-body contact active.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
-fn scale_safe_ext_cap(queryRadius: f32) -> f32 {
-  return max(queryRadius * 8.0, 0.12);
+fn is_2x2x2(cLo: vec3<i32>, cHi: vec3<i32>) -> bool {
+  let d = cHi - cLo;
+  return d.x >= 0 && d.y >= 0 && d.z >= 0 && d.x <= 1 && d.y <= 1 && d.z <= 1;
 }
 
 fn filters_match(fA: u32, fB: u32) -> bool {
@@ -29,7 +30,7 @@ struct QueryEeParams {
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> surfEdges: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> hashOffsets: array<u32>;
-@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(e)), [2*s+1]=vec4(hi, 0)
+@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(e)), [2*s+1]=vec4(hi, bitcast(bFilter))
 @group(0) @binding(5) var<storage, read> filterRowPtr: array<u32>;
 @group(0) @binding(6) var<storage, read> filterColIdx: array<u32>;
 @group(0) @binding(7) var<storage, read_write> eePairs: array<vec2<u32>>;
@@ -142,32 +143,31 @@ fn test_ee_pair(
 
 @compute @workgroup_size(64)
 fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let tid = gid.x;
+  let e0 = gid.x;
+  if (e0 >= params.numEdges) { return; }
+
   let oBase = params.offsetsBase;
-  let activeEdges = hashOffsets[oBase + params.hashCells];
-  if (tid >= activeEdges) { return; }
+  let fineCell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
+  if (!(fineCell > 0.0)) { return; }
+  let coarseCell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 2u]);
 
-  let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
-  if (!(cell > 0.0)) { return; }
-
-  let self0 = hashOrder[tid * 2u];
-  let self1 = hashOrder[tid * 2u + 1u];
-  let e0 = bitcast<u32>(self0.w);
-  let e0Filter = bitcast<u32>(self1.w);
-  let lo0 = self0.xyz;
-  let hi0 = self1.xyz;
   let ea = surfEdges[e0];
   let pVec = candPin[ea.x];
+  let flags0 = bitcast<u32>(pVec.w);
+  if ((flags0 & 0x20000000u) != 0u) { return; }
+  let e0Body = (flags0 >> 16u) & 0x0fffu;
+  let bodyMetaBase = (params.hashCells + 3u) * 2u;
+  if (hashOffsets[bodyMetaBase + e0Body * 2u + 1u] == 0u) { return; }
+  let e0Filter = hashOffsets[bodyMetaBase + e0Body * 2u + 0u];
+
   let p = pVec.xyz;
   let q = candPin[ea.y].xyz;
   if (!is_finite_vec3(p) || !is_finite_vec3(q)) { return; }
-  let flags0 = bitcast<u32>(pVec.w);
-  if ((flags0 & 0x20000000u) != 0u) { return; }
   let allowSelf = (flags0 & 0x40000000u) != 0u;
   let e0Inactive = (flags0 & 0x8000u) != 0u;
-  let e0Body = (flags0 >> 16u) & 0x0fffu;
-  let ext0 = max(hi0.x - lo0.x, max(hi0.y - lo0.y, hi0.z - lo0.z));
 
+  let lo0 = min(p, q);
+  let hi0 = max(p, q);
   let filtLo = filterRowPtr[e0];
   let filtHi = filterRowPtr[e0 + 1u];
 
@@ -177,72 +177,102 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lo0Exp = lo0 - vec3<f32>(rAabb);
   let hi0Exp = hi0 + vec3<f32>(rAabb);
 
+  let invFine = 1.0 / fineCell;
+  let cLoF = vec3<i32>(floor(lo0 * invFine));
+  let cHiF = vec3<i32>(floor(hi0 * invFine));
+
+  // Classify e0 identically to spatialHashBuild: 0 = Fine, 1 = Coarse, 2 = Oversized
+  var tier = 2u;
+  if (is_2x2x2(cLoF, cHiF)) {
+    tier = 0u;
+  } else if (coarseCell > 0.0) {
+    let invCoarse = 1.0 / coarseCell;
+    let cLoC = vec3<i32>(floor(lo0 * invCoarse));
+    let cHiC = vec3<i32>(floor(hi0 * invCoarse));
+    if (is_2x2x2(cLoC, cHiC)) {
+      tier = 1u;
+    }
+  }
+
   let ovBucket = params.hashCells - 1u;
   let ovStart = hashOffsets[oBase + ovBucket];
   let ovEnd = hashOffsets[oBase + ovBucket + 1u];
 
-  let extCap = scale_safe_ext_cap(r);
-  if (ext0 <= extCap) {
-    let mid = 0.5 * (lo0 + hi0);
-    let invCell = 1.0 / cell;
-    let cx = i32(floor(mid.x * invCell));
-    let cy = i32(floor(mid.y * invCell));
-    let cz = i32(floor(mid.z * invCell));
-
-    // Exact tight cell bounds for regular-grid neighbor centers:
-    // Any regular edge e1 has half-extent <= 0.5 * maxExt <= 0.5 * (cell - r), so its hashed center
-    // must lie within [lo0Exp - halfMaxExt, hi0Exp + halfMaxExt]. For short edges inside mixed-scale
-    // meshes, this typically visits 8..12 cells instead of all 27 with zero false negatives.
-    let halfMaxExt = max(0.0, 0.5 * (cell - r)) + 1e-6;
-    let minCx = max(cx - 1, i32(floor((lo0Exp.x - halfMaxExt) * invCell)));
-    let maxCx = min(cx + 1, i32(floor((hi0Exp.x + halfMaxExt) * invCell)));
-    let minCy = max(cy - 1, i32(floor((lo0Exp.y - halfMaxExt) * invCell)));
-    let maxCy = min(cy + 1, i32(floor((hi0Exp.y + halfMaxExt) * invCell)));
-    let minCz = max(cz - 1, i32(floor((lo0Exp.z - halfMaxExt) * invCell)));
-    let maxCz = min(cz + 1, i32(floor((hi0Exp.z + halfMaxExt) * invCell)));
-
+  // Tier 0 queries Tier 0 (e1 > e0)
+  if (tier == 0u) {
+    let qLo = vec3<i32>(floor(lo0Exp * invFine));
+    let qHi = vec3<i32>(floor(hi0Exp * invFine));
     let modZu = u32(params.modZ);
-    var kz = mod_pos(minCz, params.modZ);
-    let nZ = u32(max(0, maxCz - minCz + 1));
+    var kz = mod_pos(qLo.z, params.modZ);
+    let nZ = u32(max(0, qHi.z - qLo.z + 1));
     for (var dz = 0u; dz < nZ; dz = dz + 1u) {
+      let gz = qLo.z + i32(dz);
       let kzOff = kz << params.shiftZ;
-      for (var gy = minCy; gy <= maxCy; gy = gy + 1) {
+      for (var gy = qLo.y; gy <= qHi.y; gy = gy + 1) {
         let rowBase = kzOff | ((u32(gy) & params.maskXY) << params.shiftY);
-        for (var gx = minCx; gx <= maxCx; gx = gx + 1) {
+        for (var gx = qLo.x; gx <= qHi.x; gx = gx + 1) {
           let key = rowBase | (u32(gx) & params.maskXY);
+          let start = hashOffsets[oBase + key];
           let end = hashOffsets[oBase + key + 1u];
-          if (end <= tid + 1u) { continue; }
-          let start = max(hashOffsets[oBase + key], tid + 1u);
           for (var row = start; row < end; row = row + 1u) {
             let w0 = hashOrder[row * 2u];
+            let e1 = bitcast<u32>(w0.w);
+            if (e1 <= e0 || w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
             let w1 = hashOrder[row * 2u + 1u];
-            if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
-                  w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
-                  w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
-            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
+            if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
+            let fLo = vec3<i32>(floor(w0.xyz * invFine));
+            if (gx != max(qLo.x, fLo.x) || gy != max(qLo.y, fLo.y) || gz != max(qLo.z, fLo.z)) { continue; }
+            test_ee_pair(e0, ea, p, q, e1, rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
           }
         }
       }
       kz = select(kz + 1u, 0u, kz + 1u == modZu);
     }
+  }
 
-    for (var row = ovStart; row < ovEnd; row = row + 1u) {
-      let w0 = hashOrder[row * 2u];
-      let w1 = hashOrder[row * 2u + 1u];
-      if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
-            w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
-            w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
+  // Tier 0 queries ALL Tier 1 edges (asymmetric cross-tier); Tier 1 queries Tier 1 (e1 > e0)
+  if (tier <= 1u && coarseCell > 0.0) {
+    let invCoarse = 1.0 / coarseCell;
+    let qLoC = vec3<i32>(floor(lo0Exp * invCoarse));
+    let qHiC = vec3<i32>(floor(hi0Exp * invCoarse));
+    let isLarge = params.hashCells > 4096u;
+    let coarseBase = select(1536u, 29696u, isLarge);
+    let cMaskXY = select(7u, 15u, isLarge);
+    let cShiftY = select(3u, 4u, isLarge);
+    let cShiftZ = select(6u, 8u, isLarge);
+    let cMaskZ = select(3u, 7u, isLarge);
+    let sameTier = (tier == 1u);
+    for (var gz = qLoC.z; gz <= qHiC.z; gz = gz + 1) {
+      let kzOff = (u32(gz) & cMaskZ) << cShiftZ;
+      for (var gy = qLoC.y; gy <= qHiC.y; gy = gy + 1) {
+        let rowBase = coarseBase + (kzOff | ((u32(gy) & cMaskXY) << cShiftY));
+        for (var gx = qLoC.x; gx <= qHiC.x; gx = gx + 1) {
+          let key = rowBase + (u32(gx) & cMaskXY);
+          let start = hashOffsets[oBase + key];
+          let end = hashOffsets[oBase + key + 1u];
+          for (var row = start; row < end; row = row + 1u) {
+            let w0 = hashOrder[row * 2u];
+            let e1 = bitcast<u32>(w0.w);
+            if ((sameTier && e1 <= e0) || w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
+            let w1 = hashOrder[row * 2u + 1u];
+            if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
+            let fLo = vec3<i32>(floor(w0.xyz * invCoarse));
+            if (gx != max(qLoC.x, fLo.x) || gy != max(qLoC.y, fLo.y) || gz != max(qLoC.z, fLo.z)) { continue; }
+            test_ee_pair(e0, ea, p, q, e1, rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
+          }
+        }
+      }
     }
-  } else {
-    let start = max(ovStart, tid + 1u);
-    for (var row = start; row < ovEnd; row = row + 1u) {
-      let w0 = hashOrder[row * 2u];
-      let w1 = hashOrder[row * 2u + 1u];
-      if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
-            w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
-            w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
-    }
+  }
+
+  // Tier 0 & Tier 1 query ALL Tier 2 (ovBucket); Tier 2 queries Tier 2 (e1 > e0)
+  let sameOv = (tier == 2u);
+  for (var row = ovStart; row < ovEnd; row = row + 1u) {
+    let w0 = hashOrder[row * 2u];
+    let e1 = bitcast<u32>(w0.w);
+    if ((sameOv && e1 <= e0) || w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
+    let w1 = hashOrder[row * 2u + 1u];
+    if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
+    test_ee_pair(e0, ea, p, q, e1, rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
   }
 }

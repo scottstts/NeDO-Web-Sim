@@ -1,4 +1,4 @@
-// 27-cell adaptive spatial hash + oversized-bucket Vertex-Triangle (VT) broadphase & narrowphase query.
+// Adaptive 2-Tier AABB-rasterized multi-cell + oversized-bucket Vertex-Triangle (VT) broadphase & narrowphase query.
 // Supports per-body `selfContact` opt-out (bit 30 of candPin.w) while keeping inter-body contact active.
 // Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
@@ -21,7 +21,7 @@ struct QueryVtParams {
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> surfFaces: array<vec4<u32>>; // w = bodyIdx
 @group(0) @binding(3) var<storage, read> hashOffsets: array<u32>;
-@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(f)), [2*s+1]=vec4(hi, 0)
+@group(0) @binding(4) var<storage, read> hashOrder: array<vec4<f32>>; // [2*s]=vec4(lo, bitcast(f)), [2*s+1]=vec4(hi, bitcast(bFilter))
 @group(0) @binding(5) var<storage, read> filterRowPtr: array<u32>;
 @group(0) @binding(6) var<storage, read> filterColIdx: array<u32>;
 @group(0) @binding(7) var<storage, read_write> vtPairs: array<vec2<u32>>;
@@ -136,22 +136,19 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vInactive = (flags & 0x8000u) != 0u;
   let vBody = (flags >> 16u) & 0x0fffu;
 
-  let bodyMetaBase = (params.hashCells + 2u) * 2u;
+  let bodyMetaBase = (params.hashCells + 3u) * 2u;
   if (hashOffsets[bodyMetaBase + vBody * 2u + 1u] == 0u) { return; }
   let vFilter = hashOffsets[bodyMetaBase + vBody * 2u + 0u];
 
   let p = candPin[v].xyz;
   if (!is_finite_vec3(p)) { return; }
   let oBase = params.offsetsBase;
-  let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
-  if (!(cell > 0.0)) { return; }
+  let fineCell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
+  if (!(fineCell > 0.0)) { return; }
+  let coarseCell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 2u]);
 
   let filtLo = filterRowPtr[v];
   let filtHi = filterRowPtr[v + 1u];
-
-  let cx = i32(floor(p.x / cell));
-  let cy = i32(floor(p.y / cell));
-  let cz = i32(floor(p.z / cell));
 
   let r = params.queryRadius;
   let rSq = r * r;
@@ -159,22 +156,29 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lo0Exp = p - vec3<f32>(rAabb);
   let hi0Exp = p + vec3<f32>(rAabb);
 
+  // Tier 0 (Fine Grid): fineCell >= 2*r guarantees <= 2x2x2 = 8 cells.
+  let invFine = 1.0 / fineCell;
+  let qLo = vec3<i32>(floor(lo0Exp * invFine));
+  let qHi = vec3<i32>(floor(hi0Exp * invFine));
   let modZu = u32(params.modZ);
-  var kz = mod_pos(cz - 1, params.modZ);
-  for (var dz = 0u; dz < 3u; dz = dz + 1u) {
+  var kz = mod_pos(qLo.z, params.modZ);
+  let nZ = u32(max(0, qHi.z - qLo.z + 1));
+  for (var dz = 0u; dz < nZ; dz = dz + 1u) {
+    let gz = qLo.z + i32(dz);
     let kzOff = kz << params.shiftZ;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-      let rowBase = kzOff | ((u32(cy + dy) & params.maskXY) << params.shiftY);
-      for (var dx = -1; dx <= 1; dx = dx + 1) {
-        let key = rowBase | (u32(cx + dx) & params.maskXY);
+    for (var gy = qLo.y; gy <= qHi.y; gy = gy + 1) {
+      let rowBase = kzOff | ((u32(gy) & params.maskXY) << params.shiftY);
+      for (var gx = qLo.x; gx <= qHi.x; gx = gx + 1) {
+        let key = rowBase | (u32(gx) & params.maskXY);
         let start = hashOffsets[oBase + key];
         let end = hashOffsets[oBase + key + 1u];
         for (var row = start; row < end; row = row + 1u) {
           let w0 = hashOrder[row * 2u];
+          if (w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
           let w1 = hashOrder[row * 2u + 1u];
-          if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
-                w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
-                w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+          if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
+          let fLo = vec3<i32>(floor(w0.xyz * invFine));
+          if (gx != max(qLo.x, fLo.x) || gy != max(qLo.y, fLo.y) || gz != max(qLo.z, fLo.z)) { continue; }
           test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w), filtLo, filtHi);
         }
       }
@@ -182,15 +186,48 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
     kz = select(kz + 1u, 0u, kz + 1u == modZu);
   }
 
+  // Tier 1 (Coarse Grid, enabled only on mixed-scale scenes): typically 1-2 coarse cells per vertex.
+  if (coarseCell > 0.0) {
+    let invCoarse = 1.0 / coarseCell;
+    let qLoC = vec3<i32>(floor(lo0Exp * invCoarse));
+    let qHiC = vec3<i32>(floor(hi0Exp * invCoarse));
+    let isLarge = params.hashCells > 4096u;
+    let coarseBase = select(1536u, 29696u, isLarge);
+    let cMaskXY = select(7u, 15u, isLarge);
+    let cShiftY = select(3u, 4u, isLarge);
+    let cShiftZ = select(6u, 8u, isLarge);
+    let cMaskZ = select(3u, 7u, isLarge);
+    for (var gz = qLoC.z; gz <= qHiC.z; gz = gz + 1) {
+      let kzOff = (u32(gz) & cMaskZ) << cShiftZ;
+      for (var gy = qLoC.y; gy <= qHiC.y; gy = gy + 1) {
+        let rowBase = coarseBase + (kzOff | ((u32(gy) & cMaskXY) << cShiftY));
+        for (var gx = qLoC.x; gx <= qHiC.x; gx = gx + 1) {
+          let key = rowBase + (u32(gx) & cMaskXY);
+          let start = hashOffsets[oBase + key];
+          let end = hashOffsets[oBase + key + 1u];
+          for (var row = start; row < end; row = row + 1u) {
+            let w0 = hashOrder[row * 2u];
+            if (w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
+            let w1 = hashOrder[row * 2u + 1u];
+            if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
+            let fLo = vec3<i32>(floor(w0.xyz * invCoarse));
+            if (gx != max(qLoC.x, fLo.x) || gy != max(qLoC.y, fLo.y) || gz != max(qLoC.z, fLo.z)) { continue; }
+            test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w), filtLo, filtHi);
+          }
+        }
+      }
+    }
+  }
+
+  // Tier 2 (Oversized bucket, mathematically bounded <= 32 entries)
   let ovBucket = params.hashCells - 1u;
   let ovStart = hashOffsets[oBase + ovBucket];
   let ovEnd = hashOffsets[oBase + ovBucket + 1u];
   for (var row = ovStart; row < ovEnd; row = row + 1u) {
     let w0 = hashOrder[row * 2u];
+    if (w0.x > hi0Exp.x || w0.y > hi0Exp.y || w0.z > hi0Exp.z) { continue; }
     let w1 = hashOrder[row * 2u + 1u];
-    if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
-          w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
-          w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+    if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
     test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w), filtLo, filtHi);
   }
 }

@@ -612,7 +612,7 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
   if (entry.selfContact) return entry.selfContact;
   const scanLayout = mkBgl(device, 'bgl-prefixSum', ['uniform', 'storage', 'storage', 'storage']);
   const hashLayout = mkBgl(device, 'bgl-hashBuild', [
-    'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+    'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage',
   ]);
   const indLayout = mkBgl(device, 'bgl-indirectCtrl', [
     'uniform', 'storage', 'storage', 'storage', 'storage', 'storage',
@@ -654,7 +654,7 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
   entry.selfContactPromise = (async () => {
     const scanLayout = mkBgl(device, 'bgl-prefixSum', ['uniform', 'storage', 'storage', 'storage']);
     const hashLayout = mkBgl(device, 'bgl-hashBuild', [
-      'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+      'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage',
     ]);
     const indLayout = mkBgl(device, 'bgl-indirectCtrl', [
       'uniform', 'storage', 'storage', 'storage', 'storage', 'storage',

@@ -74,10 +74,10 @@ fn prepare_refresh_indirect() {
 
     counters[0u] = 0u;
     counters[1u] = 0u;
-    faceHashMeta[0u] = 0u;
-    faceHashMeta[1u] = 0u;
-    edgeHashMeta[0u] = 0u;
-    edgeHashMeta[1u] = 0u;
+    for (var m = 0u; m < 68u; m = m + 1u) {
+      faceHashMeta[m] = 0u;
+      edgeHashMeta[m] = 0u;
+    }
   } else {
     for (var s = 6u; s < 33u; s = s + 3u) {
       indirectArgs[s] = 0u;

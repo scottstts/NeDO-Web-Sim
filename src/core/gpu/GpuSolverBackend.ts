@@ -266,11 +266,9 @@ interface TopologyResources {
   hashModZ: number;
   smallScan: boolean;
   faceCenters: GPUBuffer;
-  faceKeys: GPUBuffer;
   faceOrder: GPUBuffer;
   faceHashMeta: GPUBuffer;
   edgeCenters: GPUBuffer;
-  edgeKeys: GPUBuffer;
   edgeOrder: GPUBuffer;
   edgeHashMeta: GPUBuffer;
   hashCounts: GPUBuffer;
@@ -883,7 +881,9 @@ export class GpuSolverBackend {
       );
     }
 
-    // Adaptive spatial hash buffers (small 16x16x7=2048 1-pass scan vs large 32x32x31=32768 3-level scan)
+    // Adaptive 2-tier spatial hash buffers:
+    //   - Small tier (2048): Fine 16x16x6 (1536) + Coarse 8x8x4 (256) + ovBucket (2047)
+    //   - Large tier (32768): Fine 32x32x29 (29696) + Coarse 16x16x8 (2048) + ovBucket (32767)
     // Unified [face | edge] histogram/offset buffers halve scan & clear dispatches.
     const nf = Math.max(1, data.numSurfFaces);
     const ne = Math.max(1, data.numSurfEdges);
@@ -892,21 +892,21 @@ export class GpuSolverBackend {
     const hashMaskXY = smallScan ? 15 : 31;
     const hashShiftY = smallScan ? 4 : 5;
     const hashShiftZ = smallScan ? 8 : 10;
-    const hashModZ = smallScan ? 7 : 31;
+    const hashModZ = smallScan ? 6 : 29;
 
     const faceCenters = mkBuf('faceCenters', nf * 32);
-    const faceKeys = mkBuf('faceKeys', nf * 4);
-    const faceOrder = mkBuf('faceOrder', nf * 32);
-    const faceHashMeta = mkBuf('faceHashMeta', 16);
+    // Multi-cell AABB rasterization inserts at most 8 cells per regular primitive (1 for oversized)
+    const faceOrder = mkBuf('faceOrder', nf * 8 * 32);
+    const faceHashMeta = mkBuf('faceHashMeta', 68 * 4);
 
     const edgeCenters = mkBuf('edgeCenters', ne * 32);
-    const edgeKeys = mkBuf('edgeKeys', ne * 4);
-    const edgeOrder = mkBuf('edgeOrder', ne * 32);
-    const edgeHashMeta = mkBuf('edgeHashMeta', 16);
+    const edgeOrder = mkBuf('edgeOrder', ne * 8 * 32);
+    const edgeHashMeta = mkBuf('edgeHashMeta', 68 * 4);
 
     const hashCounts = mkBuf('hashCounts', hashCells * 2 * 4);
-    // Tail after 2*(hashCells+2) holds per-body [collisionFilter, needsHash] metadata (2 u32/body)
-    const hashOffsets = mkBuf('hashOffsets', ((hashCells + 2) * 2 + Math.max(1, numBodies) * 2) * 4);
+    // Tail after 2*(hashCells+3) holds per-body [collisionFilter, needsHash] metadata (2 u32/body);
+    // per-grid slots [hashCells]=total, [hashCells+1]=fineCellBits, [hashCells+2]=coarseCellBits.
+    const hashOffsets = mkBuf('hashOffsets', ((hashCells + 3) * 2 + Math.max(1, numBodies) * 2) * 4);
     const hashBlockSums = mkBuf('hashBlockSums', 128 * 2 * 4);
 
     const vtPairs = mkBuf('vtPairs', vtCap * 8);
@@ -985,7 +985,7 @@ export class GpuSolverBackend {
     const wgStride = Math.min(nnWgTotal, MAX_WG_X);
     writeU32(uNnStage, [data.numVerts, data.numGroups, wgStride, POOL_BUCKETS]);
     writeU32(uPropose, [data.numVerts, 0, 0, 0]);
-    writeU32(uScan, [hashCells, hashCells + 2, hashCells / 256, 0]);
+    writeU32(uScan, [hashCells, hashCells + 3, hashCells / 256, 0]);
     writeU32(uUtilHashCells, [hashCells * 2, 0, 0, 0]);
     writeU32(uUtilVerts, [data.numVerts, 0, 0, 0]);
     writeU32(uExport, [data.numVerts, data.numSurfFaces, data.numTets, 0]);
@@ -1067,8 +1067,8 @@ export class GpuSolverBackend {
       tets, tetData, tetCornerGrad, v2tRowPtr, v2tColIdx,
       surfFaces, surfEdges, vtFilterRowPtr, vtFilterColIdx, eeFilterRowPtr, eeFilterColIdx,
       hashCells, hashMaskXY, hashShiftY, hashShiftZ, hashModZ, smallScan,
-      faceCenters, faceKeys, faceOrder, faceHashMeta,
-      edgeCenters, edgeKeys, edgeOrder, edgeHashMeta,
+      faceCenters, faceOrder, faceHashMeta,
+      edgeCenters, edgeOrder, edgeHashMeta,
       hashCounts, hashOffsets, hashBlockSums,
       vtPairs, eePairs, counters, indirectArgs,
       dispBuf, fractionsU32, refPos, refreshFlag, surfDatCorr: null,
@@ -1234,8 +1234,8 @@ export class GpuSolverBackend {
 
     r.bgContactVt = bg(sp.pContactVt, [r.uContactEval, r.candPin, r.posMass, r.vertProps, r.surfFaces, r.vtPairs, r.counters, r.gradBuf]);
     r.bgContactEe = bg(sp.pContactEe, [r.uContactEval, r.candPin, r.posMass, r.vertProps, r.surfEdges, r.eePairs, r.counters, r.gradBuf]);
-    r.bgHashFace = bgL(sp.bglHashBuild, [r.uHashFace, r.candPin, r.surfFaces, r.faceCenters, r.faceKeys, r.hashCounts, r.faceHashMeta, r.faceOrder, r.hashOffsets]);
-    r.bgHashEdge = bgL(sp.bglHashBuild, [r.uHashEdge, r.candPin, r.surfEdges, r.edgeCenters, r.edgeKeys, r.hashCounts, r.edgeHashMeta, r.edgeOrder, r.hashOffsets]);
+    r.bgHashFace = bgL(sp.bglHashBuild, [r.uHashFace, r.candPin, r.surfFaces, r.faceCenters, r.hashCounts, r.faceHashMeta, r.faceOrder, r.hashOffsets]);
+    r.bgHashEdge = bgL(sp.bglHashBuild, [r.uHashEdge, r.candPin, r.surfEdges, r.edgeCenters, r.hashCounts, r.edgeHashMeta, r.edgeOrder, r.hashOffsets]);
     r.bgScan = bgL(sp.bglPrefixSum, [r.uScan, r.hashCounts, r.hashOffsets, r.hashBlockSums]);
     r.bgQueryVt = bg(sp.pQueryVt, [r.uQueryVt, r.candPin, r.surfFaces, r.hashOffsets, r.faceOrder, r.vtFilterRowPtr, r.vtFilterColIdx, r.vtPairs, r.counters]);
     r.bgQueryEe = bg(sp.pQueryEe, [r.uQueryEe, r.candPin, r.surfEdges, r.hashOffsets, r.edgeOrder, r.eeFilterRowPtr, r.eeFilterColIdx, r.eePairs, r.counters]);
@@ -1409,7 +1409,7 @@ export class GpuSolverBackend {
     u[0] = r.numBodies;
     u[1] = r.numVerts;
     u[2] = 0;
-    u[3] = (r.hashCells + 2) * 2;
+    u[3] = (r.hashCells + 3) * 2;
     f[4] = 0;
     f[5] = aabbPad;
     u[6] = 1;
@@ -1959,7 +1959,7 @@ export class GpuSolverBackend {
       this.stageCopy(encoder, r.uQueryVt, 0, u, 48);
       u[0] = r.numSurfEdges; f[1] = cfg.queryRadius; f[2] = cfg.edgeEps; u[3] = r.eeCap;
       u[4] = r.hashCells; u[5] = r.hashMaskXY; u[6] = r.hashShiftY; u[7] = r.hashShiftZ;
-      u[8] = r.hashModZ; u[9] = r.hashCells + 2; u[10] = 0; u[11] = 0;
+      u[8] = r.hashModZ; u[9] = r.hashCells + 3; u[10] = 0; u[11] = 0;
       this.stageCopy(encoder, r.uQueryEe, 0, u, 48);
 
       // uDatInitPredict & uDatInitIter (32 B each)
@@ -1995,7 +1995,7 @@ export class GpuSolverBackend {
       u[0] = r.numBodies;
       u[1] = r.numVerts;
       u[2] = cfg.numAnalyticColliders;
-      u[3] = (r.hashCells + 2) * 2;
+      u[3] = (r.hashCells + 3) * 2;
       f[4] = cfg.dt;
       f[5] = cfg.aabbPad;
       u[6] = cfg.sleepingEnabled ? 1 : 0;
