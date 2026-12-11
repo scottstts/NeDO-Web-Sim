@@ -1281,11 +1281,16 @@ export function accumulateRigidPlaneContactsCpu(
     const n: Vec3 = [pl.p0[0], pl.p0[1], pl.p0[2]];
     const offset = pl.p1[0];
     const planeDisp = scale3(n, pl.p1[0] - pl.prevP1[0]);
+    const plGrp = pl.collisionGroup ?? 0xffff;
+    const plMsk = pl.collisionMask ?? 0xffff;
 
     for (let sIdx = 0; sIdx < scene.shapes.length; sIdx++) {
       const sh = scene.shapes[sIdx];
       const b = sh.bodyIndex;
       if (scene.bodyKinematic[b]) continue;
+      const bGrp = scene.bodyCollisionGroup[b];
+      const bMsk = scene.bodyCollisionMask[b];
+      if ((plGrp & bMsk) === 0 || (bGrp & plMsk) === 0) continue;
 
       const bPos: Vec3 = [scene.bodyPos[b * 3], scene.bodyPos[b * 3 + 1], scene.bodyPos[b * 3 + 2]];
       const bRot: Quat = [scene.bodyRot[b * 4], scene.bodyRot[b * 4 + 1], scene.bodyRot[b * 4 + 2], scene.bodyRot[b * 4 + 3]];
@@ -1371,12 +1376,20 @@ export function accumulateRigidDeformableContactCpu(
   frictionEps: number,
   dt: number,
   particleGrad: Float32Array, // [N * 3]
+  vertexDisabled?: Uint8Array,
+  vertCollisionFilter?: Uint32Array,
 ): void {
   if (scene.shapes.length === 0 || bodyContactStiffness <= 0 || numVerts === 0) return;
   const epsDist = frictionEps * dt;
 
   // Build world-space CpuAnalyticCollider snapshot for each rigid shape
-  const shapeColliders: { col: CpuAnalyticCollider; bodyIndex: number; comW: Vec3 }[] = [];
+  const shapeColliders: {
+    col: CpuAnalyticCollider;
+    bodyIndex: number;
+    comW: Vec3;
+    bodyGroup: number;
+    bodyMask: number;
+  }[] = [];
   for (let sIdx = 0; sIdx < scene.shapes.length; sIdx++) {
     const sh = scene.shapes[sIdx];
     const b = sh.bodyIndex;
@@ -1439,10 +1452,20 @@ export function accumulateRigidDeformableContactCpu(
         radius: 0,
       };
     }
-    shapeColliders.push({ col, bodyIndex: b, comW });
+    shapeColliders.push({
+      col,
+      bodyIndex: b,
+      comW,
+      bodyGroup: scene.bodyCollisionGroup[b] ?? 0xffff,
+      bodyMask: scene.bodyCollisionMask[b] ?? 0xffff,
+    });
   }
 
   for (let i = 0; i < numVerts; i++) {
+    if (vertexDisabled && vertexDisabled[i]) continue;
+    const vFilt = vertCollisionFilter ? vertCollisionFilter[i] : 0xffffffff;
+    const vGrp = vFilt & 0xffff;
+    const vMsk = (vFilt >>> 16) & 0xffff;
     const px = xCand[i * 3];
     const py = xCand[i * 3 + 1];
     const pz = xCand[i * 3 + 2];
@@ -1450,7 +1473,8 @@ export function accumulateRigidDeformableContactCpu(
     const vFric = vertFriction[i];
 
     for (let sIdx = 0; sIdx < shapeColliders.length; sIdx++) {
-      const { col, bodyIndex, comW } = shapeColliders[sIdx];
+      const { col, bodyIndex, comW, bodyGroup, bodyMask } = shapeColliders[sIdx];
+      if ((vGrp & bodyMask) === 0 || (bodyGroup & vMsk) === 0) continue;
       const sdf = evalAnalyticColliderSDF(col, px, py, pz);
       const pen = r - sdf.gap;
       if (pen <= 0.0) continue;
@@ -1499,6 +1523,90 @@ export function accumulateRigidDeformableContactCpu(
 }
 
 /**
+ * Anti-tunneling DAT truncation of deformable vertex displacements against rigid primitive shapes,
+ * mirroring `rigidDatTruncate.wgsl` identically (sphere, capsule, box SDFs + collisionGroup/Mask).
+ */
+export function applyRigidDatTruncationCpu(
+  scene: CpuRigidScene,
+  current: Float32Array,
+  disp: Float32Array,
+  fractions: Float32Array,
+  pinned: Uint8Array,
+  inactive: Uint8Array | undefined,
+  vertCollisionFilter: Uint32Array | undefined,
+  gamma: number,
+): void {
+  const numShapes = scene.shapes.length;
+  if (numShapes === 0) return;
+  const numVerts = current.length / 3;
+  const shapeCols: { col: CpuAnalyticCollider; bodyGroup: number; bodyMask: number }[] = [];
+  for (let sIdx = 0; sIdx < numShapes; sIdx++) {
+    const sh = scene.shapes[sIdx];
+    const b = sh.bodyIndex;
+    const bPos: Vec3 = [scene.bodyPos[b * 3], scene.bodyPos[b * 3 + 1], scene.bodyPos[b * 3 + 2]];
+    const bRot: Quat = [scene.bodyRot[b * 4], scene.bodyRot[b * 4 + 1], scene.bodyRot[b * 4 + 2], scene.bodyRot[b * 4 + 3]];
+    const shW = transformMul(bPos, bRot, sh.localPos, sh.localRot);
+    let col: CpuAnalyticCollider;
+    if (sh.type === SHAPE_TYPE_SPHERE) {
+      col = {
+        type: 'sphere', enabled: true, friction: sh.friction,
+        p0: shW.pos, p1: [0, 0, 0], prevP0: shW.pos, prevP1: [0, 0, 0],
+        quat: shW.rot, prevQuat: shW.rot, radius: sh.extents[0],
+      };
+    } else if (sh.type === SHAPE_TYPE_CAPSULE) {
+      const hh = sh.extents[1];
+      const aW = transformPoint(shW.pos, shW.rot, [0, -hh, 0]);
+      const bW = transformPoint(shW.pos, shW.rot, [0, hh, 0]);
+      col = {
+        type: 'capsule', enabled: true, friction: sh.friction,
+        p0: aW, p1: bW, prevP0: aW, prevP1: bW,
+        quat: shW.rot, prevQuat: shW.rot, radius: sh.extents[0],
+      };
+    } else {
+      col = {
+        type: 'box', enabled: true, friction: sh.friction,
+        p0: shW.pos, p1: [sh.extents[0], sh.extents[1], sh.extents[2]],
+        prevP0: shW.pos, prevP1: [sh.extents[0], sh.extents[1], sh.extents[2]],
+        quat: shW.rot, prevQuat: shW.rot, radius: 0,
+      };
+    }
+    shapeCols.push({
+      col,
+      bodyGroup: scene.bodyCollisionGroup[b] ?? 0xffff,
+      bodyMask: scene.bodyCollisionMask[b] ?? 0xffff,
+    });
+  }
+
+  const minGap = 1e-5;
+  for (let i = 0; i < numVerts; i++) {
+    if (pinned[i] || (inactive && inactive[i] !== 0)) continue;
+    const o = i * 3;
+    const dx = disp[o], dy = disp[o + 1], dz = disp[o + 2];
+    if (dx * dx + dy * dy + dz * dz <= 0.0) continue;
+
+    const vFilt = vertCollisionFilter ? vertCollisionFilter[i] : 0xffffffff;
+    const vGrp = vFilt & 0xffff;
+    const vMsk = (vFilt >>> 16) & 0xffff;
+    const cx = current[o], cy = current[o + 1], cz = current[o + 2];
+
+    let tMin = fractions[i];
+    for (let sIdx = 0; sIdx < shapeCols.length; sIdx++) {
+      const { col, bodyGroup, bodyMask } = shapeCols[sIdx];
+      if ((vGrp & bodyMask) === 0 || (bodyGroup & vMsk) === 0) continue;
+      const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
+      const s0 = sdf.gap - minGap;
+      const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
+      if (s0 > 0.0 && s0 + dn < 0.0) {
+        const rawT = (s0 / (-dn)) * gamma;
+        const t = rawT < 0.0 ? 0.0 : rawT > 1.0 ? 1.0 : rawT;
+        if (t < tMin) tMin = t;
+      }
+    }
+    fractions[i] = tMin;
+  }
+}
+
+/**
  * Evaluate two-way particle-to-rigid-body attachments.
  */
 export function accumulateAttachmentsCpu(
@@ -1507,12 +1615,14 @@ export function accumulateAttachmentsCpu(
   xPrev: Float32Array,
   dt: number,
   particleGrad: Float32Array,
+  vertexDisabled?: Uint8Array,
 ): void {
   const invDt = 1.0 / dt;
   for (let aIdx = 0; aIdx < scene.attachments.length; aIdx++) {
     const att = scene.attachments[aIdx];
     if (!att.enabled || !(att.stiffness > 0)) continue;
     const p = att.vertexIndex;
+    if (vertexDisabled && vertexDisabled[p]) continue;
     const b = att.bodyIndex;
     const bPos: Vec3 = [scene.bodyPos[b * 3], scene.bodyPos[b * 3 + 1], scene.bodyPos[b * 3 + 2]];
     const bRot: Quat = [scene.bodyRot[b * 4], scene.bodyRot[b * 4 + 1], scene.bodyRot[b * 4 + 2], scene.bodyRot[b * 4 + 3]];

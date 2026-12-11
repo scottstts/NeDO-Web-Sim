@@ -35,6 +35,11 @@ struct QueryEeParams {
 @group(0) @binding(7) var<storage, read_write> eePairs: array<vec2<u32>>;
 @group(0) @binding(8) var<storage, read_write> counters: array<atomic<u32>>; // [1]=eeCount, [3]=eeOverflow
 
+fn is_finite_vec3(v: vec3<f32>) -> bool {
+  return (v.x == v.x) && (v.y == v.y) && (v.z == v.z) &&
+         (abs(v.x) < 1e30) && (abs(v.y) < 1e30) && (abs(v.z) < 1e30);
+}
+
 fn mod_pos(v: i32, m: i32) -> u32 {
   let r = v % m;
   return u32(select(r, r + m, r < 0));
@@ -81,9 +86,9 @@ fn segment_dist_sq(p: vec3<f32>, q: vec3<f32>, c: vec3<f32>, d: vec3<f32>, eps: 
   return dot(sep, sep);
 }
 
-fn is_filtered(e0: u32, e1: u32) -> bool {
-  var lo = filterRowPtr[e0];
-  var hi = filterRowPtr[e0 + 1u];
+fn is_filtered_range(loIn: u32, hiIn: u32, e1: u32) -> bool {
+  var lo = loIn;
+  var hi = hiIn;
   while (lo < hi) {
     let mid = (lo + hi) >> 1u;
     let val = filterColIdx[mid];
@@ -105,9 +110,13 @@ fn test_ee_pair(
   e0Inactive: bool,
   e0Filter: u32,
   e1Filter: u32,
+  filtLo: u32,
+  filtHi: u32,
 ) {
   let eb = surfEdges[e1];
   if (ea.x == eb.x || ea.x == eb.y || ea.y == eb.x || ea.y == eb.y) { return; }
+  // Early filter rejection skips random candPin loads + segment_dist_sq for excluded cloth neighbors
+  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, e1)) { return; }
   let vu = candPin[eb.x];
   let flags1 = bitcast<u32>(vu.w);
   if ((flags1 & 0x20000000u) != 0u) { return; }
@@ -121,8 +130,7 @@ fn test_ee_pair(
 
   let u = vu.xyz;
   let v = candPin[eb.y].xyz;
-  if (segment_dist_sq(p, q, u, v, params.edgeEps) >= rSq) { return; }
-  if (is_filtered(e0, e1)) { return; }
+  if (!(segment_dist_sq(p, q, u, v, params.edgeEps) < rSq)) { return; }
 
   let slot = atomicAdd(&counters[1], 1u);
   if (slot < params.eeCap) {
@@ -140,7 +148,7 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (tid >= activeEdges) { return; }
 
   let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
-  if (cell <= 0.0) { return; }
+  if (!(cell > 0.0)) { return; }
 
   let self0 = hashOrder[tid * 2u];
   let self1 = hashOrder[tid * 2u + 1u];
@@ -152,12 +160,16 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pVec = candPin[ea.x];
   let p = pVec.xyz;
   let q = candPin[ea.y].xyz;
+  if (!is_finite_vec3(p) || !is_finite_vec3(q)) { return; }
   let flags0 = bitcast<u32>(pVec.w);
   if ((flags0 & 0x20000000u) != 0u) { return; }
   let allowSelf = (flags0 & 0x40000000u) != 0u;
   let e0Inactive = (flags0 & 0x8000u) != 0u;
   let e0Body = (flags0 >> 16u) & 0x0fffu;
   let ext0 = max(hi0.x - lo0.x, max(hi0.y - lo0.y, hi0.z - lo0.z));
+
+  let filtLo = filterRowPtr[e0];
+  let filtHi = filterRowPtr[e0 + 1u];
 
   let r = params.queryRadius;
   let rSq = r * r;
@@ -172,28 +184,42 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let extCap = scale_safe_ext_cap(r);
   if (ext0 <= extCap) {
     let mid = 0.5 * (lo0 + hi0);
-    let cx = i32(floor(mid.x / cell));
-    let cy = i32(floor(mid.y / cell));
-    let cz = i32(floor(mid.z / cell));
+    let invCell = 1.0 / cell;
+    let cx = i32(floor(mid.x * invCell));
+    let cy = i32(floor(mid.y * invCell));
+    let cz = i32(floor(mid.z * invCell));
+
+    // Exact tight cell bounds for regular-grid neighbor centers:
+    // Any regular edge e1 has half-extent <= 0.5 * maxExt <= 0.5 * (cell - r), so its hashed center
+    // must lie within [lo0Exp - halfMaxExt, hi0Exp + halfMaxExt]. For short edges inside mixed-scale
+    // meshes, this typically visits 8..12 cells instead of all 27 with zero false negatives.
+    let halfMaxExt = max(0.0, 0.5 * (cell - r)) + 1e-6;
+    let minCx = max(cx - 1, i32(floor((lo0Exp.x - halfMaxExt) * invCell)));
+    let maxCx = min(cx + 1, i32(floor((hi0Exp.x + halfMaxExt) * invCell)));
+    let minCy = max(cy - 1, i32(floor((lo0Exp.y - halfMaxExt) * invCell)));
+    let maxCy = min(cy + 1, i32(floor((hi0Exp.y + halfMaxExt) * invCell)));
+    let minCz = max(cz - 1, i32(floor((lo0Exp.z - halfMaxExt) * invCell)));
+    let maxCz = min(cz + 1, i32(floor((hi0Exp.z + halfMaxExt) * invCell)));
 
     let modZu = u32(params.modZ);
-    var kz = mod_pos(cz - 1, params.modZ);
-    for (var dz = 0u; dz < 3u; dz = dz + 1u) {
+    var kz = mod_pos(minCz, params.modZ);
+    let nZ = u32(max(0, maxCz - minCz + 1));
+    for (var dz = 0u; dz < nZ; dz = dz + 1u) {
       let kzOff = kz << params.shiftZ;
-      for (var dy = -1; dy <= 1; dy = dy + 1) {
-        let rowBase = kzOff | ((u32(cy + dy) & params.maskXY) << params.shiftY);
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-          let key = rowBase | (u32(cx + dx) & params.maskXY);
+      for (var gy = minCy; gy <= maxCy; gy = gy + 1) {
+        let rowBase = kzOff | ((u32(gy) & params.maskXY) << params.shiftY);
+        for (var gx = minCx; gx <= maxCx; gx = gx + 1) {
+          let key = rowBase | (u32(gx) & params.maskXY);
           let end = hashOffsets[oBase + key + 1u];
           if (end <= tid + 1u) { continue; }
           let start = max(hashOffsets[oBase + key], tid + 1u);
           for (var row = start; row < end; row = row + 1u) {
             let w0 = hashOrder[row * 2u];
             let w1 = hashOrder[row * 2u + 1u];
-            if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
-                w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
-                w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
+            if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
+                  w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
+                  w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+            test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
           }
         }
       }
@@ -203,20 +229,20 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var row = ovStart; row < ovEnd; row = row + 1u) {
       let w0 = hashOrder[row * 2u];
       let w1 = hashOrder[row * 2u + 1u];
-      if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
-          w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
-          w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
+      if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
+            w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
+            w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
     }
   } else {
     let start = max(ovStart, tid + 1u);
     for (var row = start; row < ovEnd; row = row + 1u) {
       let w0 = hashOrder[row * 2u];
       let w1 = hashOrder[row * 2u + 1u];
-      if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
-          w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
-          w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w));
+      if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
+            w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
+            w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+      test_ee_pair(e0, ea, p, q, bitcast<u32>(w0.w), rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
     }
   }
 }

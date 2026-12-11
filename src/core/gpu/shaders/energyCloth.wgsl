@@ -63,11 +63,21 @@ fn cloth_stretch_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fp0 = pa * dm.x + pb * dm.z;
     let fp1 = pa * dm.y + pb * dm.w;
 
-    let d00 = 0.5 * (dot(f0, f0) - dot(fp0, fp0));
-    let d11 = 0.5 * (dot(f1, f1) - dot(fp1, fp1));
-    let d01 = 0.5 * (dot(f0, f1) - dot(fp0, fp1));
+    var d00 = 0.5 * (dot(f0, f0) - dot(fp0, fp0));
+    var d11 = 0.5 * (dot(f1, f1) - dot(fp1, fp1));
+    var d01 = 0.5 * (dot(f0, f1) - dot(fp0, fp1));
+    // Bit-exact for normal strains (<= ~280% stretch); saturate extreme snags to prevent O(||F||^3 / dt) FP32 overflow
+    let dNorm = sqrt(d00 * d00 + d11 * d11 + 2.0 * d01 * d01);
+    if (dNorm > 6.0) {
+      let sc = 6.0 / dNorm;
+      d00 = d00 * sc;
+      d11 = d11 * sc;
+      d01 = d01 * sc;
+    }
+    let fNorm = sqrt(dot(f0, f0) + dot(f1, f1));
+    let fViscScale = select(1.0, 4.0 / fNorm, fNorm > 4.0);
     let tr = d00 + d11;
-    let rate = area * beta * params.invDt;
+    let rate = area * beta * params.invDt * fViscScale;
     let s00 = rate * (2.0 * mu * d00 + bulk * tr);
     let s11 = rate * (2.0 * mu * d11 + bulk * tr);
     let s01 = rate * (2.0 * mu * d01);

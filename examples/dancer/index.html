@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Dancer — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #0d0f13;
+        --ink: #f0ece3;
+        --muted: #989ba6;
+        --accent: #d9c29c;
+        --accent-ink: #161411;
+        --panel: rgba(15, 17, 22, 0.76);
+        --line: rgba(217, 194, 156, 0.24);
+        --control: rgba(240, 236, 227, 0.05);
+        --track: linear-gradient(90deg, #d9c29c, rgba(217, 194, 156, 0.2));
+        --thumb: #f5ecdc;
+      }
+      .dance-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="veil"></div>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Dancer</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+        <div class="ctl">
+          <div class="row"><span>Choreography</span></div>
+          <div class="dance-grid">
+            <button class="act dance-btn on" data-dance="dance_01" type="button">Dance 1</button>
+            <button class="act dance-btn" data-dance="dance_03" type="button">Dance 2</button>
+            <button class="act dance-btn" data-dance="dance_04" type="button">Dance 3</button>
+          </div>
+        </div>
+        <div class="buttons">
+          <button id="reset" class="act" type="button">Reset</button>
+          <button id="pause" class="act" type="button">Pause</button>
+        </div>
+        <span id="status"></span>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

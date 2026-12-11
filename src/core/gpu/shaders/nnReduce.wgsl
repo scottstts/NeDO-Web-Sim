@@ -67,9 +67,15 @@ fn nn_reduce_peak(
         rawGrad[i] = vec4<f32>(0.0);
       } else {
         let gr = gradBuf[i].xyz;
-        rawGrad[i] = vec4<f32>(gr, 0.0);
-        isFree = 1u;
-        pk = max(abs(gr.x), max(abs(gr.y), abs(gr.z)));
+        let grFinite = (gr.x == gr.x) && (gr.y == gr.y) && (gr.z == gr.z)
+                    && (abs(gr.x) < 1e30) && (abs(gr.y) < 1e30) && (abs(gr.z) < 1e30);
+        if (grFinite) {
+          rawGrad[i] = vec4<f32>(gr, 0.0);
+          isFree = 1u;
+          pk = max(abs(gr.x), max(abs(gr.y), abs(gr.z)));
+        } else {
+          rawGrad[i] = vec4<f32>(0.0);
+        }
       }
     }
   }
@@ -254,9 +260,15 @@ fn nn_reduce_per_group(
       rawGrad[i] = vec4<f32>(0.0);
     } else {
       let gr = gradBuf[i].xyz;
-      rawGrad[i] = vec4<f32>(gr, 0.0);
-      myFree = myFree + 1u;
-      myPk = max(myPk, max(abs(gr.x), max(abs(gr.y), abs(gr.z))));
+      let grFinite = (gr.x == gr.x) && (gr.y == gr.y) && (gr.z == gr.z)
+                  && (abs(gr.x) < 1e30) && (abs(gr.y) < 1e30) && (abs(gr.z) < 1e30);
+      if (grFinite) {
+        rawGrad[i] = vec4<f32>(gr, 0.0);
+        myFree = myFree + 1u;
+        myPk = max(myPk, max(abs(gr.x), max(abs(gr.y), abs(gr.z))));
+      } else {
+        rawGrad[i] = vec4<f32>(0.0);
+      }
     }
   }
 

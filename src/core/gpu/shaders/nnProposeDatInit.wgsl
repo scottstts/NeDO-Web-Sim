@@ -9,6 +9,10 @@ struct DatInitParams {
   numColliders: u32,
   gamma: f32,
   bodyContactRadius: f32,
+  isPredict: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 struct AnalyticCollider {
@@ -32,7 +36,7 @@ struct AnalyticCollider {
 @group(0) @binding(7) var<storage, read_write> fractionsU32: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> bodyCull: array<u32>;
 
-const CULL_STRIDE: u32 = 32u;
+const CULL_STRIDE: u32 = 128u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
 
 fn filters_match(fA: u32, fB: u32) -> bool {

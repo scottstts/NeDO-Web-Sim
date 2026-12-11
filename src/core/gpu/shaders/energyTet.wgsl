@@ -82,15 +82,23 @@ fn tet_snh_elements(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fp1 = pe0 * r0.y + pe1 * r1.y + pe2 * r2.y;
     let fp2 = pe0 * r0.z + pe1 * r1.z + pe2 * r2.z;
 
-    let d00 = 0.5 * (dot(f0, f0) - dot(fp0, fp0));
-    let d11 = 0.5 * (dot(f1, f1) - dot(fp1, fp1));
-    let d22 = 0.5 * (dot(f2, f2) - dot(fp2, fp2));
-    let d01 = 0.5 * (dot(f0, f1) - dot(fp0, fp1));
-    let d02 = 0.5 * (dot(f0, f2) - dot(fp0, fp2));
-    let d12 = 0.5 * (dot(f1, f2) - dot(fp1, fp2));
+    var d00 = 0.5 * (dot(f0, f0) - dot(fp0, fp0));
+    var d11 = 0.5 * (dot(f1, f1) - dot(fp1, fp1));
+    var d22 = 0.5 * (dot(f2, f2) - dot(fp2, fp2));
+    var d01 = 0.5 * (dot(f0, f1) - dot(fp0, fp1));
+    var d02 = 0.5 * (dot(f0, f2) - dot(fp0, fp2));
+    var d12 = 0.5 * (dot(f1, f2) - dot(fp1, fp2));
 
+    let dNorm = sqrt(d00 * d00 + d11 * d11 + d22 * d22 + 2.0 * (d01 * d01 + d02 * d02 + d12 * d12));
+    if (dNorm > 6.0) {
+      let sc = 6.0 / dNorm;
+      d00 = d00 * sc; d11 = d11 * sc; d22 = d22 * sc;
+      d01 = d01 * sc; d02 = d02 * sc; d12 = d12 * sc;
+    }
+    let fNorm = sqrt(dot(f0, f0) + dot(f1, f1) + dot(f2, f2));
+    let fScale = select(1.0, 5.0 / fNorm, fNorm > 5.0);
     let tr = d00 + d11 + d22;
-    let rate = beta * tetParams.invDt;
+    let rate = beta * tetParams.invDt * fScale;
     let twoMu = 2.0 * mu;
     let s00 = rate * (twoMu * d00 + lam * tr);
     let s11 = rate * (twoMu * d11 + lam * tr);

@@ -45,6 +45,7 @@ import bodyAabbReduceWgsl from './shaders/bodyAabbReduce.wgsl?raw';
 import bodyBroadphaseCullWgsl from './shaders/bodyBroadphaseCull.wgsl?raw';
 import bodyBroadphaseWakeWgsl from './shaders/bodyBroadphaseWake.wgsl?raw';
 import bodyWakeNeighborsWgsl from './shaders/bodyWakeNeighbors.wgsl?raw';
+import analyticSurfaceCullWgsl from './shaders/analyticSurfaceCull.wgsl?raw';
 import energyAnalyticSurfaceWgsl from './shaders/energyAnalyticSurface.wgsl?raw';
 import datAnalyticSurfaceWgsl from './shaders/datAnalyticSurface.wgsl?raw';
 import bodyTelemetryWgsl from './shaders/bodyTelemetry.wgsl?raw';
@@ -60,6 +61,8 @@ import rigidContactsEvalWgsl from './shaders/rigidContactsEval.wgsl?raw';
 import rigidCouplingWgsl from './shaders/rigidCoupling.wgsl?raw';
 import rigidAttachmentsWgsl from './shaders/rigidAttachments.wgsl?raw';
 import rigidDatTruncateWgsl from './shaders/rigidDatTruncate.wgsl?raw';
+import rigidWakeShapesWgsl from './shaders/rigidWakeShapes.wgsl?raw';
+import rigidWakeAttachmentsWgsl from './shaders/rigidWakeAttachments.wgsl?raw';
 import rigidNnStepStartWgsl from './shaders/rigidNnStepStart.wgsl?raw';
 import rigidNnTransportGradWgsl from './shaders/rigidNnTransportGrad.wgsl?raw';
 import rigidNnAccumSqWgsl from './shaders/rigidNnAccumSq.wgsl?raw';
@@ -122,7 +125,12 @@ export interface CorePipelines {
 }
 
 export interface AnalyticSurfacePipelines {
+  bglAnalyticSurfaceCull: GPUBindGroupLayout;
   bglDatAnalyticSurface: GPUBindGroupLayout;
+  pAnalyticSurfaceCullReset: GPUComputePipeline;
+  pAnalyticSurfaceCull: GPUComputePipeline;
+  pAnalyticSurfaceCullFinalize: GPUComputePipeline;
+  pAnalyticSurfaceCullGate: GPUComputePipeline;
   pAnalyticSurfaceGrad: GPUComputePipeline;
   pDatAnalyticSurface: GPUComputePipeline;
   pDatAnalyticSurfaceApply: GPUComputePipeline;
@@ -196,6 +204,8 @@ export interface RigidPipelines {
   pDeformableCoupling: GPUComputePipeline;
   pAttachments: GPUComputePipeline;
   pDatTruncate: GPUComputePipeline;
+  pWakeShapes: GPUComputePipeline;
+  pWakeAttachments: GPUComputePipeline;
   pStepStart: GPUComputePipeline;
   pTransportGrad: GPUComputePipeline;
   pAccumSq: GPUComputePipeline;
@@ -447,6 +457,17 @@ export async function getCorePipelinesAsync(
 export function getAnalyticSurfacePipelinesSync(device: GPUDevice): AnalyticSurfacePipelines {
   const entry = getEntry(device);
   if (entry.analyticSurface) return entry.analyticSurface;
+  const cullLayout = mkBgl(device, 'bgl-analyticSurfaceCull', [
+    'uniform',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'storage',
+    'storage',
+    'read-only-storage',
+  ]);
   const datSurfLayout = mkBgl(device, 'bgl-datAnalyticSurface', [
     'uniform',
     'read-only-storage',
@@ -454,10 +475,17 @@ export function getAnalyticSurfacePipelinesSync(device: GPUDevice): AnalyticSurf
     'read-only-storage',
     'read-only-storage',
     'read-only-storage',
+    'read-only-storage',
+    'storage',
     'storage',
   ]);
   const built: AnalyticSurfacePipelines = {
+    bglAnalyticSurfaceCull: cullLayout.bgl,
     bglDatAnalyticSurface: datSurfLayout.bgl,
+    pAnalyticSurfaceCullReset: mkSync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_reset', cullLayout.pl),
+    pAnalyticSurfaceCull: mkSync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull', cullLayout.pl),
+    pAnalyticSurfaceCullFinalize: mkSync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_finalize', cullLayout.pl),
+    pAnalyticSurfaceCullGate: mkSync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_gate', cullLayout.pl),
     pAnalyticSurfaceGrad: mkSync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
     pDatAnalyticSurface: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface', datSurfLayout.pl),
     pDatAnalyticSurfaceApply: mkSync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface_apply', datSurfLayout.pl),
@@ -471,6 +499,17 @@ export async function getAnalyticSurfacePipelinesAsync(device: GPUDevice): Promi
   if (entry.analyticSurface) return entry.analyticSurface;
   if (entry.analyticSurfacePromise) return entry.analyticSurfacePromise;
   entry.analyticSurfacePromise = (async () => {
+    const cullLayout = mkBgl(device, 'bgl-analyticSurfaceCull', [
+      'uniform',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
+      'storage',
+      'storage',
+      'read-only-storage',
+    ]);
     const datSurfLayout = mkBgl(device, 'bgl-datAnalyticSurface', [
       'uniform',
       'read-only-storage',
@@ -478,15 +517,34 @@ export async function getAnalyticSurfacePipelinesAsync(device: GPUDevice): Promi
       'read-only-storage',
       'read-only-storage',
       'read-only-storage',
+      'read-only-storage',
+      'storage',
       'storage',
     ]);
-    const [pAnalyticSurfaceGrad, pDatAnalyticSurface, pDatAnalyticSurfaceApply] = await Promise.all([
+    const [
+      pAnalyticSurfaceCullReset,
+      pAnalyticSurfaceCull,
+      pAnalyticSurfaceCullFinalize,
+      pAnalyticSurfaceCullGate,
+      pAnalyticSurfaceGrad,
+      pDatAnalyticSurface,
+      pDatAnalyticSurfaceApply,
+    ] = await Promise.all([
+      mkAsync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_reset', cullLayout.pl),
+      mkAsync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull', cullLayout.pl),
+      mkAsync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_finalize', cullLayout.pl),
+      mkAsync(device, entry, 'analyticSurfaceCull', analyticSurfaceCullWgsl, 'analytic_surface_cull_gate', cullLayout.pl),
       mkAsync(device, entry, 'energyAnalyticSurface', energyAnalyticSurfaceWgsl, 'analytic_surface_grad'),
       mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface', datSurfLayout.pl),
       mkAsync(device, entry, 'datAnalyticSurface', datAnalyticSurfaceWgsl, 'dat_analytic_surface_apply', datSurfLayout.pl),
     ]);
     const built: AnalyticSurfacePipelines = {
+      bglAnalyticSurfaceCull: cullLayout.bgl,
       bglDatAnalyticSurface: datSurfLayout.bgl,
+      pAnalyticSurfaceCullReset,
+      pAnalyticSurfaceCull,
+      pAnalyticSurfaceCullFinalize,
+      pAnalyticSurfaceCullGate,
       pAnalyticSurfaceGrad,
       pDatAnalyticSurface,
       pDatAnalyticSurfaceApply,
@@ -797,6 +855,8 @@ export function getRigidPipelinesSync(
     pDeformableCoupling: mkSync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
     pAttachments: mkSync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
     pDatTruncate: mkSync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
+    pWakeShapes: mkSync(device, entry, 'rigidWakeShapes', rigidWakeShapesWgsl, 'rigid_wake_shapes'),
+    pWakeAttachments: mkSync(device, entry, 'rigidWakeAttachments', rigidWakeAttachmentsWgsl, 'rigid_wake_attachments'),
     pStepStart: mkSync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
     pTransportGrad: mkSync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
     pAccumSq: mkSync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
@@ -858,6 +918,8 @@ export async function getRigidPipelinesAsync(
       pDeformableCoupling,
       pAttachments,
       pDatTruncate,
+      pWakeShapes,
+      pWakeAttachments,
       pStepStart,
       pTransportGrad,
       pAccumSq,
@@ -887,6 +949,8 @@ export async function getRigidPipelinesAsync(
       mkAsync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
       mkAsync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
       mkAsync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
+      mkAsync(device, entry, 'rigidWakeShapes', rigidWakeShapesWgsl, 'rigid_wake_shapes'),
+      mkAsync(device, entry, 'rigidWakeAttachments', rigidWakeAttachmentsWgsl, 'rigid_wake_attachments'),
       mkAsync(device, entry, 'rigidNnStepStart', rigidNnStepStartWgsl, 'rigid_step_start_history'),
       mkAsync(device, entry, 'rigidNnTransportGrad', rigidNnTransportGradWgsl, 'rigid_transport_and_grad'),
       mkAsync(device, entry, 'rigidNnAccumSq', rigidNnAccumSqWgsl, 'rigid_accum_sq'),
@@ -918,6 +982,8 @@ export async function getRigidPipelinesAsync(
       pDeformableCoupling,
       pAttachments,
       pDatTruncate,
+      pWakeShapes,
+      pWakeAttachments,
       pStepStart,
       pTransportGrad,
       pAccumSq,

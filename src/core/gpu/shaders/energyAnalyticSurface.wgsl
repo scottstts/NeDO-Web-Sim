@@ -2,7 +2,7 @@
 // Prevents thin capsules, rods, pegs, boxes, cylinders, and small spheres from skewering
 // through the interior of coarse cloth or tetrahedral surface triangles.
 // Skips infinite planes (ctype == 0) because convexity guarantees the minimum is at a vertex.
-// Storage buffers: 7 (<= 8 WebGPU baseline limit).
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct VertexGradParams {
   invDt2: f32,
@@ -36,10 +36,53 @@ struct AnalyticCollider {
 @group(0) @binding(4) var<storage, read> vertProps: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(6) var<storage, read> bodyCull: array<u32>;
-@group(0) @binding(7) var<storage, read_write> gradU32: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> surfColPairs: array<u32>;
+@group(0) @binding(8) var<storage, read_write> gradU32: array<atomic<u32>>;
 
-const CULL_STRIDE: u32 = 32u;
+const CULL_STRIDE: u32 = 128u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
+const PAIR_HEADER_U32: u32 = 8u;
+
+fn eval_contact_load(pen: f32, r: f32, k: f32) -> f32 {
+  let pen0 = 2.0 * r;
+  if (pen <= pen0) {
+    return k * (pen / r) * pen;
+  }
+  let cap = 2.0 * r;
+  let u = min((pen - pen0) / cap, 20.0);
+  return 4.0 * k * r + 4.0 * k * cap * tanh(u);
+}
+
+fn collider_aabb_overlaps_tri(col: AnalyticCollider, ctype: u32, triLo: vec3<f32>, triHi: vec3<f32>) -> bool {
+  var cLo = vec3<f32>(0.0);
+  var cHi = vec3<f32>(0.0);
+  if (ctype == 1u) {
+    let rad = vec3<f32>(col.info.w);
+    cLo = col.p0.xyz - rad;
+    cHi = col.p0.xyz + rad;
+  } else if (ctype == 2u) {
+    let rad = vec3<f32>(col.info.w);
+    cLo = min(col.p0.xyz, col.p1.xyz) - rad;
+    cHi = max(col.p0.xyz, col.p1.xyz) + rad;
+  } else if (ctype == 4u) {
+    let rad = col.info.w;
+    let hh = col.p1.x;
+    let ax = quat_rotate(col.quat, vec3<f32>(0.0, 1.0, 0.0));
+    let ext = abs(ax) * hh + rad * sqrt(max(vec3<f32>(1.0) - ax * ax, vec3<f32>(0.0)));
+    cLo = col.p0.xyz - ext;
+    cHi = col.p0.xyz + ext;
+  } else {
+    let h = col.p1.xyz;
+    let ext = abs(quat_rotate(col.quat, vec3<f32>(h.x, 0.0, 0.0)))
+            + abs(quat_rotate(col.quat, vec3<f32>(0.0, h.y, 0.0)))
+            + abs(quat_rotate(col.quat, vec3<f32>(0.0, 0.0, h.z)));
+    cLo = col.p0.xyz - ext;
+    cHi = col.p0.xyz + ext;
+  }
+  return cHi.x >= triLo.x && cLo.x <= triHi.x &&
+         cHi.y >= triLo.y && cLo.y <= triHi.y &&
+         cHi.z >= triLo.z && cLo.z <= triHi.z;
+}
 
 fn filters_match(fA: u32, fB: u32) -> bool {
   return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
@@ -175,7 +218,14 @@ struct TriSegResult {
   distSq: f32,
 }
 
-fn closest_tri_segment(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, s0: vec3<f32>, s1: vec3<f32>) -> TriSegResult {
+fn closest_tri_segment(
+  a: vec3<f32>,
+  b: vec3<f32>,
+  c: vec3<f32>,
+  s0: vec3<f32>,
+  s1: vec3<f32>,
+  maxDistSq: f32,
+) -> TriSegResult {
   // Check direct interior intersection first (segment piercing triangle plane)
   let ab = b - a;
   let ac = c - a;
@@ -198,70 +248,50 @@ fn closest_tri_segment(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, s0: vec3<f32>, 
     }
   }
 
-  // Evaluate all 5 convex-boundary candidates and blend near-ties smoothly so parallel bars
-  // across a triangle have a symmetric, C^1-continuous contact point with zero 1-ULP edge flipping.
-  var candBary: array<vec3<f32>, 5>;
-  var candTp: array<vec3<f32>, 5>;
-  var candSp: array<vec3<f32>, 5>;
-  var candT: array<f32, 5>;
-  var candD2: array<f32, 5>;
-
+  // Evaluate all 5 convex-boundary candidates in registers (zero stack-spilled arrays) and
+  // blend near-ties smoothly so parallel bars across a triangle have a symmetric, C^1 contact.
   let c0 = triangle_closest_point(a, b, c, s0);
-  candBary[0] = c0.bary; candTp[0] = c0.point; candSp[0] = s0; candT[0] = 0.0;
-  candD2[0] = dot(c0.point - s0, c0.point - s0);
+  let d0 = dot(c0.point - s0, c0.point - s0);
 
   let c1 = triangle_closest_point(a, b, c, s1);
-  candBary[1] = c1.bary; candTp[1] = c1.point; candSp[1] = s1; candT[1] = 1.0;
-  candD2[1] = dot(c1.point - s1, c1.point - s1);
+  let d1 = dot(c1.point - s1, c1.point - s1);
 
-  {
-    let st = seg_seg_params(a, b, s0, s1);
-    let tp = a + st.x * ab;
-    let sp = s0 + st.y * sd;
-    candBary[2] = vec3<f32>(1.0 - st.x, st.x, 0.0); candTp[2] = tp; candSp[2] = sp; candT[2] = st.y;
-    candD2[2] = dot(tp - sp, tp - sp);
-  }
-  {
-    let st = seg_seg_params(b, c, s0, s1);
-    let tp = b + st.x * (c - b);
-    let sp = s0 + st.y * sd;
-    candBary[3] = vec3<f32>(0.0, 1.0 - st.x, st.x); candTp[3] = tp; candSp[3] = sp; candT[3] = st.y;
-    candD2[3] = dot(tp - sp, tp - sp);
-  }
-  {
-    let st = seg_seg_params(c, a, s0, s1);
-    let tp = c + st.x * (a - c);
-    let sp = s0 + st.y * sd;
-    candBary[4] = vec3<f32>(st.x, 0.0, 1.0 - st.x); candTp[4] = tp; candSp[4] = sp; candT[4] = st.y;
-    candD2[4] = dot(tp - sp, tp - sp);
+  let st2 = seg_seg_params(a, b, s0, s1);
+  let diff2 = (a + st2.x * ab) - (s0 + st2.y * sd);
+  let d2 = dot(diff2, diff2);
+
+  let st3 = seg_seg_params(b, c, s0, s1);
+  let diff3 = (b + st3.x * (c - b)) - (s0 + st3.y * sd);
+  let d3 = dot(diff3, diff3);
+
+  let st4 = seg_seg_params(c, a, s0, s1);
+  let diff4 = (c + st4.x * (a - c)) - (s0 + st4.y * sd);
+  let d4 = dot(diff4, diff4);
+
+  let minD2 = min(d0, min(d1, min(d2, min(d3, d4))));
+  if (minD2 >= maxDistSq) {
+    return TriSegResult(vec3<f32>(1.0, 0.0, 0.0), a, s0, 0.0, minD2);
   }
 
-  var minD2 = candD2[0];
-  for (var k = 1u; k < 5u; k = k + 1u) {
-    minD2 = min(minD2, candD2[k]);
-  }
   let band = 1e-4 * max(minD2, 1e-4);
-  var wSum = 0.0;
-  var outBary = vec3<f32>(0.0);
-  var outTp = vec3<f32>(0.0);
-  var outSp = vec3<f32>(0.0);
-  var outT = 0.0;
-  for (var k = 0u; k < 5u; k = k + 1u) {
-    let diff = candD2[k] - minD2;
-    if (diff < band) {
-      let w = 1.0 - diff / band;
-      wSum = wSum + w;
-      outBary = outBary + w * candBary[k];
-      outTp = outTp + w * candTp[k];
-      outSp = outSp + w * candSp[k];
-      outT = outT + w * candT[k];
-    }
-  }
-  let invW = 1.0 / max(wSum, 1e-12);
-  outBary = outBary * invW;
-  outTp = outTp * invW;
-  outSp = outSp * invW;
-  outT = outT * invW;
+  let invBand = 1.0 / band;
+  let w0 = max(0.0, 1.0 - (d0 - minD2) * invBand);
+  let w1 = max(0.0, 1.0 - (d1 - minD2) * invBand);
+  let w2 = max(0.0, 1.0 - (d2 - minD2) * invBand);
+  let w3 = max(0.0, 1.0 - (d3 - minD2) * invBand);
+  let w4 = max(0.0, 1.0 - (d4 - minD2) * invBand);
+
+  let invW = 1.0 / max(w0 + w1 + w2 + w3 + w4, 1e-12);
+  let outBary = (
+    w0 * c0.bary
+    + w1 * c1.bary
+    + w2 * vec3<f32>(1.0 - st2.x, st2.x, 0.0)
+    + w3 * vec3<f32>(0.0, 1.0 - st3.x, st3.x)
+    + w4 * vec3<f32>(st4.x, 0.0, 1.0 - st4.x)
+  ) * invW;
+  let outT = (w1 + w2 * st2.y + w3 * st3.y + w4 * st4.y) * invW;
+  let outTp = outBary.x * a + outBary.y * b + outBary.z * c;
+  let outSp = s0 + outT * sd;
   return TriSegResult(outBary, outTp, outSp, outT, dot(outTp - outSp, outTp - outSp));
 }
 
@@ -355,10 +385,22 @@ fn friction_grad(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec3<f3
 
 @compute @workgroup_size(64)
 fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let f = gid.x;
-  if (f >= vParams.numSurfFaces || vParams.bodyContactStiffness <= 0.0 || vParams.numColliders == 0u) {
+  if (vParams.bodyContactStiffness <= 0.0 || vParams.numColliders == 0u) {
     return;
   }
+
+  let activeCount = surfColPairs[2u];
+  let pairFallback = surfColPairs[3u] != 0u;
+  if (gid.x >= activeCount) { return; }
+
+  var f = gid.x;
+  var singleColIdx = 0u;
+  if (!pairFallback) {
+    let base = PAIR_HEADER_U32 + gid.x * 2u;
+    f = surfColPairs[base];
+    singleColIdx = surfColPairs[base + 1u];
+  }
+  if (f >= vParams.numSurfFaces) { return; }
 
   let tri = surfFaces[f];
   let t0 = tri.x;
@@ -369,10 +411,19 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flags0 = bitcast<u32>(c0.w);
   if ((flags0 & 0x20008000u) != 0u) { return; }
 
-  let bIdx = (flags0 >> 16u) & 0x0fffu;
-  let cullBase = bIdx * CULL_STRIDE;
-  let cullCount = bodyCull[cullBase];
-  if (cullCount == 0u) { return; }
+  var isOverflow = false;
+  var bFilter = 0xffffffffu;
+  var cullBase = 0u;
+  var loopCount = 1u;
+  if (pairFallback) {
+    let bIdx = (flags0 >> 16u) & 0x0fffu;
+    cullBase = bIdx * CULL_STRIDE;
+    let cullCount = bodyCull[cullBase];
+    if (cullCount == 0u) { return; }
+    isOverflow = cullCount == CULL_OVERFLOW;
+    bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
+    loopCount = select(cullCount, vParams.numColliders, isOverflow);
+  }
 
   let p0 = c0.xyz;
   let p1 = candPin[t1].xyz;
@@ -386,27 +437,30 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   let k = vParams.bodyContactStiffness;
   let vFric = vp.y;
 
-  let isOverflow = cullCount == CULL_OVERFLOW;
-  let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
-  let loopCount = select(cullCount, vParams.numColliders, isOverflow);
-
   // Outward unit face normal fallback when a capsule axis intersects the face plane directly
   let rawFaceN = cross(p1 - p0, p2 - p0);
   let faceNLen = length(rawFaceN);
   let invFaceN = select(vec3<f32>(0.0, 1.0, 0.0), -rawFaceN / faceNLen, faceNLen > 1e-8);
+
+  let triLo = min(p0, min(p1, p2)) - vec3<f32>(r + 1e-5);
+  let triHi = max(p0, max(p1, p2)) + vec3<f32>(r + 1e-5);
+  let triCenter = (p0 + p1 + p2) * (1.0 / 3.0);
+  let triRad = max(length(p0 - triCenter), max(length(p1 - triCenter), length(p2 - triCenter)));
 
   var g0 = vec3<f32>(0.0);
   var g1 = vec3<f32>(0.0);
   var g2 = vec3<f32>(0.0);
 
   for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
-    let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+    let cIdx = select(singleColIdx, select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow), pairFallback);
     let col = colliders[cIdx];
-    if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+    if (pairFallback && isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
 
     let ctype = u32(col.info.x + 0.5);
     // Infinite planes always attain minimum SDF at a triangle vertex; skip completely.
     if (ctype == 0u) { continue; }
+    // Conservative 6-compare per-triangle AABB early-out before closest-feature math
+    if (!collider_aabb_overlaps_tri(col, ctype, triLo, triHi)) { continue; }
 
     var hit = false;
     var weight = 1.0;
@@ -416,8 +470,24 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
     var disp = vec3<f32>(0.0);
 
     if (ctype == 2u) {
-      // Exact triangle-to-capsule-segment closest point
-      let res = closest_tri_segment(p0, p1, p2, col.p0.xyz, col.p1.xyz);
+      // 1. Conservative triangle-bounding-sphere vs capsule-segment early-out
+      let cAb = col.p1.xyz - col.p0.xyz;
+      let cAbSq = dot(cAb, cAb);
+      let cT = select(0.0, clamp(dot(triCenter - col.p0.xyz, cAb) / cAbSq, 0.0, 1.0), cAbSq > 1e-12);
+      let cDiff = triCenter - (col.p0.xyz + cT * cAb);
+      let maxHitR = col.info.w + r;
+      let cMaxR = triRad + maxHitR + 1e-5;
+      if (dot(cDiff, cDiff) >= cMaxR * cMaxR) { continue; }
+      // 2. Conservative 6-FLOP triangle-plane slab early-out
+      if (faceNLen > 1e-8) {
+        let sd0 = dot(col.p0.xyz - p0, invFaceN);
+        let sd1 = dot(col.p1.xyz - p0, invFaceN);
+        let slabR = maxHitR + 1e-5;
+        if ((sd0 > slabR && sd1 > slabR) || (sd0 < -slabR && sd1 < -slabR)) { continue; }
+      }
+      // 3. Exact triangle-to-capsule-segment closest point
+      let res = closest_tri_segment(p0, p1, p2, col.p0.xyz, col.p1.xyz, maxHitR * maxHitR);
+      if (res.distSq >= maxHitR * maxHitR) { continue; }
       let d = sqrt(max(res.distSq, 0.0));
       gap = d - col.info.w;
       if (gap < r) {
@@ -429,7 +499,13 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
           weight = u * u * (3.0 - 2.0 * u);
           hit = weight > 0.0;
           bary = res.bary;
-          normal = select(invFaceN, (res.triPt - res.segPt) / d, d > 1e-6);
+          if (d > 1e-6) {
+            normal = (res.triPt - res.segPt) / d;
+          } else {
+            let mv = 0.5 * ((col.p0.xyz + col.p1.xyz) - (col.prevP0.xyz + col.prevP1.xyz));
+            let mLen = length(mv);
+            normal = select(invFaceN, mv / mLen, mLen > 1e-7);
+          }
           let rad = col.info.w;
           let radLocal = quat_rotate(quat_conj(col.quat), normal * rad);
           let prevC = col.prevP0.xyz + res.segT * (col.prevP1.xyz - col.prevP0.xyz);
@@ -439,6 +515,12 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
     } else if (ctype == 1u) {
+      // Conservative bounding-sphere & plane-slab early-out for spheres
+      let sDiff = triCenter - col.p0.xyz;
+      let maxHitR = col.info.w + r;
+      let sMaxR = triRad + maxHitR + 1e-5;
+      if (dot(sDiff, sDiff) >= sMaxR * sMaxR) { continue; }
+      if (faceNLen > 1e-8 && abs(dot(col.p0.xyz - p0, invFaceN)) > maxHitR + 1e-5) { continue; }
       // Exact triangle-to-sphere closest point
       let cl = triangle_closest_point(p0, p1, p2, col.p0.xyz);
       let sep = cl.point - col.p0.xyz;
@@ -497,7 +579,7 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (hit) {
       let pen = r - gap;
       // 0.5x stiffness accounts for shared interior edges between adjacent triangles
-      let load = (0.5 * k * weight) * (pen / r) * pen;
+      let load = eval_contact_load(pen, r, 0.5 * k * weight);
       var force = -load * normal;
       let muF = min(vFric, col.info.z);
       if (muF > 0.0) {

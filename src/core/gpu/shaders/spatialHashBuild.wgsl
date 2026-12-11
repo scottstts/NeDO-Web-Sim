@@ -33,6 +33,14 @@ struct HashBuildParams {
 
 var<workgroup> smemExt: array<f32, 64>;
 
+fn is_finite_f32(x: f32) -> bool {
+  return (x == x) && (abs(x) < 1e30);
+}
+
+fn is_finite_vec3(v: vec3<f32>) -> bool {
+  return is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z);
+}
+
 fn mod_pos(v: i32, m: i32) -> u32 {
   let r = v % m;
   return u32(select(r, r + m, r < 0));
@@ -65,8 +73,12 @@ fn hash_centers_extent(
         let a = va.xyz;
         let b = candPin[primsU32[p * 4u + 1u]].xyz;
         let c = candPin[primsU32[p * 4u + 2u]].xyz;
-        lo = min(a, min(b, c));
-        hi = max(a, max(b, c));
+        if (!is_finite_vec3(a) || !is_finite_vec3(b) || !is_finite_vec3(c)) {
+          skip = true;
+        } else {
+          lo = min(a, min(b, c));
+          hi = max(a, max(b, c));
+        }
       }
     } else {
       let va = candPin[primsU32[p * 2u]];
@@ -78,8 +90,12 @@ fn hash_centers_extent(
         bFilter = offsetsOut[bodyMetaBase + bIdx * 2u + 0u];
         let a = va.xyz;
         let b = candPin[primsU32[p * 2u + 1u]].xyz;
-        lo = min(a, b);
-        hi = max(a, b);
+        if (!is_finite_vec3(a) || !is_finite_vec3(b)) {
+          skip = true;
+        } else {
+          lo = min(a, b);
+          hi = max(a, b);
+        }
       }
     }
 
@@ -131,7 +147,7 @@ fn hash_keys_histogram(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (p >= params.numPrims) { return; }
 
   let loExt = centers[p * 2u];
-  if (loExt.w < 0.0) {
+  if (!(loExt.w >= 0.0) || !is_finite_f32(loExt.w)) {
     keys[p] = 0xffffffffu;
     return;
   }

@@ -1,7 +1,7 @@
 // Two-way deformable vertex <-> dynamic rigid primitive shape contact & friction.
 // Adds contact gradient (-force) to deformable gradBufAtomic AND equal-and-opposite
 // reaction force & torque to bodyForceTorqueAtomic.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// Storage buffers: 7 (<= 8 WebGPU baseline limit).
 // SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers (upstream algorithms)
 // SPDX-License-Identifier: Apache-2.0
 
@@ -23,6 +23,7 @@ struct RigidCouplingParams {
 @group(0) @binding(4) var<storage, read> shapeWorld: array<vec4<f32>>; // 7 vec4s/shape
 @group(0) @binding(5) var<storage, read_write> gradBufAtomic: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> bodyForceTorqueAtomic: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> bodyRanges: array<vec4<u32>>; // x=vOff, y=vCnt, z=id, w=collisionFilter
 
 fn atomicAddGrad(idx: u32, val: f32) {
   if (val == 0.0) { return; }
@@ -153,7 +154,12 @@ fn rigid_deformable_contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= cParams.numVerts || cParams.numShapes == 0u || cParams.bodyContactStiffness <= 0.0) { return; }
 
   let cVec = candPin[i];
-  if ((bitcast<u32>(cVec.w) & 0x20000000u) != 0u) { return; }
+  let flags = bitcast<u32>(cVec.w);
+  if ((flags & 0x20000000u) != 0u) { return; }
+  let bIdx = (flags >> 16u) & 0x0fffu;
+  let vFilt = bodyRanges[bIdx].w;
+  let vGrp = vFilt & 0xffffu;
+  let vMsk = (vFilt >> 16u) & 0xffffu;
   let x = cVec.xyz;
   let prevX = posMass[i].xyz;
   let vp = vertProps[i];
@@ -164,6 +170,10 @@ fn rigid_deformable_contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
   var gradAcc = vec3<f32>(0.0);
   for (var s = 0u; s < cParams.numShapes; s = s + 1u) {
     let base = s * 7u;
+    let sFilt = bitcast<u32>(shapeWorld[base + 6u].z);
+    let sGrp = sFilt & 0xffffu;
+    let sMsk = (sFilt >> 16u) & 0xffffu;
+    if ((vGrp & sMsk) == 0u || (sGrp & vMsk) == 0u) { continue; }
     let w0 = shapeWorld[base + 0u];
     let curPos = w0.xyz;
     let bodyIdx = bitcast<u32>(w0.w);

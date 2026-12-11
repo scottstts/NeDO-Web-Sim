@@ -26,6 +26,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       '/examples/gelee/index.html',
       '/examples/mecanique/index.html',
       '/examples/cascade/index.html',
+      '/examples/dancer/index.html',
     ]);
 
     // 2. Atelier Nocturne live physics, wind, fabric swap, telemetry & visual check
@@ -614,5 +615,258 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     expect(cascadeInfo.contactOverflowCount).toBe(0);
     expect(cascadeInfo.statsText).toMatch(/fps/);
     await page.goto('about:blank');
+  });
+
+  test('runs Dancer two-layer couture cloth across multiple loops of high-energy Dance 2 with zero NaN, overflow, or leg impalement', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const captureDir = process.env.NEDO_CAPTURE_DIR;
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const onPageErr = (err: Error) => pageErrors.push(err.message);
+    const onConsole = (msg: { type(): string; text(): string }) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    };
+    page.on('pageerror', onPageErr);
+    page.on('console', onConsole);
+
+    await page.goto('/examples/dancer/?dance=dance_03');
+    await page.waitForFunction(
+      () => Boolean((window as unknown as { __dancer?: { ready?: boolean } }).__dancer?.ready),
+      null,
+      { timeout: 60_000 },
+    );
+
+    if (captureDir) {
+      await page.waitForTimeout(950);
+      await page.screenshot({ path: `${captureDir}/dancer-dance2-start.png` });
+    }
+
+    // Drive Dance 2 (`dance_03`, ~10.8s clip) deterministically across TWO full loops (~23s = 5,520 substeps)
+    // sampling diagnostics and leg penetration at key moments of loop 1, loop boundary, and loop 2!
+    const samples = await page.evaluate(async () => {
+      interface DancerHook {
+        activeDanceId: string;
+        clipTime: number;
+        clipDuration: number;
+        loopCount: number;
+        simTime: number;
+        colliderCount: number;
+        gpuErrors: string[];
+        nanEvents: number;
+        bindingModes: () => string[];
+        setPaused: (p: boolean) => void;
+        stepFixed: (substeps: number) => Promise<void>;
+        switchDance: (id: string, fade?: number) => void;
+        diagnostics: () => Promise<{
+          nanDetected: boolean;
+          vtOverflow: number;
+          eeOverflow: number;
+          colliderCullOverflow: number;
+          maxSpeed: number;
+          groupLogScale: [number, number, number][];
+          groupGradRms: number[];
+        }>;
+        checkLegPenetration: () => Promise<{ minGap: number; deepCount: number; worstLabel: string }>;
+        checkBodyPenetration: () => Promise<{
+          minLegTriGap: number;
+          piercedLegTris: number;
+          deepPiercedLegTris: number;
+          worstLegLabel: string;
+          minTorsoTriGap: number;
+          penetratedTorsoTris: number;
+          worstTorsoLabel: string;
+        }>;
+        checkSkinPokeThrough: () => Promise<{
+          pokeCount: number;
+          torsoPokeCount: number;
+          legPokeCount: number;
+          maxPokeDepth: number;
+          worstBindY: number;
+        }>;
+        measureSubstepMs: (batches?: number, substepsPerBatch?: number) => Promise<number>;
+        checkGownStretch: () => Promise<{
+          maxStretchRatio: number;
+          p99StretchRatio: number;
+          minY: number;
+          maxY: number;
+          edgeCount: number;
+        }>;
+        reset: () => Promise<void>;
+      }
+      const d = (window as unknown as { __dancer: DancerHook }).__dancer;
+      d.setPaused(true);
+
+      interface DancerCheckpoint {
+        dance: string;
+        simSec: number;
+        loop: number;
+        clipT: number;
+        nan: boolean;
+        vtOv: number;
+        eeOv: number;
+        cullOv: number;
+        maxLogScale: number;
+        maxSpeed: number;
+        p99Stretch: number;
+        maxStretch: number;
+        minLegTriGap: number;
+        piercedLegTris: number;
+        deepPiercedLegTris: number;
+        worstLegLabel: string;
+        minTorsoTriGap: number;
+        penetratedTorsoTris: number;
+        worstTorsoLabel: string;
+        torsoPokeCount: number;
+        legPokeCount: number;
+        maxPokeDepth: number;
+        worstBindY: number;
+      }
+
+      const checkpoints: DancerCheckpoint[] = [];
+      const sampleCheckpoint = async (dance: string, simSec: number): Promise<DancerCheckpoint> => {
+        const diag = await d.diagnostics();
+        const bodyPen = await d.checkBodyPenetration();
+        const skinPoke = await d.checkSkinPokeThrough();
+        const stretch = await d.checkGownStretch();
+        let maxLs = -Infinity;
+        for (const ls of diag.groupLogScale) {
+          for (const v of ls) maxLs = Math.max(maxLs, v);
+        }
+        const cp: DancerCheckpoint = {
+          dance,
+          simSec,
+          loop: d.loopCount,
+          clipT: Number(d.clipTime.toFixed(2)),
+          nan: diag.nanDetected,
+          vtOv: diag.vtOverflow,
+          eeOv: diag.eeOverflow,
+          cullOv: diag.colliderCullOverflow,
+          maxLogScale: Number(maxLs.toFixed(3)),
+          maxSpeed: Number(diag.maxSpeed.toFixed(2)),
+          p99Stretch: Number(stretch.p99StretchRatio.toFixed(3)),
+          maxStretch: Number(stretch.maxStretchRatio.toFixed(3)),
+          minLegTriGap: Number(bodyPen.minLegTriGap.toFixed(4)),
+          piercedLegTris: bodyPen.piercedLegTris,
+          deepPiercedLegTris: bodyPen.deepPiercedLegTris,
+          worstLegLabel: bodyPen.worstLegLabel,
+          minTorsoTriGap: Number(bodyPen.minTorsoTriGap.toFixed(4)),
+          penetratedTorsoTris: bodyPen.penetratedTorsoTris,
+          worstTorsoLabel: bodyPen.worstTorsoLabel,
+          torsoPokeCount: skinPoke.torsoPokeCount,
+          legPokeCount: skinPoke.legPokeCount,
+          maxPokeDepth: Number(skinPoke.maxPokeDepth.toFixed(4)),
+          worstBindY: Number(skinPoke.worstBindY.toFixed(3)),
+        };
+        checkpoints.push(cp);
+        return cp;
+      };
+
+      const stepsPerSec = Math.round(1 / ((d as unknown as { fixedDt?: number }).fixedDt ?? 1 / 180));
+
+      // 1. Advance 26 seconds of high-energy Dance 2 (2+ full 12.8s loops), sampling EVERY second
+      for (let sec = 1; sec <= 26; sec++) {
+        await d.stepFixed(stepsPerSec);
+        await sampleCheckpoint('dance_02', sec);
+      }
+      const d2SubstepMs = await d.measureSubstepMs(16, 3);
+
+      // 2. Exercise mid-dance reset (must cleanly reset + preroll with zero collar/pin explosion)
+      await d.reset();
+      const afterResetDiag = await d.diagnostics();
+      const afterResetStretch = await d.checkGownStretch();
+      const afterResetPoke = await d.checkSkinPokeThrough();
+
+      // 3. Switch to Dance 1 and advance through a full 12s cycle, sampling EVERY second
+      //    (covers outstretched-arm belly pose, stepping forward, AND t=9s overhead arm raise!)
+      d.switchDance('dance_01', 0.0);
+      await d.reset();
+      for (let sec = 1; sec <= 12; sec++) {
+        await d.stepFixed(stepsPerSec);
+        await sampleCheckpoint('dance_01', sec);
+      }
+
+      // 4. Switch to Dance 3 (dance_04) cleanly and sample 6 seconds
+      d.switchDance('dance_04', 0.5);
+      for (let sec = 1; sec <= 6; sec++) {
+        await d.stepFixed(stepsPerSec);
+        await sampleCheckpoint('dance_04', sec);
+      }
+      (d as unknown as { renderNow?: () => void }).renderNow?.();
+      return {
+        activeDanceId: d.activeDanceId,
+        colliderCount: d.colliderCount,
+        bindingModes: d.bindingModes(),
+        gpuErrors: d.gpuErrors,
+        nanEvents: d.nanEvents,
+        d2SubstepMs: Number(d2SubstepMs.toFixed(3)),
+        checkpoints,
+        afterReset: {
+          nan: afterResetDiag.nanDetected,
+          maxSpeed: afterResetDiag.maxSpeed,
+          p99Stretch: afterResetStretch.p99StretchRatio,
+          maxStretch: afterResetStretch.maxStretchRatio,
+          torsoPokeCount: afterResetPoke.torsoPokeCount,
+        },
+      };
+    });
+
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/dancer-dance2-loop2.png` });
+    }
+
+    page.off('pageerror', onPageErr);
+    page.off('console', onConsole);
+    await page.goto('about:blank');
+
+    expect(pageErrors, 'pageErrors on dancer').toEqual([]);
+    expect(consoleErrors, 'consoleErrors on dancer').toEqual([]);
+    expect(samples.gpuErrors, 'WebGPU uncapturederror on dancer').toEqual([]);
+    expect(samples.nanEvents, 'nanDetected events on dancer').toBe(0);
+    expect(samples.colliderCount).toBe(48);
+    expect(samples.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
+    expect(samples.afterReset.nan, 'mid-dance reset nanDetected').toBe(false);
+    expect(samples.afterReset.maxSpeed, 'mid-dance reset maxSpeed').toBeLessThan(4.0);
+    expect(samples.afterReset.p99Stretch, 'mid-dance reset p99 edge stretch').toBeLessThan(1.20);
+    expect(samples.afterReset.maxStretch, 'mid-dance reset max edge stretch').toBeLessThan(1.5);
+    const d2Cps = samples.checkpoints.filter((c) => c.dance === 'dance_02');
+    const lastD2 = d2Cps[d2Cps.length - 1]!;
+    expect(lastD2.loop, 'completed >= 2 full loops of Dance 2').toBeGreaterThanOrEqual(2);
+
+    const violations: string[] = [];
+    // Guard against severe GPU regressions (e.g. unoptimized analyticSurfaceContact) while tolerating shared-GPU contention
+    if (samples.d2SubstepMs > 12.0) {
+      violations.push(`throughput: d2SubstepMs=${samples.d2SubstepMs}ms (> 12.0ms regression guard)`);
+    }
+    if (samples.afterReset.torsoPokeCount > 0) {
+      violations.push(`afterReset: torsoPokeCount=${samples.afterReset.torsoPokeCount}`);
+    }
+    for (const cp of samples.checkpoints) {
+      const tag = `${cp.dance} t=${cp.simSec}s (clip=${cp.clipT}s loop=${cp.loop})`;
+      if (cp.nan) violations.push(`${tag}: nanDetected`);
+      if (cp.vtOv > 0) violations.push(`${tag}: vtOverflow=${cp.vtOv}`);
+      if (cp.eeOv > 0) violations.push(`${tag}: eeOverflow=${cp.eeOv}`);
+      if (cp.cullOv > 0) violations.push(`${tag}: colliderCullOverflow=${cp.cullOv}`);
+      if (cp.maxLogScale > 2.0) violations.push(`${tag}: maxLogScale=${cp.maxLogScale}`);
+      if (cp.maxSpeed >= 35) violations.push(`${tag}: maxSpeed=${cp.maxSpeed}`);
+      if (cp.p99Stretch >= 1.45) violations.push(`${tag}: p99Stretch=${cp.p99Stretch}`);
+      if (cp.deepPiercedLegTris > 0) {
+        violations.push(`${tag}: deepPiercedLegTris=${cp.deepPiercedLegTris} (${cp.worstLegLabel}: ${cp.minLegTriGap}m)`);
+      }
+      if (cp.piercedLegTris > 0) {
+        violations.push(`${tag}: piercedLegTris=${cp.piercedLegTris} (${cp.worstLegLabel}: ${cp.minLegTriGap}m)`);
+      }
+      if (cp.penetratedTorsoTris > 0) {
+        violations.push(`${tag}: penetratedTorsoTris=${cp.penetratedTorsoTris} (${cp.worstTorsoLabel}: ${cp.minTorsoTriGap}m)`);
+      }
+      if (cp.torsoPokeCount > 0 || cp.legPokeCount > 0) {
+        violations.push(
+          `${tag}: skinPoke(torso=${cp.torsoPokeCount}, leg=${cp.legPokeCount}, max=${(cp.maxPokeDepth * 1000).toFixed(1)}mm @ bindY=${cp.worstBindY}m)`,
+        );
+      }
+    }
+    expect(violations, `Dancer airtight physics/penetration violations (d2SubstepMs=${samples.d2SubstepMs}ms)`).toEqual([]);
   });
 });

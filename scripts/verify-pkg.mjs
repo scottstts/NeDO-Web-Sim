@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -34,6 +34,13 @@ try {
     JSON.stringify({ name: 'consumer-check', private: true, type: 'module' }, null, 2),
   );
   run('npm', ['install', '--no-audit', '--no-fund', tarballPath], consumerDir);
+
+  for (const docFile of ['README.md', 'GUIDE.md', 'llms.txt', 'LICENSE', 'NOTICE']) {
+    const p = join(consumerDir, 'node_modules/nedo-web-sim', docFile);
+    if (!existsSync(p)) {
+      throw new Error(`Expected packaged file missing from tarball: ${docFile}`);
+    }
+  }
 
   console.log('4. Verifying runtime subpath exports, documented APIs & CPU reference simulation...');
   const smokeScript = `

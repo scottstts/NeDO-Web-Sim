@@ -8,6 +8,10 @@ struct DatInitParams {
   numColliders: u32,
   gamma: f32,
   bodyContactRadius: f32,
+  isPredict: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 struct AnalyticCollider {
@@ -22,13 +26,13 @@ struct AnalyticCollider {
 
 @group(0) @binding(0) var<uniform> params: DatInitParams;
 @group(0) @binding(1) var<storage, read> candPin: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> proposed: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> proposed: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(4) var<storage, read_write> dispBuf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> fractionsU32: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> bodyCull: array<u32>;
 
-const CULL_STRIDE: u32 = 32u;
+const CULL_STRIDE: u32 = 128u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
 
 fn filters_match(fA: u32, fB: u32) -> bool {
@@ -40,6 +44,185 @@ fn quat_conj(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   let t = 2.0 * cross(q.xyz, v);
   return v + q.w * t + cross(q.xyz, t);
+}
+
+fn rotate_shortest_arc(u: vec3<f32>, v: vec3<f32>, vec: vec3<f32>) -> vec3<f32> {
+  let d = dot(u, v);
+  if (d > 0.999999) { return vec; }
+  if (d < -0.999999) {
+    let refAxis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(u.x) > 0.9);
+    let a = normalize(cross(u, refAxis));
+    return 2.0 * dot(a, vec) * a - vec;
+  }
+  let q = normalize(vec4<f32>(cross(u, v), 1.0 + d));
+  return quat_rotate(q, vec);
+}
+
+fn collider_moved(c: AnalyticCollider) -> bool {
+  return any(c.p0.xyz != c.prevP0.xyz) || any(c.p1.xyz != c.prevP1.xyz) || any(c.quat != c.prevQuat);
+}
+
+struct SweptSupport {
+  hit: bool,
+  gapPrev: f32,
+  normal: vec3<f32>,
+  surfPt: vec3<f32>,
+}
+
+fn eval_cyl_local_gap(p: vec3<f32>, r: f32, hh: f32) -> f32 {
+  let rd = length(p.xz) - r;
+  let yd = abs(p.y) - hh;
+  if (rd > 0.0 || yd > 0.0) {
+    return length(vec2<f32>(max(rd, 0.0), max(yd, 0.0)));
+  }
+  return max(rd, yd);
+}
+
+fn eval_box_local_gap(p: vec3<f32>, h: vec3<f32>) -> f32 {
+  let q = abs(p) - h;
+  if (q.x > 0.0 || q.y > 0.0 || q.z > 0.0) {
+    return length(max(q, vec3<f32>(0.0)));
+  }
+  return max(q.x, max(q.y, q.z));
+}
+
+fn eval_swept_support(c: AnalyticCollider, p: vec3<f32>, d: vec3<f32>, minGap: f32) -> SweptSupport {
+  let ctype = u32(c.info.x + 0.5);
+  let endPt = p + d;
+  if (ctype == 0u) {
+    let gapPrev = dot(p, c.prevP0.xyz) - c.prevP1.x;
+    let n = c.p0.xyz;
+    let gapNext = dot(endPt, n) - c.p1.x;
+    return SweptSupport(gapPrev > minGap && gapNext < minGap, gapPrev, n, n * c.p1.x);
+  }
+  if (ctype == 1u) {
+    let rVec = p - c.prevP0.xyz;
+    let lenR = length(rVec);
+    let r = c.info.w;
+    let gapPrev = lenR - r;
+    if (gapPrev <= -0.5 * r) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+    let dRel = d - (c.p0.xyz - c.prevP0.xyz);
+    let dRelSq = dot(dRel, dRel);
+    let tau = select(0.0, clamp(-dot(rVec, dRel) / dRelSq, 0.0, 1.0), dRelSq > 1e-12);
+    let q = rVec + tau * dRel;
+    let thr = r + minGap;
+    let ne = endPt - c.p0.xyz;
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), rVec / lenR, lenR > 1e-7);
+    let surfPt = c.p0.xyz + n * r;
+    var hit = false;
+    if (gapPrev > minGap) {
+      let insideNext = dot(ne, ne) < thr * thr;
+      let tunneled = (dot(q, q) < thr * thr) && (dot(n, ne) < 0.0);
+      hit = insideNext || tunneled;
+    } else {
+      // Shallowly inside (-0.5*r < gapPrev <= minGap): only push if collider advances deeper
+      // along the outward normal so retreating/tangential overlapping capsules never interfere.
+      let sNext = dot(n, endPt - surfPt) - minGap;
+      hit = sNext < gapPrev - 1e-4;
+    }
+    if (!hit) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+    return SweptSupport(true, gapPrev, n, surfPt);
+  }
+  if (ctype == 2u) {
+    let pAb = c.prevP1.xyz - c.prevP0.xyz;
+    let pAbSq = dot(pAb, pAb);
+    let t = select(0.0, clamp(dot(p - c.prevP0.xyz, pAb) / pAbSq, 0.0, 1.0), pAbSq > 1e-12);
+    let prevC = c.prevP0.xyz + t * pAb;
+    let rVec = p - prevC;
+    let lenR = length(rVec);
+    let r = c.info.w;
+    let gapPrev = lenR - r;
+    if (gapPrev <= -0.5 * r) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+    let curAb = c.p1.xyz - c.p0.xyz;
+    let curC = c.p0.xyz + t * curAb;
+    let dRel = d - (curC - prevC);
+    let dRelSq = dot(dRel, dRel);
+    let tau = select(0.0, clamp(-dot(rVec, dRel) / dRelSq, 0.0, 1.0), dRelSq > 1e-12);
+    let q = rVec + tau * dRel;
+    let thr = r + minGap;
+    let curAbSq = dot(curAb, curAb);
+    let tNext = select(0.0, clamp(dot(endPt - c.p0.xyz, curAb) / curAbSq, 0.0, 1.0), curAbSq > 1e-12);
+    let curCNext = c.p0.xyz + tNext * curAb;
+    let ne = endPt - curCNext;
+    var n = select(vec3<f32>(0.0, 1.0, 0.0), rVec / lenR, lenR > 1e-7);
+    if (pAbSq > 1e-12 && curAbSq > 1e-12) {
+      n = rotate_shortest_arc(pAb / sqrt(pAbSq), curAb / sqrt(curAbSq), n);
+    }
+    var useC = curC;
+    if (curAbSq > 1e-12 && tNext > 1e-4 && tNext < 0.9999) {
+      let curAxis = curAb / sqrt(curAbSq);
+      let nPerp = n - dot(n, curAxis) * curAxis;
+      let nPerpLen = length(nPerp);
+      if (nPerpLen > 1e-3) {
+        n = nPerp / nPerpLen;
+        useC = curCNext;
+      }
+    }
+    let surfPt = useC + n * r;
+    var hit = false;
+    if (gapPrev > minGap) {
+      let insideNext = dot(ne, ne) < thr * thr;
+      let tunneled = (dot(q, q) < thr * thr) && (dot(n, endPt - useC) < 0.0);
+      hit = insideNext || tunneled;
+    } else {
+      let sNext = dot(n, endPt - surfPt) - minGap;
+      hit = sNext < gapPrev - 1e-4;
+    }
+    if (!hit) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+    return SweptSupport(true, gapPrev, n, surfPt);
+  }
+  if (ctype == 4u) {
+    let l0 = quat_rotate(quat_conj(c.prevQuat), p - c.prevP0.xyz);
+    let r = c.info.w;
+    let hh = c.prevP1.x;
+    let rLen = length(l0.xz);
+    let radDist = rLen - r;
+    let yDist = abs(l0.y) - hh;
+    if (!(radDist > 0.0 || yDist > 0.0)) {
+      return SweptSupport(false, max(radDist, yDist), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0));
+    }
+    let outR = max(radDist, 0.0);
+    let outY = max(yDist, 0.0);
+    let gapPrev = length(vec2<f32>(outR, outY));
+    if (gapPrev <= minGap) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+    let rDir = select(vec2<f32>(1.0, 0.0), l0.xz / rLen, rLen > 1e-7);
+    let sy = select(1.0, -1.0, l0.y < 0.0);
+    let rawN = vec3<f32>(rDir.x * outR, sy * outY, rDir.y * outR);
+    let localN = select(vec3<f32>(0.0, sy, 0.0), rawN / gapPrev, gapPrev > 1e-7);
+    let l1 = quat_rotate(quat_conj(c.quat), endPt - c.p0.xyz);
+    let insideNext = eval_cyl_local_gap(l1, r, hh) < minGap;
+    let midHit = (eval_cyl_local_gap(mix(l0, l1, 0.25), r, hh) < minGap)
+              || (eval_cyl_local_gap(mix(l0, l1, 0.5), r, hh) < minGap)
+              || (eval_cyl_local_gap(mix(l0, l1, 0.75), r, hh) < minGap);
+    if (!(insideNext || (midHit && dot(localN, l1) < 0.0))) {
+      return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0));
+    }
+    let clR = min(rLen, r);
+    let closestLocal = vec3<f32>(rDir.x * clR, clamp(l0.y, -hh, hh), rDir.y * clR);
+    return SweptSupport(true, gapPrev, quat_rotate(c.quat, localN), c.p0.xyz + quat_rotate(c.quat, closestLocal));
+  }
+  // Box
+  let l0 = quat_rotate(quat_conj(c.prevQuat), p - c.prevP0.xyz);
+  let h = c.prevP1.xyz;
+  let qv = abs(l0) - h;
+  if (!(qv.x > 0.0 || qv.y > 0.0 || qv.z > 0.0)) {
+    return SweptSupport(false, max(qv.x, max(qv.y, qv.z)), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0));
+  }
+  let outside = max(qv, vec3<f32>(0.0));
+  let gapPrev = length(outside);
+  if (gapPrev <= minGap) { return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0)); }
+  let s = select(vec3<f32>(1.0), vec3<f32>(-1.0), l0 < vec3<f32>(0.0));
+  let localN = select(vec3<f32>(0.0, 1.0, 0.0), (outside * s) / gapPrev, gapPrev > 1e-7);
+  let l1 = quat_rotate(quat_conj(c.quat), endPt - c.p0.xyz);
+  let insideNext = eval_box_local_gap(l1, h) < minGap;
+  let midHit = (eval_box_local_gap(mix(l0, l1, 0.25), h) < minGap)
+            || (eval_box_local_gap(mix(l0, l1, 0.5), h) < minGap)
+            || (eval_box_local_gap(mix(l0, l1, 0.75), h) < minGap);
+  if (!(insideNext || (midHit && dot(localN, l1) < 0.0))) {
+    return SweptSupport(false, gapPrev, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0));
+  }
+  let closestLocal = clamp(l0, -h, h);
+  return SweptSupport(true, gapPrev, quat_rotate(c.quat, localN), c.p0.xyz + quat_rotate(c.quat, closestLocal));
 }
 
 fn eval_sdf_gap_normal(c: AnalyticCollider, p: vec3<f32>) -> vec4<f32> {
@@ -131,26 +314,92 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   var d = proposed[i].xyz - cur;
 
   // Analytic collider anti-tunneling sliding DAT projection (per-body culled & mask-filtered).
-  // Clamps ONLY the inward normal component into the supporting exterior half-space of each convex
-  // analytic collider, preserving 100% of tangential sliding/rolling motion (no Zeno superglue!).
-  if (!isPinned && dot(d, d) > 0.0 && params.numColliders > 0u) {
+  // Predict pass (isPredict != 0): swept supporting half-space projection from T_prev -> T_next
+  // with pinch-safe weighted averaging, followed by static T_next sliding clamp.
+  if (!isPinned && params.numColliders > 0u) {
     let bIdx = (flags >> 16u) & 0x0fffu;
     let cullBase = bIdx * CULL_STRIDE;
     let cullCount = bodyCull[cullBase];
-    let minGap = 1e-5;
-    let isOverflow = cullCount == CULL_OVERFLOW;
-    let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
-    let loopCount = select(cullCount, params.numColliders, isOverflow);
-    for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
-      let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
-      let col = colliders[cIdx];
-      if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
-      let gn = eval_sdf_gap_normal(col, cur);
-      let s0 = gn.w - minGap;
-      let dn = dot(gn.xyz, d);
-      if (s0 > 0.0 && s0 + dn < 0.0) {
-        let allowedDn = -s0 * params.gamma;
-        d = d + (allowedDn - dn) * gn.xyz;
+    if (cullCount != 0u) {
+      let minGap = 1e-5;
+      let isOverflow = cullCount == CULL_OVERFLOW;
+      let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
+      let loopCount = select(cullCount, params.numColliders, isOverflow);
+
+      if (params.isPredict != 0u) {
+        var swSum = vec3<f32>(0.0);
+        var swW = 0.0;
+        var swHits = 0u;
+        for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+          let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+          let col = colliders[cIdx];
+          if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+          if (!collider_moved(col)) { continue; }
+          let sw = eval_swept_support(col, cur, d, minGap);
+          if (sw.hit) {
+            let sCur = eval_sdf_gap_normal(col, cur).w;
+            let sPrev = sw.gapPrev - minGap;
+            let targetS = select(minGap, max(minGap, sPrev * (1.0 - params.gamma)), sCur > minGap);
+            let sNext = dot(sw.normal, (cur + d) - sw.surfPt) - minGap;
+            if (sNext < targetS) {
+              let push = targetS - sNext;
+              swSum = swSum + (push * push) * sw.normal;
+              swW = swW + push;
+              swHits = swHits + 1u;
+            }
+          }
+        }
+        if (swW > 0.0) {
+          var effW = swW;
+          if (swHits >= 2u) {
+            // Exact orthogonal-corner (e.g. shin + foot ankle) support: divide by projected weight
+            // sum(push_k * max(dot(n_k, u), 0)^2) clamped >= 0.35 * swW so parallel hits stay 1x,
+            // 90-deg L-corners reach 100% clearance along both normals, and opposing pinches cancel.
+            let swLen = length(swSum);
+            if (swLen > 1e-8) {
+              let u = swSum / swLen;
+              var projW = 0.0;
+              for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+                let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+                let col = colliders[cIdx];
+                if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+                if (!collider_moved(col)) { continue; }
+                let sw = eval_swept_support(col, cur, d, minGap);
+                if (sw.hit) {
+                  let sCur = eval_sdf_gap_normal(col, cur).w;
+                  let sPrev = sw.gapPrev - minGap;
+                  let targetS = select(minGap, max(minGap, sPrev * (1.0 - params.gamma)), sCur > minGap);
+                  let sNext = dot(sw.normal, (cur + d) - sw.surfPt) - minGap;
+                  if (sNext < targetS) {
+                    let push = targetS - sNext;
+                    let c = max(dot(sw.normal, u), 0.0);
+                    projW = projW + push * c * c;
+                  }
+                }
+              }
+              effW = max(projW, 0.35 * swW);
+            }
+          }
+          d = d + swSum / effW;
+          // Persist pushed target so subsequent predict DAT sweeps (sw = 1, 2) continue outward
+          // instead of pulling the vertex back into the collider!
+          proposed[i] = vec4<f32>(cur + d, 0.0);
+        }
+      }
+
+      if (dot(d, d) > 0.0) {
+        for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+          let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+          let col = colliders[cIdx];
+          if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+          let gn = eval_sdf_gap_normal(col, cur);
+          let s0 = gn.w - minGap;
+          let dn = dot(gn.xyz, d);
+          if (s0 > 0.0 && s0 + dn < 0.0) {
+            let allowedDn = -s0 * params.gamma;
+            d = d + (allowedDn - dn) * gn.xyz;
+          }
+        }
       }
     }
   }

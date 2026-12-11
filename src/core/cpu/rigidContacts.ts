@@ -1332,9 +1332,12 @@ export function detectRigidContactsCpu(
       colAabbMax = ab.max;
     }
 
+    const colGrp = col.collisionGroup ?? 0xffff;
+    const colMsk = col.collisionMask ?? 0xffff;
     for (let s = 0; s < S; s++) {
       const sh = snaps[s];
       if (sh.kinematic) continue;
+      if ((colGrp & sh.collisionMask) === 0 || (sh.collisionGroup & colMsk) === 0) continue;
       if (!aabbOverlap(colAabbMin, colAabbMax, sh.aabbMin, sh.aabbMax)) continue;
 
       rawBuf.length = 0;

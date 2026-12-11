@@ -42,6 +42,8 @@ export function buildContactExclusionFilters(
   restExclusionRadius = 0,
   edgeEps = 1e-5,
   stitches?: ReadonlyArray<StitchFilterEntry>,
+  vertexRestExclusionRadius?: Float32Array,
+  vertBodyIds?: Uint32Array,
 ): ContactExclusionFilters {
   const numFaces = faces.length / 3;
   const numEdges = edges.length / 2;
@@ -232,10 +234,17 @@ export function buildContactExclusionFilters(
   }
 
   // Optional rest-proximity exclusions (matches upstream SurfaceDetector._add_rest_exclusions)
-  if (restPositions && restExclusionRadius > 0 && (numFaces > 0 || numEdges > 0)) {
-    const r = restExclusionRadius;
-    const rSq = r * r;
+  let maxRestR = restExclusionRadius;
+  if (vertexRestExclusionRadius && vertexRestExclusionRadius.length >= numVertices) {
+    for (let v = 0; v < numVertices; v++) {
+      if (vertexRestExclusionRadius[v] > maxRestR) maxRestR = vertexRestExclusionRadius[v];
+    }
+  }
+  if (restPositions && maxRestR > 0 && (numFaces > 0 || numEdges > 0)) {
+    const r = maxRestR;
     const rPad = r + 1e-6;
+    const vR = vertexRestExclusionRadius && vertexRestExclusionRadius.length >= numVertices ? vertexRestExclusionRadius : null;
+    const vB = vertBodyIds && vertBodyIds.length >= numVertices ? vertBodyIds : null;
 
     // Spatial hash helper for O(N) rest-proximity queries
     const hashKey = (ix: number, iy: number, iz: number): number =>
@@ -290,13 +299,19 @@ export function buildContactExclusionFilters(
                     fHi[f * 3 + 2] < loZ || fLo[f * 3 + 2] > hiZ) continue;
                 const t0 = faces[f * 3], t1 = faces[f * 3 + 1], t2 = faces[f * 3 + 2];
                 if (v === t0 || v === t1 || v === t2) continue;
+                const sameBody = !vB || vB[v] === vB[t0];
+                const pairR =
+                  vR && sameBody
+                    ? Math.max(restExclusionRadius, vR[v], vR[t0], vR[t1], vR[t2])
+                    : restExclusionRadius;
+                if (pairR <= 0) continue;
                 const cl = triangleClosestPoint(
                   restPositions[t0 * 3], restPositions[t0 * 3 + 1], restPositions[t0 * 3 + 2],
                   restPositions[t1 * 3], restPositions[t1 * 3 + 1], restPositions[t1 * 3 + 2],
                   restPositions[t2 * 3], restPositions[t2 * 3 + 1], restPositions[t2 * 3 + 2],
                   px, py, pz,
                 );
-                if (cl.d2 < rSq) fSet.add(f);
+                if (cl.d2 < pairR * pairR) fSet.add(f);
               }
             }
           }
@@ -355,6 +370,12 @@ export function buildContactExclusionFilters(
                     eHi[e1 * 3 + 2] < loZ || eLo[e1 * 3 + 2] > hiZ) continue;
                 const b0 = edges[e1 * 2], b1 = edges[e1 * 2 + 1];
                 if (a0 === b0 || a0 === b1 || a1 === b0 || a1 === b1) continue;
+                const sameBody = !vB || vB[a0] === vB[b0];
+                const pairR =
+                  vR && sameBody
+                    ? Math.max(restExclusionRadius, vR[a0], vR[a1], vR[b0], vR[b1])
+                    : restExclusionRadius;
+                if (pairR <= 0) continue;
                 const cl = closestEdgeEdge(
                   restPositions[a0 * 3], restPositions[a0 * 3 + 1], restPositions[a0 * 3 + 2],
                   restPositions[a1 * 3], restPositions[a1 * 3 + 1], restPositions[a1 * 3 + 2],
@@ -362,7 +383,7 @@ export function buildContactExclusionFilters(
                   restPositions[b1 * 3], restPositions[b1 * 3 + 1], restPositions[b1 * 3 + 2],
                   edgeEps,
                 );
-                if (cl.d2 < rSq) {
+                if (cl.d2 < pairR * pairR) {
                   eeSets[e0].add(e1);
                   eeSets[e1].add(e0);
                 }

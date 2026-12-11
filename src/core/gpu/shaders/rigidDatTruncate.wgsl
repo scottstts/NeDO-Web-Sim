@@ -1,5 +1,5 @@
 // Anti-tunneling DAT truncation of deformable vertices against dynamic rigid primitive shapes.
-// Storage buffers: 4 (<= 8 WebGPU baseline limit).
+// Storage buffers: 5 (<= 8 WebGPU baseline limit).
 
 struct RigidDatParams {
   numVerts: u32,
@@ -13,6 +13,7 @@ struct RigidDatParams {
 @group(0) @binding(2) var<storage, read> dispBuf: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> shapeWorld: array<vec4<f32>>; // 7 vec4s/shape
 @group(0) @binding(4) var<storage, read_write> fractionsU32: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read> bodyRanges: array<vec4<u32>>; // x=vOff, y=vCnt, z=id, w=collisionFilter
 
 fn quat_conj(q: vec4<f32>) -> vec4<f32> { return vec4<f32>(-q.xyz, q.w); }
 
@@ -69,15 +70,24 @@ fn rigid_dat_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= params.numVerts || params.numShapes == 0u) { return; }
 
   let flags = bitcast<u32>(candPin[i].w);
-  if ((flags & 0x8001u) != 0u) { return; }
+  if ((flags & 0x20008001u) != 0u) { return; }
   let d = dispBuf[i].xyz;
   if (dot(d, d) <= 0.0) { return; }
+
+  let bIdx = (flags >> 16u) & 0x0fffu;
+  let vFilt = bodyRanges[bIdx].w;
+  let vGrp = vFilt & 0xffffu;
+  let vMsk = (vFilt >> 16u) & 0xffffu;
 
   let cur = candPin[i].xyz;
   var tMin = 1.0;
   let minGap = 1e-5;
   for (var s = 0u; s < params.numShapes; s = s + 1u) {
     let base = s * 7u;
+    let sFilt = bitcast<u32>(shapeWorld[base + 6u].z);
+    let sGrp = sFilt & 0xffffu;
+    let sMsk = (sFilt >> 16u) & 0xffffu;
+    if ((vGrp & sMsk) == 0u || (sGrp & vMsk) == 0u) { continue; }
     let curPos = shapeWorld[base + 0u].xyz;
     let curRot = shapeWorld[base + 1u];
     let packed = bitcast<u32>(shapeWorld[base + 2u].w);

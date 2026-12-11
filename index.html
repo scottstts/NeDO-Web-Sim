@@ -82,6 +82,7 @@
       .gelee { --accent: #f2a7b5; --num: rgba(60, 40, 50, 0.6); --art: url('/assets/gelee.jpg'); }
       .mecanique { --accent: #cba55c; --art: url('/assets/mecanique.jpg'); }
       .cascade { --accent: #d98245; --num: rgba(34, 36, 40, 0.72); --art: url('/assets/cascade.jpg'); }
+      .dancer { --accent: #d9c29c; --art: url('/assets/dancer.jpg'); }
 
       footer { margin-top: 72px; color: var(--faint); font-size: 12px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 
@@ -98,14 +99,14 @@
         <div class="eyebrow">nedo-web-sim · WebGPU deformable &amp; rigid physics</div>
         <h1>Cloth, gel and mechanism,<br /><em>solved on the GPU.</em></h1>
         <p>
-          Four interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
-          compute, penetration-safe contact, multi-instance pooled soft bodies, rigid articulations coupled two-way
-          to cloth and soft bodies, and rendering through Three.js
+          Five interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
+          compute, penetration-safe contact, kinematic character cloth, multi-instance pooled soft bodies, rigid
+          articulations coupled two-way to cloth and soft bodies, and rendering through Three.js
           <code>WebGPURenderer</code>. Requires a WebGPU-capable browser.
         </p>
       </header>
 
-      <h2>Showcases <span>04</span></h2>
+      <h2>Showcases <span>05</span></h2>
       <section class="features">
         <a class="feature atelier" href="/examples/atelier/index.html">
           <div class="art"><div class="num">01</div></div>
@@ -147,10 +148,20 @@
             <span class="launch">Launch <i>→</i></span>
           </div>
         </a>
+        <a class="feature dancer" href="/examples/dancer/index.html">
+          <div class="art"><div class="num">05</div></div>
+          <div class="body">
+            <div class="kicker">Character · Couture Cloth</div>
+            <h3>Dancer</h3>
+            <p>A full-length silk satin slit evening gown and semi-sheer chiffon cape sweep seamlessly around a 46-collider dancing mannequin across three looping choreographies.</p>
+            <div class="tags"><span>swept DAT</span><span>kinematicInterpolation</span><span>46 colliders</span><span>analyticSurfaceContact</span><span>ThreeSyncGroup</span></div>
+            <span class="launch">Launch <i>→</i></span>
+          </div>
+        </a>
       </section>
 
       <footer>
-        <span>Apache-2.0 · NeDO &amp; NeDORigid checkpoints · all geometry, textures and lighting generated in code</span>
+        <span>Apache-2.0 · NeDO &amp; NeDORigid checkpoints · procedural materials, textures and lighting</span>
         <span>SI units · fixed-step WebGPU compute</span>
       </footer>
     </div>

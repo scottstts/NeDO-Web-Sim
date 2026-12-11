@@ -11,6 +11,7 @@ struct NnStageParams {
 }
 
 const MIN_LOG_SCALE: f32 = -20.0;
+const MAX_LOG_SCALE: f32 = 2.0;
 const W_SCALE0_W: u32 = 104068u;
 const W_SCALE0_B: u32 = 113284u;
 const W_SCALE2_W: u32 = 113380u;
@@ -77,9 +78,13 @@ fn nn_scale_head(
     for (var k = 0u; k < 96u; k = k + 1u) {
       z = fma(smem[k], weights[W_SCALE2_W + k * 3u + c], z);
     }
-    let ctrl = 2.0 * tanh(clamp(z * 0.5, -20.0, 20.0)) - 1.0;
+    let zFinite = (z == z) && (abs(z) < 1e30);
+    let ctrl = select(0.0, 2.0 * tanh(clamp(z * 0.5, -20.0, 20.0)) - 1.0, zFinite);
     let prev = groupState[g];
-    smemOut[c] = max(prev[c] + ctrl, MIN_LOG_SCALE);
+    let prevVal = prev[c];
+    let prevFinite = (prevVal == prevVal) && (abs(prevVal) < 1e30);
+    let prevSafe = select(-9.0, prevVal, prevFinite);
+    smemOut[c] = clamp(prevSafe + ctrl, MIN_LOG_SCALE, MAX_LOG_SCALE);
   }
   workgroupBarrier();
 

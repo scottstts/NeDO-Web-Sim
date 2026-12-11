@@ -1,7 +1,7 @@
 # NeDO Web Physics Library — Architecture & Design Document
 
 **Status:** Shipped Architecture & Living Technical Specification (`nedo-web-sim`, Apache-2.0 — Deformable Phases 1–4 + `NeDORigid` Phases 0–4 complete and verified)  
-**Last Synced:** 9 December 2026  
+**Last Synced:** 11 December 2026  
 **Upstream References:**
 - [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0) — deformable `NeDO` & Newton-derived DAT
 - [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733` (Apache-2.0) — `NeDORigid`, plain-penalty joints & rigid contacts  
@@ -112,9 +112,10 @@ At each fixed physics substep `dt` (default `1 / 300 s`), given current position
      - Optional `tetInversionGuard` (default `true`): adds a smooth C¹ soft cubic barrier below $J_{\text{soft}} = \max(2.5\,J_{\min}, 0.15)$ plus exact cubic-Bézier **Tet-DAT** truncation (`datTruncateTet.wgsl`) clamping any candidate step where $J(t) < J_{\min}$ (default `0.05`).
    - **Contact Barrier & Smoothed Coulomb Friction ($E_{\text{collider}}, E_{\text{contact}}$)**:
      - Per-body configurable `contactRadius` (stored in `vertProps.w`, falling back to world `clothContactRadius` / `bodyContactRadius`).
-     - For gap $d < r$: $p = r - d$, $\text{load} = k (p / r) p$, $E = \frac{1}{3}\text{load}\cdot p$, $\nabla E_{\text{normal}} = -\text{load}\,\mathbf{n}$.
+     - For gap $d < r$: let $p = r - d$. For $0 < p \le 2r$ (covering all normal cloth and heavy soft-body static equilibria bit-identically to upstream): $\text{load} = k (p / r) p$, $E = \frac{1}{3}\text{load}\cdot p$, $\nabla E_{\text{normal}} = -\text{load}\,\mathbf{n}$. For deep kinematic penetration $p > 2r$, the load transitions $C^1$-continuously to a bounded $\tanh$ tail $\text{load}(p) = 4kr + 8kr\tanh((p - 2r)/(2r)) < 12kr$ so transient collider pinches or extreme impalement cannot inject quadratic energy blowups.
      - Tangential relative displacement $u_t = u - (u\cdot\mathbf{n})\mathbf{n}$, $s = \|u_t\|$, smoothing $\epsilon = \epsilon_{\text{fric}}\Delta t$:
        - $f'(s) = \mu_f\,\text{load} \cdot \min(s/\epsilon, 1)(2 - \min(s/\epsilon, 1))$ for $s < \epsilon$, else $\mu_f\,\text{load}$.
+     - Rayleigh `strainDamping` ($\beta > 0$) smoothly saturates extreme Green-Lagrange strain/deformation norms ($\|\Delta E\| > 6$, $\|F\| > 4$ cloth / $5$ tet) — bit-identical for normal strains ($\le 280\%$) while preventing cubic $O(\|F\|^3/\Delta t)$ overflow under violent transient stretching.
    - **Soft Springs / Grab / Stitching ($E_{\text{spring}}$)**:
      - Weighted point/patch/barycentric spring (1–4 vertices with weights $\sum w_k = 1$, anchor $x_a = \sum w_k x_k$, velocity damping $c$, and optional `maxForce` cap $F_{\max}$):
        $r = x_a - p_{\text{target}}$, $f_{\text{spring}} = k r$ clamped to $\|f_{\text{spring}}\| \le F_{\max}$, $f_{\text{damp}} = (c / \Delta t)(x_a - x_a^{\text{prev}})$, $\nabla_{v_k} E = w_k (f_{\text{spring}} + f_{\text{damp}})$.
@@ -144,7 +145,7 @@ For each solver iteration $k = 0 \dots K-1$, every vertex $i$ belongs to a solve
    - $\bar{z}_g = \frac{1}{|g|} \sum_{i \in g} z_i \in \mathbb{R}^{96}$.
 6. **Scale Controller & Update**:
    - $c_g = 2\tanh\!\big((S_2\,\mathrm{SiLU}(S_1 \bar{z}_g + b_{S1}) + b_{S2}) / 2\big) - 1 \in (-3, 1)^3$.
-   - $\ell^{\text{new}}_g = \max(\ell_g + c_g,\, -20.0)$.
+   - $\ell^{\text{new}}_g = \mathrm{clamp}(\ell_g + c_g,\, -20.0,\, 2.0)$ (`NEDO_MAX_LOG_SCALE = 2.0`, with non-finite guards on $\bar{z}_g$ and $\ell_g$ so runaway scale escalation $\exp(\ell) \to \infty$ is structurally impossible while preserving full dynamic range up to $\approx 7.39\text{ m}$).
    - $\Delta x^{\text{proposed}}_i = \exp(\ell^{\text{new}}_g) \odot d_i$.
 7. **Pin Enforcement, DAT Truncation & History Commit**:
    - Apply pins to $x^{(k)} + \Delta x^{\text{proposed}}$.
@@ -228,7 +229,7 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 [GPU CommandEncoder]
   For each substep (1..maxSubsteps):
     0. reduce_body_aabbs + cull_body_broadphase (+ apply_broadphase_wake when sleeping)
-       -> tight per-body world AABBs, swept analytic collider culling (up to 30/body + overflow fallback),
+       -> tight per-body world AABBs (NaN-guarded), swept analytic collider culling (up to 126/body + overflow counter `colliderCullOverflow` & fallback),
           mask-aware inter-body overlap -> spatial-hash participation & immediate GPU sleep auto-wake
     1. predict_step            -> inertial, adaptive target (respecting pins & active-mask sleep)
     2. If DAT enabled:
@@ -269,20 +270,21 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
 
 - **Async Per-Device Pipeline Cache (`pipelineCache.ts`)**: `GPUShaderModule`s and `GPUComputePipeline`s are cached per `GPUDevice` via a `WeakMap` and compiled in parallel via `createComputePipelineAsync()` for the `core` group at `createWorld()` time, with optional pre-warming via `world.warmPipelines(['tet', 'cloth', 'selfContact', 'trimesh', 'skinning', 'telemetry', 'analyticSurface', 'rigid'])` and lazy on-demand compilation for unused feature groups.
 - **1 Compute Pass per Frame (Multi-Substep + Render Export)**: All substeps (`1..maxSubsteps`) plus render export execute inside a **single** `GPUComputePassEncoder` (`nn_scale_head` clears `poolBuckets` and `groupStats` in-place after reading; cloth stretching + bending corner gathers are fused into `gather_corner_grad_pair`; `nnProposeCommitNoDat.wgsl` and `nnProposeDatInit.wgsl` fuse GNN proposal with either direct commit or DAT initialization, eliminating the `proposed` round-trip).
-- **Adaptive Spatial Hash (`2,048` vs `32,768` cells) & Fused Face+Edge Scan**:
+- **Adaptive Spatial Hash (`2,048` vs `32,768` cells), NaN Containment & Fused Face+Edge Scan**:
   - Small/medium scenes (`<= 2,048` total surface primitives) automatically select the `16×16×7` (`2,048`-cell) hash tier and scan BOTH face and edge histograms simultaneously in **1 dispatch** (`scan_single_2048`).
   - Larger scenes (`> 2,048` primitives) select the `32×32×31` (`32,768`-cell) tier and scan both histograms in **3 fused dispatches** (`wgId.y = 0, 1`).
-  - **Scale-Safe Mixed-Scale Hashing & Broadphase Skipping**: `spatialHashBuild.wgsl` caps cell extent at `max(queryRadius * 8.0, 0.12)` and routes oversized coarse triangles/edges to the dedicated oversized bucket so coarse curtains never inflate `cellSize` for fine soft bodies. Per-body AABB overlap + `collisionGroup`/`collisionMask` broadphase (`bodyAabbReduce.wgsl` + `bodyBroadphaseCull.wgsl`) skips separated `selfContact: false`/sleeping bodies from spatial-hash insertion/query and zeros all indirect hash/contact dispatches when zero bodies require spatial hashing.
+  - **Scale-Safe Mixed-Scale Hashing, NaN Containment & Broadphase Skipping**: `spatialHashBuild.wgsl`, `spatialHashQuery{Vt,Ee}.wgsl`, and `bodyAabbReduce.wgsl` guard all vertex coordinates with explicit `is_finite` checks and inverted reject tests (`!(...)`) so non-finite primitives are skipped instead of poisoning the oversized bucket or causing cross-body pair-overflow storms. `spatialHashBuild.wgsl` caps cell extent at `max(queryRadius * 8.0, 0.12)` and routes oversized coarse triangles/edges to the dedicated oversized bucket so coarse curtains never inflate `cellSize` for fine soft bodies. Per-body AABB overlap + `collisionGroup`/`collisionMask` broadphase (`bodyAabbReduce.wgsl` + `bodyBroadphaseCull.wgsl`, `CULL_STRIDE = 128`, `CULL_MAX_COLS = 126` overlapping colliders/body with explicit `colliderCullOverflow` counter in `refreshFlag[2]`) skips separated `selfContact: false`/sleeping bodies from spatial-hash insertion/query and zeros all indirect hash/contact dispatches when zero bodies require spatial hashing.
   - Per-body `selfContact: false` skips intra-body VT/EE pairs in `query_vt`/`query_ee` while preserving inter-body collisions.
-  - `contact.refreshMode: 'substep'` runs 1 broadphase build per substep + 1 predict DAT sweep and skips per-iteration conditional broadphase dispatches (vs. `'dat-exact'` default).
-- **Spatially Sorted Query + Direct Pair Emission + Explicit Overflow Reporting**:
-  - `query_ee` traverses edges in spatially sorted `hashOrder` order (`tid -> e0`) so SIMDgroups share buckets and deduplicates undirected pairs via `row > tid` (skipping ~13 of 27 neighbor buckets with `end <= tid + 1`). Both `query_vt` and `query_ee` perform sequential packed-AABB rejection before fetching `surfFaces`/`surfEdges`/`candPin`, then run exact distance tests ahead of binary-search `k`-ring topological filtering.
+  - `contact.refreshMode: 'substep'` runs 1 broadphase build per substep (executed **after** `predict` DAT + swept collider pushes when `dat === true`, using the prior snapshot for `predict` and rebuilding once on first step / topology / reset / enable / filter / wake) + 1 predict DAT sweep and skips per-iteration conditional broadphase dispatches (vs. `'dat-exact'` default).
+- **Spatially Sorted Query + Direct Pair Emission + Explicit Overflow & NaN Monitoring**:
+  - `query_ee` traverses edges in spatially sorted `hashOrder` order (`tid -> e0`) so SIMDgroups share buckets, deduplicates undirected pairs via `row > tid` (skipping ~13 of 27 neighbor buckets with `end <= tid + 1`), and tightens per-axis neighbor cell bounds `[minC..maxC]` using `halfMaxExt = max(0.0, 0.5 * (cell - r)) + 1e-6` clamped to `[c - 1, c + 1]` for mixed-scale meshes. Both `query_vt` and `query_ee` hoist `filterRowPtr` once per thread, perform sequential packed-AABB rejection and binary-search `k`-ring topological filtering before fetching random `candPin` vertex positions, and only then run exact point-triangle / segment-segment distance tests.
   - Active pairs are emitted directly via `slot = atomicAdd(&pairCounts[kind], 1u)`. If `slot >= capacity`, `atomicAdd(&overflowCounts[kind], 1u)` increments—never silently hidden.
-  - Async diagnostic poll after submit inspects `overflowCounts`: if non-zero, fires `world.on('contactOverflow', info)` AND automatically grows pair buffer capacity `2×` before the next frame!
-- **Tet-DAT Inversion Guard, Gated DAT Retry Sweeps & Analytic Collider DAT**:
+  - Non-blocking 24-byte `overflowStagingBuf` monitor piggybacks `diagU32[2]` (`nanFlag`) and `refreshFlag[2]` (`colliderCullOverflow`) alongside VT/EE/rigid overflow counters: automatically emits `world.on('nanDetected', ...)` during normal GPU stepping, suppresses pair-buffer auto-growth during a `NaN` storm, and otherwise fires `world.on('contactOverflow', info)` AND grows pair buffer capacity `2×` before the next frame.
+- **Tet-DAT Inversion Guard, Twist-Free Swept Kinematic DAT & Substep Interpolation**:
   - `datTruncateTet.wgsl` checks every tetrahedron's cubic volume polynomial $J(t) = \det(F(t))$ along the linear step $x^{(k)} \to x^{\text{proposed}}$ using Bernstein convex-hull fast rejection and monotone critical-point bisection, writing `atomicMin` into `fractionsU32` whenever $J(t) < J_{\min}$.
   - Optional predict DAT retry sweeps (`sw = 1, 2`) gate vertex init, VT/EE pair truncation (`indirectArgs[24..29]`), and commit on `didRefresh` from the prior sweep so inactive retries are 0-workgroup GPU no-ops.
-  - For every analytic collider (`plane`, `sphere`, `capsule`, `box`, `cylinder`), computes signed distance $g_0$ at $x^{(k)}$ and outward normal $n$ (accounting for kinematic collider sweep from $T_{\text{prev}}$ to $T_{\text{next}}$), projecting ONLY the inward normal component of displacement into the collider's exterior supporting half-space with factor $\gamma = 0.85$ so fast moving colliders do not tunnel while preserving 100% of tangential rolling/sliding (preventing Zeno's-paradox tangential sticking at `minGap = 1e-5`). When `contact.analyticSurfaceContact: true` is enabled (`energyAnalyticSurface.wgsl` + `datAnalyticSurface.wgsl`, mirrored identically on `cpu-ref`), `capsule` and `sphere` colliders evaluate exact triangle–segment / triangle–point closest-point contacts and energy-dissipative normal-only sliding DAT projection (with cancellation-free cross-product segment projection, convex near-tie blending, C¹ vertex-collar fades, and pinned-vertex DAT exemption) so thin rods, pegs, and small spheres do not skewer coarse triangles, while `box` and `cylinder` colliders use 4-point face sampling (3 edge midpoints + centroid; sufficiently small boxes/cylinders narrower than half-edge spacing can still pass between samples).
+  - **Twist-free swept kinematic analytic DAT** (`datInit.wgsl`, `nnProposeDatInit.wgsl`, `datAnalyticSurface.wgsl`, `datCommit.wgsl`, `DatInitParams` 32B with `isPredict`): during `isPredict` (`sw == 0`), evaluates collider motion $T_{\text{prev}} \to T_{\text{next}}$ by testing the relative-motion segment against the previous collider surface (catching both centerline impalement, $> 2r$ pass-through, and shallowly-penetrating advancing sweeps `-0.5r < gapPrev <= minGap` without false pushes from retreating or distant joints), transporting capsule normals via twist-free `rotate_shortest_arc(prevAxisHat, curAxisHat, n)`, and combining simultaneous kinematic pushes with orthogonal-corner-preserving, pinch-safe projected weighting so 90° limb joints clear 100% while scissor-closing walls cancel safely. Pinned vertices enforce `frac = 1.0` in `datCommit.wgsl` / `datRef.ts` so animated collars/cuffs never detach from `pinTargets` under cloth self-contact. During optimizer iterations (`isPredict == 0`), projects only the inward normal component into the supporting half-space with factor $\gamma = 0.85$ while preserving tangential rolling/sliding. When `contact.analyticSurfaceContact: true` is enabled (`analyticSurfaceCull.wgsl` + `energyAnalyticSurface.wgsl` + `datAnalyticSurface.wgsl`, mirrored identically on `cpu-ref`), a 1×/substep broadphase pass (`analytic_surface_cull`) emits only overlapping `(faceIdx, colliderIdx)` candidate pairs with conservative swept slack into `surfColPairs` (falling back losslessly to per-face `bodyCull` scanning if capacity overflows), driving all downstream `energyAnalyticSurface` and `datAnalyticSurface` passes via `dispatchWorkgroupsIndirect` (with retry sweeps gated on `indirectArgs[12]` via `analytic_surface_cull_gate` and tilted swept triangles using exact proportional vertex distribution). Each pair applies conservative AABB + bounding-sphere + 6-FLOP triangle-plane slab early-outs before register-unrolled exact triangle–segment / triangle–point closest-point evaluation for `capsule` and `sphere` (and 4-point face sampling for `box`/`cylinder`).
+  - **Built-in `kinematicInterpolation: true`** (`WorldOptions`): when `advance()`/`step()` executes `count > 1` substeps inside a single `GPUCommandEncoder`, linearly interpolates kinematic collider positions and updated `setPinTargets()` targets and hemisphere-slerps collider quaternions across substeps with zero per-frame allocations (preserving exact capsule lengths and single-submit batching).
 - **GPU Telemetry & Zero-Atomic Cofactor Skinning**:
   - `bodyTelemetry.wgsl` (`8` storage buffers `<= 8`) runs 1 workgroup per body to reduce center of mass, total mass, mean velocity, kinetic energy, max speed, world AABB, contact vertex count, grounded mass fraction, and total contact load into an 80-byte-per-body persistent staging buffer (`world.readTelemetry()`, flushing pending collider/flag/filter/patch updates before reading and zeroing dynamic/contact fields on disabled bodies).
   - `renderSkin.wgsl` supports both `'recompute'` (area-weighted deformed mesh normals, default) and zero-atomic O(V) `'cofactor'` normals (`normalize(cof(F) · n_rest)`), reducing 72,361-vertex barycentric skinning from `0.247 ms` to `0.053 ms/frame` on Apple M5 WebGPU.
@@ -552,6 +554,8 @@ Single npm package with clean subpath exports and optional `three` peer dependen
 
 ```text
 nedo-web-sim/
+├── GUIDE.md                            # Bundled downstream integration cookbook (shipped in npm tarball)
+├── llms.txt                            # Compact agent & developer API index (shipped in npm tarball)
 ├── docs/
 │   ├── nedo-web-agent-brief.md         # Original engineering brief (historical input)
 │   └── design.md                       # This architecture & living design document
@@ -563,7 +567,7 @@ nedo-web-sim/
 │   ├── verify-pkg.mjs                  # npm pack + clean isolated consumer verifier
 │   └── vite-test-server.mjs            # Local Vite server helper for Playwright harness
 ├── assets/
-│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg, cascade.jpg
+│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg, cascade.jpg, dancer.jpg
 │   └── weights/
 │       ├── nedo-2026-12-05.{fp32,fp16}.nedw + .manifest.json
 │       ├── nedo-rigid-pr8.{fp32,fp16}.nedw + .manifest.json
@@ -619,6 +623,7 @@ nedo-web-sim/
 │   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
 │   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, grabbable pendulum + silk, weight + cushion
 │   ├── cascade/                        # Multi-instance sunlit atrium: 40 pooled orbs + linen hammock + 38 colliders + RenderPipeline/GTAO/Bloom/AgX
+│   ├── dancer/                         # Full-length unified silk satin gown + sheer chiffon cape on a 46-collider animated dancer (kinematicInterpolation + swept DAT + analyticSurfaceContact)
 │   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
 │   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures
@@ -749,8 +754,13 @@ To support dynamic rigid bodies, multi-body stacking, articulated chains/gripper
 
 ### 11.4 Production Verification & WebGPU Resource Budget (Phase 4)
 
-- **Zero-Stall Readback & Three.js Binding**:
-  - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation across both `WebGPURenderer` and `WebGLRenderer`.
+- **Zero-Stall Readback, Live Topology Migration & Three.js Binding**:
+  - `rigidFinalize.wgsl` packs `[pos, quat, linVel, angVel]` per body into `bodyReadback`, copied to a 3-slot non-blocking `MAP_READ` ring after each compute pass (when stepped via `world.step()`, `world.advance()`, or `ThreeSyncGroup.stepAndSync()`) so `body.getPosition()` / `getRotation()` and `createThreeRigidBinding(body, object3D)` stay synchronous and zero-allocation across both `WebGPURenderer` and `WebGLRenderer`.
+  - Runtime rigid topology rebuilds (`addRigidBody`, `removeRigidBody`, `addJoint`, `joint.setEnabled`, `addAttachment`, `attachment.*`, or coupled deformable add/remove) perform GPU-to-GPU `copyBufferToBuffer` migration of surviving bodies' live poses, velocities, readback state, and 3-step parallel-transported history (`histRot`/`histData`) before retiring old buffers, preventing silent t=0 teleports on both WebGPU and `cpu-ref`.
+  - Removing the last deformable body tears down deformable GPU/CPU topology cleanly (`GpuSolverBackend.clearTopology()`, `cpuState = null`) while seamlessly switching surviving rigid bodies to `standaloneColliders`.
+- **Kinematic Substep Interpolation, Bulk AnimDrive Springs & Safe Buffer Retirement**:
+  - When `kinematicInterpolation: true`, `World` interpolates analytic/trimesh colliders (including `plane.setTransform` normal rotation and hemisphere-aligned quaternion slerp), pinned vertex targets (2-bit deduplicated `pinMovedMark` preventing duplicate patches or overflow), and spring/grab targets (`SpringHandle.setTarget`, `GrabHandle.setTarget`, bulk zero-alloc `World.setSpringTargets()`) continuously across arbitrary `step(N)` spans (including `N > 16` chunk boundaries). Every kinematic mutator accepts `KinematicTransformOptions` (`{ teleport?: boolean }`) for instantaneous resets/cuts, and `body.reset()` atomically resets `pinTargets`/`prevPinTargets`.
+  - Mid-encoder dynamic buffer growth (`uploadArena`, `analyticColliders`, `standaloneColliders`, `springsBuf`, `stitchesBuf`, `vertexPatchOps`) uses a 2-encoder generation retirement ring (`encodeRetiredCurr`/`encodeRetiredPrev`) flushed strictly after `queue.submit()` in `schedulePostSubmitTasks()` (or across 2 subsequent encoders in bare `encodeStep()` loops) so no buffer referenced by an open `GPUCommandEncoder` is ever destroyed prematurely.
 - **WebGPU Resource Budget**:
   - All `src/core/gpu/shaders/rigid*.wgsl` compute stages stay strictly within WebGPU's baseline `<= 8` storage buffers per stage and execute inside one shared `GPUComputePassEncoder` alongside deformable steps (using command-order uniform staging and deferred retirement for dynamic buffer growth).
 - **Verification Coverage**:

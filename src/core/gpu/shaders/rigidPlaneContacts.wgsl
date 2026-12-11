@@ -118,6 +118,9 @@ fn rigid_plane_contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
   let w6 = shapeWorld[base + 6u];
   let ke = w6.x;
   let kd = w6.y;
+  let shFilt = bitcast<u32>(w6.z);
+  let shGrp = shFilt & 0xffffu;
+  let shMsk = (shFilt >> 16u) & 0xffffu;
 
   var sumF = vec3<f32>(0.0);
   var sumT = vec3<f32>(0.0);
@@ -127,6 +130,10 @@ fn rigid_plane_contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (col.info.y < 0.5) { continue; }
     let ctype = u32(col.info.x + 0.5);
     if (ctype != 0u) { continue; } // planes only
+    let colFilt = bitcast<u32>(col.p0.w);
+    let colGrp = colFilt & 0xffffu;
+    let colMsk = (colFilt >> 16u) & 0xffffu;
+    if ((colGrp & shMsk) == 0u || (shGrp & colMsk) == 0u) { continue; }
 
     let n = col.p0.xyz;
     let offset = col.p1.x;

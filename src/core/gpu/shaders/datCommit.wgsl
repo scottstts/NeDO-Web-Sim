@@ -31,7 +31,9 @@ fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((flags & 0x8000u) != 0u) { return; }
   let isPinned = (flags & 1u) != 0u;
   let point = cur.xyz;
-  let frac = bitcast<f32>(fractionsU32[i]);
+  // Pinned vertices are kinematic Dirichlet boundary conditions: never let cloth/rigid DAT
+  // truncation detach a pinned collar/cuff/anchor from its pinTarget.
+  let frac = select(bitcast<f32>(fractionsU32[i]), 1.0, isPinned);
   let direction = dispBuf[i].xyz * frac;
 
   let refP = refPos[i].xyz;

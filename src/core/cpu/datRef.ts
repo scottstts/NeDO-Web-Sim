@@ -180,6 +180,10 @@ export function detectSelfContactPairsCpu(
   const numFaces = surfFaces.length / 4;
   const numEdges = surfEdges.length / 2;
 
+  const isFinitePt = (x: number, y: number, z: number): boolean =>
+    Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) &&
+    Math.abs(x) < 1e12 && Math.abs(y) < 1e12 && Math.abs(z) < 1e12;
+
   // Precompute face AABBs
   const fLo = new Float32Array(numFaces * 3);
   const fHi = new Float32Array(numFaces * 3);
@@ -193,6 +197,14 @@ export function detectSelfContactPairsCpu(
     const a = aIdx * 3;
     const b = surfFaces[f * 4 + 1] * 3;
     const c = surfFaces[f * 4 + 2] * 3;
+    if (
+      !isFinitePt(pos[a], pos[a + 1], pos[a + 2]) ||
+      !isFinitePt(pos[b], pos[b + 1], pos[b + 2]) ||
+      !isFinitePt(pos[c], pos[c + 1], pos[c + 2])
+    ) {
+      fDisabled[f] = 1;
+      continue;
+    }
     fLo[f * 3] = Math.min(pos[a], pos[b], pos[c]);
     fLo[f * 3 + 1] = Math.min(pos[a + 1], pos[b + 1], pos[c + 1]);
     fLo[f * 3 + 2] = Math.min(pos[a + 2], pos[b + 2], pos[c + 2]);
@@ -209,14 +221,15 @@ export function detectSelfContactPairsCpu(
     const allowSelf = vertAllowSelf[v] !== 0;
     const vBody = vertBodyIds[v];
     const px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
+    if (!isFinitePt(px, py, pz)) continue;
     const loX = px - rAabb, loY = py - rAabb, loZ = pz - rAabb;
     const hiX = px + rAabb, hiY = py + rAabb, hiZ = pz + rAabb;
 
     for (let f = 0; f < numFaces; f++) {
       if (fDisabled[f]) continue;
-      if (fHi[f * 3] < loX || fLo[f * 3] > hiX ||
-          fHi[f * 3 + 1] < loY || fLo[f * 3 + 1] > hiY ||
-          fHi[f * 3 + 2] < loZ || fLo[f * 3 + 2] > hiZ) {
+      if (!(fHi[f * 3] >= loX && fLo[f * 3] <= hiX &&
+            fHi[f * 3 + 1] >= loY && fLo[f * 3 + 1] <= hiY &&
+            fHi[f * 3 + 2] >= loZ && fLo[f * 3 + 2] <= hiZ)) {
         continue;
       }
       const fBody = surfFaces[f * 4 + 3];
@@ -238,7 +251,7 @@ export function detectSelfContactPairsCpu(
         pos[t2 * 3], pos[t2 * 3 + 1], pos[t2 * 3 + 2],
         px, py, pz,
       );
-      if (cl.d2 >= rSq) continue;
+      if (!(cl.d2 < rSq)) continue;
       if (isFiltered(vtExcluded, v, f)) continue;
       vtList.push(v, f);
     }
@@ -256,6 +269,13 @@ export function detectSelfContactPairsCpu(
     }
     const a = aIdx * 3;
     const b = surfEdges[e * 2 + 1] * 3;
+    if (
+      !isFinitePt(pos[a], pos[a + 1], pos[a + 2]) ||
+      !isFinitePt(pos[b], pos[b + 1], pos[b + 2])
+    ) {
+      eDisabled[e] = 1;
+      continue;
+    }
     eLo[e * 3] = Math.min(pos[a], pos[b]);
     eLo[e * 3 + 1] = Math.min(pos[a + 1], pos[b + 1]);
     eLo[e * 3 + 2] = Math.min(pos[a + 2], pos[b + 2]);
@@ -277,9 +297,9 @@ export function detectSelfContactPairsCpu(
 
     for (let e1 = e0 + 1; e1 < numEdges; e1++) {
       if (eDisabled[e1]) continue;
-      if (eHi[e1 * 3] < loX || eLo[e1 * 3] > hiX ||
-          eHi[e1 * 3 + 1] < loY || eLo[e1 * 3 + 1] > hiY ||
-          eHi[e1 * 3 + 2] < loZ || eLo[e1 * 3 + 2] > hiZ) {
+      if (!(eHi[e1 * 3] >= loX && eLo[e1 * 3] <= hiX &&
+            eHi[e1 * 3 + 1] >= loY && eLo[e1 * 3 + 1] <= hiY &&
+            eHi[e1 * 3 + 2] >= loZ && eLo[e1 * 3 + 2] <= hiZ)) {
         continue;
       }
       const b0 = surfEdges[e1 * 2];
@@ -301,7 +321,7 @@ export function detectSelfContactPairsCpu(
         pos[b1 * 3], pos[b1 * 3 + 1], pos[b1 * 3 + 2],
         edgeEps,
       );
-      if (cl.d2 >= rSq) continue;
+      if (!(cl.d2 < rSq)) continue;
       if (isFiltered(eeExcluded, e0, e1)) continue;
       eeList.push(e0, e1);
     }
@@ -687,6 +707,7 @@ export function datProjectCpu(
   colliderProject?: (vid: number, cx: number, cy: number, cz: number, disp: Float32Array, offset: number) => void,
   tetGuard?: CpuTetDatGuard | null,
   surfaceColliderProject?: (current: Float32Array, disp: Float32Array) => void,
+  rigidDatTruncate?: (current: Float32Array, disp: Float32Array, fractions: Float32Array) => void,
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -697,7 +718,7 @@ export function datProjectCpu(
     const dy = proposed[o + 1] - current[o + 1];
     const dz = proposed[o + 2] - current[o + 2];
     disp[o] = dx; disp[o + 1] = dy; disp[o + 2] = dz;
-    if (!pinned[i] && (dx * dx + dy * dy + dz * dz > 0) && colliderProject) {
+    if (!pinned[i] && colliderProject) {
       colliderProject(i, current[o], current[o + 1], current[o + 2], disp, o);
     }
     fractions[i] = 1.0;
@@ -705,6 +726,10 @@ export function datProjectCpu(
 
   if (surfaceColliderProject) {
     surfaceColliderProject(current, disp);
+  }
+
+  if (rigidDatTruncate) {
+    rigidDatTruncate(current, disp, fractions);
   }
 
   if (tetGuard && tetGuard.tets.length > 0) {
@@ -892,7 +917,7 @@ export function datProjectCpu(
   for (let i = 0; i < N; i++) {
     const o = i * 3;
     const px = current[o], py = current[o + 1], pz = current[o + 2];
-    const frac = fractions[i];
+    const frac = pinned[i] ? 1.0 : fractions[i];
     const dx = disp[o] * frac, dy = disp[o + 1] * frac, dz = disp[o + 2] * frac;
     let budget = 1.0;
     if (refPos && !pinned[i] && budgetRadius > 0) {

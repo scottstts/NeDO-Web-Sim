@@ -42,6 +42,7 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
       proposed[i] = vec4<f32>(pt, 0.0);
     } else {
       candPin[i] = vec4<f32>(pt, bitcast<f32>(flags));
+      proposed[i] = vec4<f32>(pt, 0.0);
     }
     return;
   }
@@ -72,6 +73,7 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     proposed[i] = vec4<f32>(targetPos, 0.0);
   } else {
     candPin[i] = vec4<f32>(targetPos, bitcast<f32>(flags));
+    proposed[i] = vec4<f32>(targetPos, 0.0);
   }
 }
 

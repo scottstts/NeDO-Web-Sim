@@ -54,13 +54,18 @@ fn reduce_body_aabbs(
       for (var i = lane; i < vCnt; i = i + 128u) {
         let gv = vOff + i;
         let p = posMass[gv].xyz;
-        lo = min(lo, p);
-        hi = max(hi, p);
-        if (!isInactive) {
-          let vFlags = bitcast<u32>(candPin[gv].w);
-          let pNext = select(p + velCurr[gv].xyz * dt, pinTargets[gv].xyz, (vFlags & 1u) != 0u);
-          lo = min(lo, pNext);
-          hi = max(hi, pNext);
+        if (p.x == p.x && p.y == p.y && p.z == p.z && abs(p.x) < 1e30 && abs(p.y) < 1e30 && abs(p.z) < 1e30) {
+          lo = min(lo, p);
+          hi = max(hi, p);
+          if (!isInactive) {
+            let vFlags = bitcast<u32>(candPin[gv].w);
+            let pNext = select(p + velCurr[gv].xyz * dt, pinTargets[gv].xyz, (vFlags & 1u) != 0u);
+            if (pNext.x == pNext.x && pNext.y == pNext.y && pNext.z == pNext.z &&
+                abs(pNext.x) < 1e30 && abs(pNext.y) < 1e30 && abs(pNext.z) < 1e30) {
+              lo = min(lo, pNext);
+              hi = max(hi, pNext);
+            }
+          }
         }
       }
     }

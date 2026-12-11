@@ -7,6 +7,7 @@ import * as Nedo from '../../src/index.ts';
 import * as NedoThree from '../../src/three/index.ts';
 import * as NedoWebGL from '../../src/webgl/index.ts';
 import * as NedoTesting from '../../src/testing/index.ts';
+import * as NedoWeights from '../../src/weights/index.ts';
 
 declare global {
   interface Window {
@@ -17,6 +18,7 @@ declare global {
       NedoThree: typeof NedoThree;
       NedoWebGL: typeof NedoWebGL;
       NedoTesting: typeof NedoTesting;
+      NedoWeights: typeof NedoWeights;
       ready: boolean;
     };
   }
@@ -29,5 +31,6 @@ window.__nedoHarness = {
   NedoThree,
   NedoWebGL,
   NedoTesting,
+  NedoWeights,
   ready: true,
 };

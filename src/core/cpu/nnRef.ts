@@ -7,6 +7,7 @@
 import type { CSRGraph } from '../mesh/topology.ts';
 import {
   NEDO_LAYER_NORM_EPS,
+  NEDO_MAX_LOG_SCALE,
   NEDO_MIN_LOG_SCALE,
   NEDO_WIDTH,
   WEIGHT_OFFSETS,
@@ -159,15 +160,17 @@ export function nedoForwardRef(
     const g = groupIds ? groupIds[i] : 0;
     groupVertCount[g]++;
     if (pinned[i] === 0) {
-      groupFreeCount[g]++;
       const gx = gradient[i * 3];
       const gy = gradient[i * 3 + 1];
       const gz = gradient[i * 3 + 2];
-      rawGradient[i * 3] = gx;
-      rawGradient[i * 3 + 1] = gy;
-      rawGradient[i * 3 + 2] = gz;
-      const p = Math.max(Math.abs(gx), Math.abs(gy), Math.abs(gz));
-      if (p > groupPeak[g]) groupPeak[g] = p;
+      if (Number.isFinite(gx) && Number.isFinite(gy) && Number.isFinite(gz) && Math.abs(gx) < 1e30 && Math.abs(gy) < 1e30 && Math.abs(gz) < 1e30) {
+        groupFreeCount[g]++;
+        rawGradient[i * 3] = gx;
+        rawGradient[i * 3 + 1] = gy;
+        rawGradient[i * 3 + 2] = gz;
+        const p = Math.max(Math.abs(gx), Math.abs(gy), Math.abs(gz));
+        if (p > groupPeak[g]) groupPeak[g] = p;
+      }
     }
   }
 
@@ -339,8 +342,18 @@ export function nedoForwardRef(
       W, 3, 'none',
     );
     for (let c = 0; c < 3; c++) {
-      const controller = 2.0 * Math.tanh(tmpScaleOut[c] * 0.5) - 1.0;
-      nextLogScale[g * 3 + c] = Math.max(history.logScale[g * 3 + c] + controller, NEDO_MIN_LOG_SCALE);
+      const zOut = tmpScaleOut[c];
+      const prev = history.logScale[g * 3 + c];
+      if (!Number.isFinite(zOut) || !Number.isFinite(prev)) {
+        const safePrev = Number.isFinite(prev) ? prev : -9.0;
+        nextLogScale[g * 3 + c] = Math.min(NEDO_MAX_LOG_SCALE, Math.max(safePrev, NEDO_MIN_LOG_SCALE));
+      } else {
+        const controller = 2.0 * Math.tanh(zOut * 0.5) - 1.0;
+        nextLogScale[g * 3 + c] = Math.min(
+          NEDO_MAX_LOG_SCALE,
+          Math.max(prev + controller, NEDO_MIN_LOG_SCALE),
+        );
+      }
     }
   }
 

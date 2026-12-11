@@ -38,6 +38,7 @@ export {
   type GrabOptions,
   type StitchDescriptor,
   type GPUBufferViewSlice,
+  type KinematicTransformOptions,
   type BodyReadbackStreamOptions,
   type BodyReadbackStream,
   type GrabHandle,

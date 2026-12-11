@@ -83,6 +83,7 @@ export function evalTriangleStretching(
   let energy = area * density;
 
   let s00 = 0, s11 = 0, s01 = 0;
+  let fViscScale = 1.0;
   if (prevPos && strainDamping > 0 && invDt > 0) {
     const pax = prevPos[j * 3] - prevPos[i * 3];
     const pay = prevPos[j * 3 + 1] - prevPos[i * 3 + 1];
@@ -92,15 +93,23 @@ export function evalTriangleStretching(
     const pbz = prevPos[k * 3 + 2] - prevPos[i * 3 + 2];
     const fp0x = pax * dm00 + pbx * dm10, fp0y = pay * dm00 + pby * dm10, fp0z = paz * dm00 + pbz * dm10;
     const fp1x = pax * dm01 + pbx * dm11, fp1y = pay * dm01 + pby * dm11, fp1z = paz * dm01 + pbz * dm11;
-    const d00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
-    const d11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
-    const d01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
+    let d00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
+    let d11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
+    let d01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
+    // Bit-exact for normal strains (<= ~280% stretch); saturate extreme snags to prevent O(||F||^3 / dt) FP32 overflow
+    const dNorm = Math.sqrt(d00 * d00 + d11 * d11 + 2.0 * d01 * d01);
+    if (dNorm > 6.0) {
+      const sc = 6.0 / dNorm;
+      d00 *= sc; d11 *= sc; d01 *= sc;
+    }
+    const fNorm = Math.sqrt(inv);
+    if (fNorm > 4.0) fViscScale = 4.0 / fNorm;
     const tr = d00 + d11;
     const rate = area * strainDamping * invDt;
     energy += rate * (mu * (d00 * d00 + d11 * d11 + 2.0 * d01 * d01) + 0.5 * bulk * tr * tr);
-    s00 = rate * (2.0 * mu * d00 + bulk * tr);
-    s11 = rate * (2.0 * mu * d11 + bulk * tr);
-    s01 = rate * (2.0 * mu * d01);
+    s00 = rate * (2.0 * mu * d00 + bulk * tr) * fViscScale;
+    s11 = rate * (2.0 * mu * d11 + bulk * tr) * fViscScale;
+    s01 = rate * (2.0 * mu * d01) * fViscScale;
   }
 
   if (gradOut) {
@@ -320,23 +329,36 @@ export function evalTetStableNeoHookean(
     const fp1x = pe0x * d01 + pe1x * d11 + pe2x * d21, fp1y = pe0y * d01 + pe1y * d11 + pe2y * d21, fp1z = pe0z * d01 + pe1z * d11 + pe2z * d21;
     const fp2x = pe0x * d02 + pe1x * d12 + pe2x * d22, fp2y = pe0y * d02 + pe1y * d12 + pe2y * d22, fp2z = pe0z * d02 + pe1z * d12 + pe2z * d22;
 
-    const e00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
-    const e11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
-    const e22 = 0.5 * ((f2x * f2x + f2y * f2y + f2z * f2z) - (fp2x * fp2x + fp2y * fp2y + fp2z * fp2z));
-    const e01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
-    const e02 = 0.5 * ((f0x * f2x + f0y * f2y + f0z * f2z) - (fp0x * fp2x + fp0y * fp2y + fp0z * fp2z));
-    const e12 = 0.5 * ((f1x * f2x + f1y * f2y + f1z * f2z) - (fp1x * fp2x + fp1y * fp2y + fp1z * fp2z));
+    let e00 = 0.5 * ((f0x * f0x + f0y * f0y + f0z * f0z) - (fp0x * fp0x + fp0y * fp0y + fp0z * fp0z));
+    let e11 = 0.5 * ((f1x * f1x + f1y * f1y + f1z * f1z) - (fp1x * fp1x + fp1y * fp1y + fp1z * fp1z));
+    let e22 = 0.5 * ((f2x * f2x + f2y * f2y + f2z * f2z) - (fp2x * fp2x + fp2y * fp2y + fp2z * fp2z));
+    let e01 = 0.5 * ((f0x * f1x + f0y * f1y + f0z * f1z) - (fp0x * fp1x + fp0y * fp1y + fp0z * fp1z));
+    let e02 = 0.5 * ((f0x * f2x + f0y * f2y + f0z * f2z) - (fp0x * fp2x + fp0y * fp2y + fp0z * fp2z));
+    let e12 = 0.5 * ((f1x * f2x + f1y * f2y + f1z * f2z) - (fp1x * fp2x + fp1y * fp2y + fp1z * fp2z));
+    let frobSq = e00 * e00 + e11 * e11 + e22 * e22 + 2.0 * (e01 * e01 + e02 * e02 + e12 * e12);
+    const dNorm = Math.sqrt(frobSq);
+    if (dNorm > 6.0) {
+      const sc = 6.0 / dNorm;
+      e00 *= sc; e11 *= sc; e22 *= sc; e01 *= sc; e02 *= sc; e12 *= sc;
+      frobSq = 36.0;
+    }
+    const fNorm = Math.sqrt(
+      f0x * f0x + f0y * f0y + f0z * f0z +
+      f1x * f1x + f1y * f1y + f1z * f1z +
+      f2x * f2x + f2y * f2y + f2z * f2z,
+    );
+    const fScale = fNorm > 5.0 ? 5.0 / fNorm : 1.0;
     const tr = e00 + e11 + e22;
     const rate = strainDamping * invDt;
-    const frobSq = e00 * e00 + e11 * e11 + e22 * e22 + 2.0 * (e01 * e01 + e02 * e02 + e12 * e12);
     density += rate * (mu * frobSq + 0.5 * lam * tr * tr);
     const twoMu = 2.0 * mu;
-    s00 = rate * (twoMu * e00 + lam * tr);
-    s11 = rate * (twoMu * e11 + lam * tr);
-    s22 = rate * (twoMu * e22 + lam * tr);
-    s01 = rate * (twoMu * e01);
-    s02 = rate * (twoMu * e02);
-    s12 = rate * (twoMu * e12);
+    const rateS = rate * fScale;
+    s00 = rateS * (twoMu * e00 + lam * tr);
+    s11 = rateS * (twoMu * e11 + lam * tr);
+    s22 = rateS * (twoMu * e22 + lam * tr);
+    s01 = rateS * (twoMu * e01);
+    s02 = rateS * (twoMu * e02);
+    s12 = rateS * (twoMu * e12);
   }
   const energy = volume * density;
 
@@ -382,16 +404,34 @@ export function evalTetStableNeoHookean(
   return energy;
 }
 
-/** C^2 cubic contact barrier potential & normal load (exact match to upstream contact.py). */
+/**
+ * C^2 cubic contact barrier potential & normal load for normal penetration `0 < pen <= 2*r`
+ * (bit-identical to upstream `contact.py`, covering both light cloth and heavy soft-body static equilibria),
+ * transitioning C^1-continuously to a bounded hyperbolic-tangent tail for deep kinematic penetration
+ * (`pen > 2*r`, asymptotic max load `12*k*r`) so fast sweeps or pinches never spike NeDO's global group RMS.
+ */
 export function evalContactPotential(
   distance: number,
   radius: number,
   stiffness: number,
 ): { energy: number; load: number } {
-  const pen = Math.max(radius - distance, 0.0);
-  if (pen <= 0.0) return { energy: 0, load: 0 };
-  const load = stiffness * (pen / radius) * pen;
-  return { energy: (load * pen) / 3.0, load };
+  const pen = radius - distance;
+  if (!(pen > 0.0)) return { energy: 0, load: 0 };
+  const pen0 = 2.0 * radius;
+  if (pen <= pen0) {
+    const load = stiffness * (pen / radius) * pen;
+    return { energy: (load * pen) / 3.0, load };
+  }
+  const extra = pen - pen0;
+  const cap = 2.0 * radius;
+  const u = extra / cap;
+  const th = Math.tanh(u);
+  const logCosh = u + Math.log(0.5 * (1.0 + Math.exp(-2.0 * u)));
+  const load0 = 4.0 * stiffness * radius;
+  const energy0 = (8.0 * stiffness * radius * radius) / 3.0;
+  const load = load0 + 4.0 * stiffness * cap * th;
+  const energy = energy0 + load0 * extra + 4.0 * stiffness * cap * cap * logCosh;
+  return { energy, load };
 }
 
 /** IPC-style C^1 smoothed Coulomb friction work & tangent gradient. */

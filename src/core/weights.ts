@@ -16,6 +16,11 @@ export const NEDO_RIGID_PARAM_COUNT = 455_048;
 export const NEDO_DEFORMABLE_LOCAL_PARAM_COUNT = 113_380;
 export const NEDO_LAYER_NORM_EPS = 1e-5;
 export const NEDO_MIN_LOG_SCALE = -20.0;
+/**
+ * Upper safety ceiling on NeDO `log_scale` (`exp(2.0) ≈ 7.39 m/iter`).
+ * Unreachable in any valid physical step; prevents unbounded `scale_head` drift into `exp(+89) = Infinity`.
+ */
+export const NEDO_MAX_LOG_SCALE = 2.0;
 
 export type NedoModelKind = 'deformable-v1' | 'rigid' | 'deformable-local';
 export type NedoScaleResponse = 'original' | 'log_reciprocal';

@@ -1,0 +1,111 @@
+# nedo-web-sim — Agent & Developer Quick Reference
+
+> WebGPU-native deformable cloth, volumetric tetrahedral soft-body, rigid-body, and articulated physics engine powered by pretrained NeDO & NeDORigid neural optimizers (handwritten WGSL, zero ML runtime, optional Three.js WebGPU/WebGL integration).
+>
+> Full task recipes, character-rigging checklist, and troubleshooting: read `GUIDE.md` (shipped in this package alongside `README.md` and `dist/**/*.d.ts`).
+
+## Subpath Exports
+
+- `nedo-web-sim`: `createWorld`, `probeCapabilities`, `ClothPresets`, `SoftBodyPresets`, `createClothGrid`, `createTetBox`, `createTetSphere`, `validateClothMesh`, `validateTetMesh`, `weldSurfaceMesh`, `computeBarycentricEmbedding`, `createTetSurfaceSocket`, `createClothSurfaceSocket`, `sampleSurfaceSocket`, error classes (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`).
+- `nedo-web-sim/three`: `createThreeBinding`, `createThreeRigidBinding`, `createThreeSyncGroup`, `getWebGPUDevice`, `isThreeWebGPURenderer`, `createGeometryFromCloth`, `createGeometryFromTetMesh` (optional peer dep `three >= 0.180.0`).
+- `nedo-web-sim/webgl`: `AsyncReadbackBridge`, `createWebGLReadbackBridge` (non-blocking 3-slot `MAP_READ` ring for raw WebGL2 / Canvas).
+- `nedo-web-sim/weights`: `loadDefaultWeights`, `loadRigidWeights`, `loadLocalDeformableWeights` (exported `.nedw` v2 artifact; `createWorld({ weights })` requires `modelKind === 'deformable-v1'`), and bundled `.nedw` URLs (`DEFAULT_WEIGHTS_{FP32,FP16}_URL`, `RIGID_WEIGHTS_{FP32,FP16}_URL`, `LOCAL_DEFORMABLE_WEIGHTS_{FP32,FP16}_URL`).
+- `nedo-web-sim/testing`: CPU reference solver & `countTriangleIntersections` / tet-inversion diagnostics.
+
+## Pick Your Configuration (Task → Exact Settings)
+
+| Workload | `fixedDt` | `solverIterations` | Key `createWorld()` / Body Flags |
+| --- | :---: | :---: | --- |
+| **Static cloth drape / curtains** | `1/300` | `5` | `precision: 'auto'`, `contact: { refreshMode: 'dat-exact' }`, `weldSurfaceMesh()` + `renderToSim` |
+| **Animated character / avatar clothing** | `1/180` | `4–5` | `kinematicInterpolation: true`, `contact: { refreshMode: 'dat-exact', analyticSurfaceContact: true, bodyContactRadius: 0.008–0.01, queryRadius: 0.014, restExclusionRadius: 0.016 }`, `~2,000–2,500` sim verts, `createThreeSyncGroup` |
+| **Volumetric soft body + high-res skin** | `1/300` | `5` | `contact: { refreshMode: 'substep', tetInversionGuard: true }`, `selfContact: false` on convex solids, `computeBarycentricEmbedding()` + `normalMode: 'recompute'` or `'cofactor'` |
+| **Articulated rigid + two-way coupling** | `1/240` | `6` (`rigid.iterations: 10`) | `rigid: { iterations: 10 }`, `preloadPipelines: ['rigid', 'cloth', ...]`, `createThreeRigidBinding()` |
+| **Many pooled bodies (10–40+)** | `1/240` | `5` | One shared `World`, `enabled: false` pool, `body.setEnabled(true)` + `body.reset()`, `sleeping: { enabled: true }`, `createThreeSyncGroup({ autoUpdateBounds: true })` |
+| **Three.js `WebGLRenderer`** | `1/300` | `5` | Omit `device` in `createWorld()`; `createThreeBinding()` auto-uses `'webgl-async-ring'` (1-frame async latency) |
+
+## Top 10 Downstream Mistakes (Read Before Coding)
+
+1. **Capsule `collider.setTransform(midpoint, deltaQuat)` takes a DELTA quaternion, NOT raw world bone quaternion!**
+   - A `capsule` created from bind endpoints `(a, b, radius)` stores rest half-vector `restHalf = 0.5 * (b - a)`.
+   - Every frame pass `midpoint = 0.5 * (aNow + bNow)` and `deltaQuat = qNow * qBindInv` (or shortest-arc `quatFromUnitVectors(restDir, curDir)`). Passing raw `bone.getWorldQuaternion()` tilts the capsule wrong!
+   - `sphere`: `setTransform(center)`. `box` / `cylinder`: `setTransform(center, worldQuat)`. `trimesh`: `setTransform(position, worldQuat)` or `updateMeshPositions(pos)`.
+2. **Keep `refreshMode: 'dat-exact'` (default) for cloth and multi-layer fabrics.**
+   - Setting `refreshMode: 'substep'` disables mid-substep spatial-hash refreshes and DAT displacement-sphere budgets (`budgetR = 0`). Use `'substep'` ONLY for compact convex soft bodies (`selfContact: false`) or slow, low-contact scenes.
+3. **Enable `kinematicInterpolation: true` for animated characters driven at 60 Hz (and pass `{ teleport: true }` on resets/cuts).**
+   - Pose all kinematic colliders, `body.setPinTargets()`, and bulk AnimDrive springs (`world.setSpringTargets()`) ONCE per render frame, then call `syncGroup.advanceAndSync(dt)` (or `syncGroup.stepAndSync(substeps)`). The engine linearly interpolates positions/pins/springs and hemisphere-slerps collider rotations across all substeps inside **1** `GPUCommandEncoder` + **1** `queue.submit()`. Do NOT write manual `for (substep) world.step(1)` loops.
+   - On resets or pose teleports, call `body.reset()` (which atomically resets `pinTargets` & `prevPinTargets`) and pass `{ teleport: true }` (`KinematicTransformOptions`) to `collider.setTransform()`, `setPinTargets()`, `setSpringTargets()`, and `spring.setTarget()` so nothing sweeps across the jump.
+4. **Enable `contact.analyticSurfaceContact: true` for character limbs (ankles/feet/fingers), thin rods, bars, or pegs.**
+   - Default `false` tests collider SDFs at mesh vertices (upstream CPU parity oracle). Enabling `analyticSurfaceContact: true` (and adding `'analyticSurface'` to `preloadPipelines`) runs a 1×/substep GPU indirect `(face, collider)` pair list (`analyticSurfaceCull.wgsl`) + register-unrolled exact triangle–segment contact & swept DAT so ankles, feet, fingers, and pegs never skewer through coarse triangles. Keep `restExclusionRadius > queryRadius` when using `restExclusionRadius` so adjacent 2-ring mesh neighbors don't flood VT/EE pairs.
+5. **Always weld UV seams on Three.js / GLTF cloth meshes.**
+   - Raw Three.js / GLTF geometries duplicate vertices along UV seams, which will tear open in physics. Call `const w = weldSurfaceMesh(positions, triangles, 1e-4)`, pass `w.simPositions` + `w.simTriangles` to `addCloth()`, and pass `renderToSim: w.renderToSim` to `createThreeBinding()`.
+6. **Three.js `WebGPURenderer` startup order matters.**
+   - Call `await renderer.init()`, pass `device: getWebGPUDevice(renderer)` to `createWorld()`, add meshes to `scene`, then call `await renderer.compileAsync(scene, camera); renderer.render(scene, camera);` BEFORE running preroll or `binding.update()` so Three.js allocates vertex `GPUBuffer`s upfront (set pooled meshes `visible = true` during that warmup render, then hide).
+7. **Check SI units — never pass Pa for cloth `triKe` or g/m² for `density`!**
+   - Cloth `density`: `0.08–0.55 kg/m²` (NOT g/m²!). `triKe`: `5–50 N/m`, `triKa`: `10–100 N/m`, `edgeKe`: `1e-4–3e-3 N·m`, `dampingRate`: `0.1–1.0 1/s`, `strainDamping`: `0.0005–0.005 s`.
+   - Soft body `density`: `200–2000 kg/m³`, `youngModulus`: `10_000–500_000 Pa`, `poissonRatio`: `0.2–0.46`, `strainDamping`: `0.0005–0.005 s`.
+8. **Keep colliders clear of pinned cloth rings & avoid deep overlapping colliders.**
+   - Never embed pinned waist/collar vertices inside a body collider (maintain `>= bodyContactRadius + 5 mm` clearance) and avoid overlapping sibling limb capsules by `> 20 mm`.
+   - For looping Three.js `AnimationClip`s, ensure frame-to-frame quaternion hemisphere continuity (`qPrev.dot(qCurr) < 0` negate) so slerp never takes a 350° long-way-around whip!
+9. **Use one `World` for all interacting bodies; isolate `solverGroup` across distinct materials/layers.**
+   - Default assigns each deformable body its own `solverGroup` (recommended for heterogeneous cloth + soft bodies or independent garment layers like skirt + cape). Share a `solverGroup` only for identical-material tightly coupled layers.
+10. **Monitor health with `world.readDiagnostics()` and `world.on(...)`.**
+   - Subscribe to `world.on('nanDetected', ...)` and `world.on('contactOverflow', ...)`. Inspect `nanDetected`, `vtOverflow`, `eeOverflow`, `colliderCullOverflow` (fast-path cap = 126 overlapping colliders/body), `invertedTetCount`, `maxSpeed`, and `groupLogScale`.
+
+## Golden Pattern — Animated Character Cloth (Three.js WebGPU, 1 Submit/Frame)
+
+```ts
+import * as THREE from 'three/webgpu';
+import { createWorld, weldSurfaceMesh, ClothPresets } from 'nedo-web-sim';
+import { createThreeBinding, createThreeSyncGroup, getWebGPUDevice } from 'nedo-web-sim/three';
+
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+await renderer.init();
+
+const world = await createWorld({
+  device: getWebGPUDevice(renderer),
+  fixedDt: 1 / 240,
+  maxSubsteps: 4,
+  solverIterations: 6,
+  precision: 'auto',
+  kinematicInterpolation: true,
+  contact: {
+    refreshMode: 'dat-exact',
+    analyticSurfaceContact: true,
+    bodyContactRadius: 0.009,
+    bodyContactStiffness: 950,
+    clothContactRadius: 0.0025,
+    queryRadius: 0.015,
+    restExclusionRadius: 0.016,
+  },
+  preloadPipelines: ['cloth', 'selfContact', 'skinning', 'analyticSurface'],
+});
+
+const welded = weldSurfaceMesh(rawPos, rawIndices, 1e-4);
+const cloth = world.addCloth({
+  positions: welded.simPositions,
+  triangles: welded.simTriangles,
+  pinnedVertices: pinIndices,
+  material: { ...ClothPresets.silk, strainDamping: 0.0025, dampingRate: 0.4 },
+});
+
+const binding = createThreeBinding({ renderer, world, body: cloth, mesh, renderToSim: welded.renderToSim });
+const syncGroup = createThreeSyncGroup({ renderer, world, bindings: [binding] });
+
+await renderer.compileAsync(scene, camera);
+renderer.render(scene, camera); // creates Three.js vertex GPUBuffers upfront
+
+renderer.setAnimationLoop(() => {
+  advanceCharacterAnimation(dt);
+  updateCapsuleColliders();              // capsule.setTransform(midpoint, deltaQuat)
+  cloth.setPinTargets(pinIndices, pins); // world-space pinned ring positions
+  syncGroup.advanceAndSync(dt);          // 1 GPUCommandEncoder + 1 queue.submit()
+  renderer.render(scene, camera);
+});
+```
+
+## Key Limits & Guarantees
+
+- Universal WebGPU baseline: every compute shader binds `<= 8` storage buffers (`maxStorageBuffersPerShaderStage = 8`).
+- Up to `4,096` deformable bodies per `World`, up to `16,383` solver groups, up to `126` overlapping analytic colliders per body in fast-path culling (automatic fallback + `colliderCullOverflow` counter if exceeded).
+- Zero `mapAsync()` or `onSubmittedWorkDone()` stalls inside `advance()` / `step()`.
+- Caller-owned `GPUDevice` is NEVER destroyed by `world.dispose()`.

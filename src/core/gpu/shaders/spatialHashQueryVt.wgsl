@@ -27,6 +27,11 @@ struct QueryVtParams {
 @group(0) @binding(7) var<storage, read_write> vtPairs: array<vec2<u32>>;
 @group(0) @binding(8) var<storage, read_write> counters: array<atomic<u32>>; // [0]=vtCount, [2]=vtOverflow
 
+fn is_finite_vec3(v: vec3<f32>) -> bool {
+  return (v.x == v.x) && (v.y == v.y) && (v.z == v.z) &&
+         (abs(v.x) < 1e30) && (abs(v.y) < 1e30) && (abs(v.z) < 1e30);
+}
+
 fn mod_pos(v: i32, m: i32) -> u32 {
   let r = v % m;
   return u32(select(r, r + m, r < 0));
@@ -63,9 +68,9 @@ fn point_triangle_dist_sq(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>
   return min(d0, min(d1, d2));
 }
 
-fn is_filtered(v: u32, f: u32) -> bool {
-  var lo = filterRowPtr[v];
-  var hi = filterRowPtr[v + 1u];
+fn is_filtered_range(loIn: u32, hiIn: u32, f: u32) -> bool {
+  var lo = loIn;
+  var hi = hiIn;
   while (lo < hi) {
     let mid = (lo + hi) >> 1u;
     let val = filterColIdx[mid];
@@ -89,6 +94,8 @@ fn test_vt_face(
   vInactive: bool,
   vFilter: u32,
   fFilter: u32,
+  filtLo: u32,
+  filtHi: u32,
 ) {
   let tri = surfFaces[f];
   if (tri.w == vBody) {
@@ -97,6 +104,8 @@ fn test_vt_face(
     if (!filters_match(vFilter, fFilter)) { return; }
   }
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
+  // Early filter rejection skips 3 random candPin loads + point_triangle_dist_sq for excluded neighbors
+  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, f)) { return; }
 
   let va = candPin[tri.x];
   let fFlags = bitcast<u32>(va.w);
@@ -105,8 +114,7 @@ fn test_vt_face(
   let a = va.xyz;
   let b = candPin[tri.y].xyz;
   let c = candPin[tri.z].xyz;
-  if (point_triangle_dist_sq(p, a, b, c) >= rSq) { return; }
-  if (is_filtered(v, f)) { return; }
+  if (!(point_triangle_dist_sq(p, a, b, c) < rSq)) { return; }
 
   let slot = atomicAdd(&counters[0], 1u);
   if (slot < params.vtCap) {
@@ -133,9 +141,13 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vFilter = hashOffsets[bodyMetaBase + vBody * 2u + 0u];
 
   let p = candPin[v].xyz;
+  if (!is_finite_vec3(p)) { return; }
   let oBase = params.offsetsBase;
   let cell = bitcast<f32>(hashOffsets[oBase + params.hashCells + 1u]);
-  if (cell <= 0.0) { return; }
+  if (!(cell > 0.0)) { return; }
+
+  let filtLo = filterRowPtr[v];
+  let filtHi = filterRowPtr[v + 1u];
 
   let cx = i32(floor(p.x / cell));
   let cy = i32(floor(p.y / cell));
@@ -160,10 +172,10 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var row = start; row < end; row = row + 1u) {
           let w0 = hashOrder[row * 2u];
           let w1 = hashOrder[row * 2u + 1u];
-          if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
-              w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
-              w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w));
+          if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
+                w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
+                w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+          test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w), filtLo, filtHi);
         }
       }
     }
@@ -176,9 +188,9 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var row = ovStart; row < ovEnd; row = row + 1u) {
     let w0 = hashOrder[row * 2u];
     let w1 = hashOrder[row * 2u + 1u];
-    if (w1.x < lo0Exp.x || w0.x > hi0Exp.x ||
-        w1.y < lo0Exp.y || w0.y > hi0Exp.y ||
-        w1.z < lo0Exp.z || w0.z > hi0Exp.z) { continue; }
-    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w));
+    if (!(w1.x >= lo0Exp.x && w0.x <= hi0Exp.x &&
+          w1.y >= lo0Exp.y && w0.y <= hi0Exp.y &&
+          w1.z >= lo0Exp.z && w0.z <= hi0Exp.z)) { continue; }
+    test_vt_face(v, p, bitcast<u32>(w0.w), rSq, allowSelf, vBody, vInactive, vFilter, bitcast<u32>(w1.w), filtLo, filtHi);
   }
 }

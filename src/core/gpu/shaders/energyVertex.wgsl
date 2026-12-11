@@ -37,9 +37,9 @@ struct AnalyticCollider {
 @group(0) @binding(5) var<storage, read> vertProps: array<vec4<f32>>; // y=friction
 @group(0) @binding(6) var<storage, read> colliders: array<AnalyticCollider>;
 @group(0) @binding(7) var<storage, read_write> gradBuf: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read> bodyCull: array<u32>; // stride 32/body: [0]=count(0xffffffff=all), [1]=bodyFilter, [2..31]=colIdx
+@group(0) @binding(8) var<storage, read> bodyCull: array<u32>; // stride 128/body: [0]=count(0xffffffff=all), [1]=bodyFilter, [2..127]=colIdx
 
-const CULL_STRIDE: u32 = 32u;
+const CULL_STRIDE: u32 = 128u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
 
 fn filters_match(fA: u32, fB: u32) -> bool {
@@ -173,6 +173,16 @@ fn eval_collider_sdf(c: AnalyticCollider, p: vec3<f32>) -> SdfSample {
   return SdfSample(gap, worldN, curW - prevW);
 }
 
+fn eval_contact_load(pen: f32, r: f32, k: f32) -> f32 {
+  let pen0 = 2.0 * r;
+  if (pen <= pen0) {
+    return k * (pen / r) * pen;
+  }
+  let cap = 2.0 * r;
+  let u = min((pen - pen0) / cap, 20.0);
+  return 4.0 * k * r + 4.0 * k * cap * tanh(u);
+}
+
 fn friction_grad(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec3<f32> {
   let tangent = rel - dot(rel, n) * n;
   let dist = length(tangent);
@@ -225,7 +235,7 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sdf = eval_collider_sdf(col, x);
         let pen = max(r - sdf.gap, 0.0);
         if (pen > 0.0) {
-          let load = k * (pen / r) * pen;
+          let load = eval_contact_load(pen, r, k);
           total = total - load * sdf.normal;
           let muF = min(vFric, col.info.z);
           if (muF > 0.0) {

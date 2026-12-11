@@ -162,6 +162,14 @@ fn rigid_broadphase_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
   let isKin = (packed >> 8u) & 1u;
   if (isKin != 0u) { return; }
 
+  let colFilt = bitcast<u32>(col.p0.w);
+  let shFilt = bitcast<u32>(shapeWorld[base + 6u].z);
+  let colGrp = colFilt & 0xffffu;
+  let colMsk = (colFilt >> 16u) & 0xffffu;
+  let shGrp = shFilt & 0xffffu;
+  let shMsk = (shFilt >> 16u) & 0xffffu;
+  if ((colGrp & shMsk) == 0u || (shGrp & colMsk) == 0u) { return; }
+
   let halfGap = 0.5 * bp.queryGap;
   var colAb: Aabb;
   if (cType == 1u) {

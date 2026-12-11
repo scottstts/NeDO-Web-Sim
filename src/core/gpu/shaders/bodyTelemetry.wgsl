@@ -142,7 +142,13 @@ fn reduce_body_telemetry(
           let pen = max(r - gap, 0.0);
           if (pen > 0.0) {
             vInContact = true;
-            loadSum = loadSum + params.bodyContactStiffness * (pen / r) * pen;
+            let k = params.bodyContactStiffness;
+            if (pen <= 2.0 * r) {
+              loadSum = loadSum + k * (pen / r) * pen;
+            } else {
+              let x = (pen - 2.0 * r) / (2.0 * r);
+              loadSum = loadSum + k * r * (4.0 + 8.0 * tanh(clamp(x, 0.0, 20.0)));
+            }
           }
         }
         if (vInContact) {

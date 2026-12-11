@@ -82,29 +82,41 @@ export class MeshValidationError extends NedoError {
 
 // ── Materials & Presets ─────────────────────────────────────────────────────
 
-/** Physical material properties for cloth/shell bodies (SI units). */
+/**
+ * Physical material properties for cloth/shell bodies (SI units).
+ *
+ * Safe real-time envelopes:
+ * - `density`: `0.08–0.55 kg/m²` (NOT g/m² — e.g. 120 g/m² silk = `0.12`)
+ * - `triKe`: `5–50 N/m` (thickness-integrated stiffness, NOT Pascals)
+ * - `triKa`: `10–100 N/m` (typically `2 × triKe`)
+ * - `edgeKe`: `1e-4–3e-3 N·m` (values `>= 0.1` are ~100× too rigid for cloth)
+ * - `dampingRate`: `0.1–1.0 1/s`
+ * - `strainDamping`: `0.0005–0.005 s`
+ */
 export interface ClothMaterial {
-  /** Areal mass density in kg/m² (e.g. 0.15 silk, 0.25 cotton, 0.45 denim). */
+  /** Areal mass density in kg/m² (NOT g/m²; e.g. 0.12 silk, 0.20 cotton, 0.40 denim). */
   density: number;
-  /** Thickness-integrated membrane shear/stretch stiffness in N/m (e.g. 10–40). */
+  /** Thickness-integrated membrane shear/stretch stiffness in N/m (NOT Pa; safe range ~5–50). */
   triKe: number;
-  /** Thickness-integrated membrane area-preservation stiffness in N/m (e.g. 20–80). */
+  /** Thickness-integrated membrane area-preservation stiffness in N/m (typically ~2× `triKe`, safe range ~10–100). */
   triKa: number;
   /**
-   * Dihedral bending stiffness in N (J/m), matching NeDO's E = 0.5 * edgeKe * L0 * theta².
-   * Note: effective continuous sheet bending rigidity scales with mesh edge length h as
-   * B_eff ≈ edgeKe * h (e.g. 1e-4 to 3e-3 for 15–25 mm meshes).
+   * Dihedral bending stiffness in N·m (J/m), matching NeDO's E = 0.5 * edgeKe * L0 * theta².
+   * Safe range: `1e-4` (silk) to `3e-3` (canvas) for 15–25 mm meshes. Avoid values `>= 0.1`.
    */
   edgeKe: number;
-  /** Coulomb friction coefficient against colliders (dimensionless, >= 0). */
+  /** Coulomb friction coefficient against colliders (dimensionless, >= 0; e.g. 0.20–0.75). */
   friction: number;
   /** Coulomb friction coefficient for cloth self/inter-layer contact (defaults to `friction`). */
   clothFriction?: number;
-  /** Velocity damping rate in 1/s (v *= exp(-dampingRate * dt)). Default: 0. */
+  /** Global viscous velocity damping rate in 1/s (`v *= exp(-dampingRate * dt)`). Typical: `0.1–1.0`. Default: 0. */
   dampingRate?: number;
-  /** Rotation-invariant internal Rayleigh strain-rate damping in seconds (e.g. 0.001–0.01 s). Default: 0. */
+  /**
+   * Rotation-invariant internal Rayleigh strain-rate damping in seconds.
+   * Calms high-frequency flutter without dragging large swings. Typical: `0.0005–0.005 s`. Default: 0.
+   */
   strainDamping?: number;
-  /** Optional per-body collider contact barrier radius in meters (0 or omitted uses world `bodyContactRadius`). */
+  /** Optional per-body collider contact barrier radius in meters (`0.002` tabletop, `0.008–0.010` characters; 0/omitted uses world `bodyContactRadius`). */
   contactRadius?: number;
 }
 
@@ -226,8 +238,12 @@ export interface ContactOptions {
   selfContact?: boolean;
   /**
    * Broadphase spatial-hash refresh cadence when `selfContact` is enabled:
-   * - `'dat-exact'` (default): GPU-resident conditional refresh after every DAT commit (penetration-free guarantee).
-   * - `'substep'`: 1 spatial-hash rebuild per substep (significantly lower dispatch overhead on small/medium meshes).
+   * - `'dat-exact'` (default — **always recommended for cloth & multi-layer fabrics**):
+   *   keeps DAT's displacement-sphere budget active and triggers GPU-indirect mid-substep
+   *   spatial-hash refreshes for penetration-safe fast/multi-layer motion.
+   * - `'substep'` (**soft bodies / slow scenes only**): 1 spatial-hash rebuild per substep with
+   *   `budgetR = 0` (lower dispatch overhead on compact convex soft bodies with `selfContact: false`,
+   *   but does not refresh mid-substep during fast cloth motion).
    */
   refreshMode?: 'dat-exact' | 'substep';
   /** Spatial hash candidate detection radius in meters. Default: 0.01. */
@@ -356,6 +372,16 @@ export interface WorldOptions {
   solverIterations?: number;
   /** Initial guess mode per substep. Default: 'adaptive' (VBD adaptive gravity init). */
   initialization?: 'adaptive' | 'inertial' | 'gravity';
+  /**
+   * Smoothly interpolate kinematic collider transforms (linear position lerp + hemisphere-consistent
+   * quaternion slerp) and updated pinned vertex targets (`setPinTargets`) across the substeps of
+   * each multi-substep `advance()` / `step()` batch inside a single command encoder.
+   *
+   * Recommended (`true`) for animated character rigs, spinning blades, and moving attachments driven
+   * at render frame rate (e.g. 60 Hz) while physics runs at 240–300 Hz.
+   * Default: `false` (applies full kinematic motion on substep 0 for legacy parity).
+   */
+  kinematicInterpolation?: boolean;
   /** Contact and DAT parameters. */
   contact?: ContactOptions;
   /** Optional automatic sleeping for settled scenes (default disabled). */
@@ -834,9 +860,19 @@ export interface GPUBufferViewSlice {
   readonly vertexCount: number;
 }
 
+export interface KinematicTransformOptions {
+  /**
+   * When `true`, snaps the kinematic pose/target instantaneously (`prev = current`) so the next
+   * substep applies zero swept-collider push, zero sliding friction velocity, and zero substep
+   * interpolation under `WorldOptions.kinematicInterpolation: true`.
+   * Use for resets, scene cuts, respawns, and pooled body/collider reuse. Default: `false`.
+   */
+  teleport?: boolean;
+}
+
 export interface GrabHandle {
   readonly id: number;
-  setTarget(target: Vec3Tuple): void;
+  setTarget(target: Vec3Tuple, options?: KinematicTransformOptions): void;
   setStiffness(stiffness: number): void;
   setMaxForce(maxForce: number): void;
   setDamping(damping: number): void;
@@ -845,7 +881,7 @@ export interface GrabHandle {
 
 export interface SpringHandle {
   readonly id: number;
-  setTarget(target: Vec3Tuple): void;
+  setTarget(target: Vec3Tuple, options?: KinematicTransformOptions): void;
   setStiffness(stiffness: number): void;
   setMaxForce(maxForce: number): void;
   setDamping(damping: number): void;
@@ -862,8 +898,25 @@ export interface Collider {
   readonly id: number;
   readonly type: ColliderDescriptor['type'];
   readonly label?: string;
-  /** Updates collider pose for the next substep (linear & angular motion drive friction and DAT). */
-  setTransform(position: Vec3Tuple, rotation?: QuatTuple): void;
+  /**
+   * Updates collider pose for the next substep (previous → current pose drives swept DAT
+   * anti-tunneling and sliding friction; interpolated smoothly across substeps when
+   * `WorldOptions.kinematicInterpolation: true`).
+   *
+   * **Per-type argument semantics:**
+   * - `capsule` (created from bind endpoints `a`, `b`):
+   *   `position` = world **midpoint** `0.5 * (aNow + bNow)`;
+   *   `rotation` = **delta quaternion from bind pose** `qNow * qBindInv` (or shortest-arc
+   *   `quatFromUnitVectors(restDir, curDir)`). Do NOT pass endpoint `a` or a raw bone world quaternion!
+   * - `sphere`: `position` = world center (`rotation` ignored).
+   * - `box` / `cylinder`: `position` = world center, `rotation` = world orientation quaternion `[x, y, z, w]`.
+   * - `plane`: `position` = any point on the plane, `rotation` = delta quaternion rotating initial `normal`.
+   * - `trimesh`: `position` = world translation, `rotation` = world orientation quaternion.
+   *
+   * Pass `{ teleport: true }` when resetting/snapping a collider to a discontinuous pose so the
+   * engine sets `prev = current` with zero swept push or phantom sliding velocity.
+   */
+  setTransform(position: Vec3Tuple, rotation?: QuatTuple, options?: KinematicTransformOptions): void;
   /** For `trimesh` colliders: uploads deformed vertex positions and triggers GPU BVH refit. */
   updateMeshPositions?(positions: Float32Array): void;
   setFriction(friction: number): void;
@@ -880,7 +933,11 @@ export interface BodyReadbackStreamOptions {
 }
 
 export interface BodyReadbackStream {
-  /** Schedule a non-blocking GPU-to-staging copy (no-op if a readback is already in flight). */
+  /**
+   * Schedule a non-blocking GPU-to-staging copy (no-op if a readback is already in flight).
+   * When an external `encoder` is passed, copies are encoded into `encoder` and `mapAsync()` is deferred
+   * via microtask — submit `encoder` synchronously in the same turn before microtasks flush.
+   */
   scheduleReadback(encoder?: GPUCommandEncoder): boolean;
   /**
    * Synchronously copy the latest completed GPU snapshot into caller-provided typed arrays (zero allocation).
@@ -926,9 +983,9 @@ export interface DeformableBody {
   /** Immediately wakes this body's solver group from sleep. */
   wake(): void;
 
-  pinVertex(vertexIndex: number, target?: Vec3Tuple): void;
+  pinVertex(vertexIndex: number, target?: Vec3Tuple, options?: KinematicTransformOptions): void;
   unpinVertex(vertexIndex: number): void;
-  setPinTargets(indices: Uint32Array | number[], targets: Float32Array): void;
+  setPinTargets(indices: Uint32Array | number[], targets: Float32Array, options?: KinematicTransformOptions): void;
 
   /** Applies force in Newtons (N) for the upcoming step(s). Omit vertexIndex to distribute by mass. */
   applyForce(force: Vec3Tuple, vertexIndex?: number): void;
@@ -1028,6 +1085,11 @@ export interface WorldDiagnostics extends WorldStats {
   readonly eeOverflow: number;
   readonly vtCapacity: number;
   readonly eeCapacity: number;
+  /**
+   * Number of bodies whose per-body analytic collider culling list exceeded the GPU fast-path
+   * capacity (126 overlapping colliders/body) and fell back to scanning all colliders.
+   */
+  readonly colliderCullOverflow: number;
   /** Active rigid–rigid and rigid–analytic collider contact points in the last substep. */
   readonly activeRigidContacts: number;
   /** Number of rigid candidate pairs or contact points dropped due to buffer capacity overflow (triggers auto-growth). */
@@ -1087,6 +1149,12 @@ export interface World {
   addAttachment(desc: AttachmentDescriptor): AttachmentHandle;
   addCollider(desc: ColliderDescriptor): Collider;
   addSpring(desc: SpringDescriptor): SpringHandle;
+  /**
+   * Bulk-updates target positions for multiple springs in a single zero-allocation pass
+   * (`targets` length >= `handles.length * 3`, packed `[x0, y0, z0, ...]`).
+   * Participates in `WorldOptions.kinematicInterpolation` unless `{ teleport: true }` is passed.
+   */
+  setSpringTargets(handles: readonly SpringHandle[], targets: Float32Array, options?: KinematicTransformOptions): void;
   addStitch(desc: StitchDescriptor): StitchHandle;
 
   removeBody(body: DeformableBody): void;
@@ -1104,6 +1172,8 @@ export interface World {
    * Pass `{ exportRender: false }` on intermediate calls when batching multiple kinematic substeps
    * into one encoder to avoid redundant render-buffer normal recomputes before the final substep.
    * Note: `simTime` and `stepCount` advance immediately when encoded (even if the caller later discards the encoder).
+   * Automatic non-blocking rigid-body ring readback (`RigidBody.getPosition()`) requires `world.step()`, `world.advance()`,
+   * or `ThreeSyncGroup.stepAndSync()` (under bare `encodeStep()`, use `await rigidBody.readState()` for exact GPU poses).
    */
   encodeStep(encoder: GPUCommandEncoder, count?: number, options?: { exportRender?: boolean }): void;
 

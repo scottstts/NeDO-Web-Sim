@@ -87,7 +87,7 @@ interface PreparedDirectSync {
 }
 
 interface InternalThreeBinding extends ThreeBinding {
-  _prepareDirectSync(): PreparedDirectSync | null;
+  _prepareDirectSync(encoder?: GPUCommandEncoder): PreparedDirectSync | null;
 }
 
 export interface ThreeSyncGroupOptions {
@@ -274,6 +274,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   // Prepare GPU skinning buffers if renderToSim or barycentric embedding is used in webgpu-direct mode
   function ensureGpuSkin(): GpuSkinResources | null {
     if (!renderToSim && !embedding) return null;
+    nedoWorld._ensureTopologyBuilt();
     if (skinRes) return skinRes;
     const gpu = nedoWorld._gpuBackend;
     if (!gpu || !world.device) return null;
@@ -382,22 +383,30 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     return skinRes;
   }
 
-  function destroyGpuSkin(): void {
+  function destroyGpuSkin(defer = false): void {
     if (!skinRes) return;
-    skinRes.uniformBuf.destroy();
-    skinRes.restNormBuf?.destroy();
-    skinRes.mapIdsBuf.destroy();
-    skinRes.weightsBuf.destroy();
-    skinRes.outPosBuf.destroy();
-    skinRes.outNormBuf.destroy();
-    skinRes.normUniformBuf?.destroy();
-    skinRes.visIndicesBuf?.destroy();
+    const old = skinRes;
     skinRes = null;
+    const doDestroy = () => {
+      old.uniformBuf.destroy();
+      old.restNormBuf?.destroy();
+      old.mapIdsBuf.destroy();
+      old.weightsBuf.destroy();
+      old.outPosBuf.destroy();
+      old.outNormBuf.destroy();
+      old.normUniformBuf?.destroy();
+      old.visIndicesBuf?.destroy();
+    };
+    if (defer && world.device && !world.isDisposed) {
+      world.device.queue.onSubmittedWorkDone().then(doDestroy).catch(doDestroy);
+    } else {
+      doDestroy();
+    }
   }
 
-  // Re-bind skin if world topology rebuilds
+  // Re-bind skin if world topology rebuilds (defer destroy until in-flight GPU work completes)
   const unsubRebuild = world.on('topologyRebuilt', () => {
-    destroyGpuSkin();
+    destroyGpuSkin(true);
   });
 
   // Reusable scratch buffer for CPU/WebGL remapping
@@ -427,6 +436,8 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
           normDst[rv * 3 + 2] = simNorm[sv * 3 + 2];
         }
         normAttr.needsUpdate = true;
+      } else if (syncNormals) {
+        geometry.computeVertexNormals();
       }
     } else if (embedding && embeddedTets) {
       for (let rv = 0; rv < renderVertCount; rv++) {
@@ -467,9 +478,10 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     body,
   };
 
-  function prepareDirectSync(): PreparedDirectSync | null {
+  function prepareDirectSync(activeEncoder?: GPUCommandEncoder): PreparedDirectSync | null {
     if (disposed || body.isDisposed || world.isDisposed) return null;
     if (mode !== 'webgpu-direct' || !world.device) return null;
+    nedoWorld._ensureTopologyBuilt();
     const posByteLen = renderVertCount * 12;
     const threePosBuf = getOrCreateThreeAttributeBuffer(renderer, posAttr, posByteLen);
     const threeNormBuf =
@@ -484,11 +496,14 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
         );
       }
       if (registeredConsumerKind) {
-        nedoWorld._unregisterThreeBindingConsumer(body, registeredConsumerKind);
+        nedoWorld._unregisterThreeBindingConsumer(body, registeredConsumerKind, activeEncoder);
         registeredConsumerKind = null;
       }
       mode = 'webgl-async-ring';
-      readback = new AsyncReadbackBridge({ world, body, includeNormals: syncNormals && !embedding });
+      readback = new AsyncReadbackBridge(
+        { world, body, includeNormals: syncNormals && !embedding },
+        activeEncoder,
+      );
       return null;
     }
     prepScratch.skin = ensureGpuSkin();
@@ -509,7 +524,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
       if (disposed || body.isDisposed || world.isDisposed) return;
 
       if (mode === 'webgpu-direct' && world.device) {
-        const prep = prepareDirectSync();
+        const prep = prepareDirectSync(externalEncoder);
         if (prep && prep.threePosBuf) {
           const enc = externalEncoder ?? world.device.createCommandEncoder({ label: 'nedo-three-sync' });
           const { skin, threePosBuf, threeNormBuf, posByteLen } = prep;
@@ -553,8 +568,14 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
         }
       }
 
-      if (mode === 'webgl-async-ring' && readback) {
-        readback.scheduleReadback();
+      if (mode === 'webgl-async-ring') {
+        if (!readback) {
+          readback = new AsyncReadbackBridge(
+            { world, body, includeNormals: syncNormals && !embedding },
+            externalEncoder,
+          );
+        }
+        readback.scheduleReadback(externalEncoder);
         if ((renderToSim || embedding) && simScratchPos) {
           if (readback.consumeLatest(simScratchPos, simScratchNorm ?? undefined)) {
             applyCpuSnapshot(simScratchPos, simScratchNorm);
@@ -693,6 +714,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
   };
 
   function encodeAllDirectBindings(encoder: GPUCommandEncoder): void {
+    nedoWorld._ensureTopologyBuilt();
     directPreps.length = 0;
     fallbackBindings.length = 0;
     let anySkin = false;
@@ -715,7 +737,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
         lastSyncedDisabledEpoch.delete(b);
       }
       if (b.mode === 'webgpu-direct' && typeof b._prepareDirectSync === 'function') {
-        const prep = b._prepareDirectSync();
+        const prep = b._prepareDirectSync(encoder);
         if (prep && prep.threePosBuf) {
           if (!isEnabled) {
             lastSyncedDisabledEpoch.set(b, disabledEpoch);
@@ -786,9 +808,9 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
     }
   }
 
-  function flushNonDirectAndRigid(): void {
+  function flushNonDirectAndRigid(externalEncoder?: GPUCommandEncoder): void {
     for (let i = 0; i < fallbackBindings.length; i++) {
-      fallbackBindings[i].update();
+      fallbackBindings[i].update(externalEncoder);
     }
     for (let i = 0; i < rigidList.length; i++) {
       rigidList[i].update();
@@ -828,7 +850,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
       if (aabbMeta && nedoWorld._gpuBackend) {
         nedoWorld._gpuBackend.finishBodyAabbsPollAsync(aabbMeta, applyBoundsFromAabbs);
       }
-      flushNonDirectAndRigid();
+      flushNonDirectAndRigid(externalEncoder);
       return;
     }
     for (let i = 0; i < bindingsList.length; i++) {
@@ -845,26 +867,20 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
       return;
     }
     if (sharedWebGPU && world.device && nedoWorld._gpuBackend) {
-      let remaining = substeps;
-      if (remaining > 16) {
-        world.step(remaining - 16);
-        remaining = 16;
-      }
-      const enc = world.device.createCommandEncoder({ label: 'nedo-step-and-sync' });
-      const postStep = nedoWorld._encodeStepIntoWithMonitoring(enc, remaining);
-      encodeAllDirectBindings(enc);
       let aabbMeta: { numBodies: number; bodyIds: number[]; topologyEpoch: number } | null = null;
-      if (autoUpdateBounds) {
-        framesSinceBounds++;
-        if (framesSinceBounds >= boundsUpdateInterval) {
-          aabbMeta = nedoWorld._gpuBackend.encodeBodyAabbsCopyIfIdle(enc);
-          if (aabbMeta) {
-            snapshotAabbEpochs();
-            framesSinceBounds = 0;
+      const postStep = nedoWorld._stepAndSyncWebGPU(substeps, (enc) => {
+        encodeAllDirectBindings(enc);
+        if (autoUpdateBounds) {
+          framesSinceBounds++;
+          if (framesSinceBounds >= boundsUpdateInterval) {
+            aabbMeta = nedoWorld._gpuBackend!.encodeBodyAabbsCopyIfIdle(enc);
+            if (aabbMeta) {
+              snapshotAabbEpochs();
+              framesSinceBounds = 0;
+            }
           }
         }
-      }
-      world.device.queue.submit([enc.finish()]);
+      });
       postStep();
       if (aabbMeta) {
         nedoWorld._gpuBackend.finishBodyAabbsPollAsync(aabbMeta, applyBoundsFromAabbs);

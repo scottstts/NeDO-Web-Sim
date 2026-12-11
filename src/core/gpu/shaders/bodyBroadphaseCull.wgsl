@@ -25,8 +25,8 @@ struct AnalyticCollider {
   prevQuat: vec4<f32>,
 }
 
-const CULL_STRIDE: u32 = 32u;
-const CULL_MAX_COLS: u32 = 30u;
+const CULL_STRIDE: u32 = 128u;
+const CULL_MAX_COLS: u32 = 126u;
 const CULL_OVERFLOW: u32 = 0xffffffffu;
 
 const META_DISABLED: u32 = 1u;
@@ -125,7 +125,7 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
   // 1. Inter-body AABB overlap check (mask-aware) for spatial-hash skipping & sleep auto-wake
   var overlapsOther = false;
   var overlapsInactive = false;
-  var shouldWake = false;
+  var shouldWake = isInactive && params.sleepingEnabled != 0u && wakeSticky[b] != 0u;
   let nB = params.numBodies;
   for (var o = 0u; o < nB; o = o + 1u) {
     if (o == b) { continue; }
@@ -245,6 +245,7 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
       count = count + 1u;
     } else {
       count = CULL_OVERFLOW;
+      atomicAdd(&refreshFlag[2u], 1u);
       break;
     }
   }

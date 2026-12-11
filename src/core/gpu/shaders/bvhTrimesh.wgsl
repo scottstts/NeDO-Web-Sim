@@ -103,6 +103,16 @@ fn triangle_closest_point(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, p: vec3<f32>
   return TriClosest(bestPt, bestBary);
 }
 
+fn eval_contact_load(pen: f32, r: f32, k: f32) -> f32 {
+  let pen0 = 2.0 * r;
+  if (pen <= pen0) {
+    return k * (pen / r) * pen;
+  }
+  let cap = 2.0 * r;
+  let u = min((pen - pen0) / cap, 20.0);
+  return 4.0 * k * r + 4.0 * k * cap * tanh(u);
+}
+
 fn friction_grad(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec3<f32> {
   let tangent = rel - dot(rel, n) * n;
   let dist = length(tangent);
@@ -125,7 +135,7 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flags = bitcast<u32>(cVec.w);
   if ((flags & 0x8000u) != 0u) { return; }
   let bIdx = (flags >> 16u) & 0x0fffu;
-  let bFilter = bodyCull[bIdx * 32u + 1u];
+  let bFilter = bodyCull[bIdx * 128u + 1u];
   let cFilter = params.collisionFilter;
   if ((((bFilter & 0xffffu) & (cFilter >> 16u)) == 0u) || (((cFilter & 0xffffu) & (bFilter >> 16u)) == 0u)) {
     return;
@@ -178,7 +188,8 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
           let interpN = cl.bary.x * va.norm.xyz + cl.bary.y * vb.norm.xyz + cl.bary.z * vc.norm.xyz;
           let fnCross = cross(vb.pos.xyz - va.pos.xyz, vc.pos.xyz - va.pos.xyz);
           let useN = select(fnCross, interpN, dot(interpN, interpN) > 1e-12);
-          bestPseudoN = normalize(useN);
+          let useLen = length(useN);
+          bestPseudoN = select(vec3<f32>(0.0, 1.0, 0.0), useN / useLen, useLen > 1e-12);
           found = true;
         }
       }
@@ -212,7 +223,7 @@ fn trimesh_bvh_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let localN = select(bestPseudoN, signVal * (relLocal / dist), dist > 1e-7);
   let worldN = quat_rotate(params.quat, localN);
-  let load = params.contactStiffness * (pen / r) * pen;
+  let load = eval_contact_load(pen, r, params.contactStiffness);
 
   var totalG = -load * worldN;
   let muF = min(vp.y, params.pos.w);

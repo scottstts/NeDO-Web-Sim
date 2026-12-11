@@ -3,6 +3,7 @@ import {
   type CapabilityReport,
 } from '../types.ts';
 import {
+  NEDO_PARAM_COUNT,
   WEIGHT_OFFSETS,
   RIGID_WEIGHT_OFFSETS,
   NEDO_RIGID_PARAM_COUNT,
@@ -104,6 +105,11 @@ export async function requestInternalWebGPUDevice(
 export const GPU_PACKED_WEIGHT_FLOATS = 113_672;
 
 export function packWeightsForGpu(fp32: Float32Array): Float32Array {
+  if (fp32.length !== NEDO_PARAM_COUNT) {
+    throw new Error(
+      `packWeightsForGpu expected deformable-v1 weights of length ${NEDO_PARAM_COUNT}, got ${fp32.length}.`,
+    );
+  }
   const out = new Float32Array(GPU_PACKED_WEIGHT_FLOATS);
   // Copy biases & LayerNorm vectors for inputEnc0..dir0B
   out.set(fp32.subarray(0, WEIGHT_OFFSETS.dir2W), 0);
