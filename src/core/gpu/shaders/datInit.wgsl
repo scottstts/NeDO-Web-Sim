@@ -327,24 +327,47 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       let loopCount = select(cullCount, params.numColliders, isOverflow);
 
       if (params.isPredict != 0u) {
+        let endPt = cur + d;
+        let vLo = min(cur, endPt);
+        let vHi = max(cur, endPt);
         var swSum = vec3<f32>(0.0);
         var swW = 0.0;
         var swHits = 0u;
+        var hN0 = vec3<f32>(0.0); var hP0 = 0.0;
+        var hN1 = vec3<f32>(0.0); var hP1 = 0.0;
+        var hN2 = vec3<f32>(0.0); var hP2 = 0.0;
+        var hN3 = vec3<f32>(0.0); var hP3 = 0.0;
         for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
           let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
           let col = colliders[cIdx];
           if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
           if (!collider_moved(col)) { continue; }
+          let ctype = u32(col.info.x + 0.5);
+          if (ctype == 2u) {
+            let thr = col.info.w + minGap + 1e-4;
+            let cLo = min(min(col.prevP0.xyz, col.prevP1.xyz), min(col.p0.xyz, col.p1.xyz)) - vec3<f32>(thr);
+            let cHi = max(max(col.prevP0.xyz, col.prevP1.xyz), max(col.p0.xyz, col.p1.xyz)) + vec3<f32>(thr);
+            if (vHi.x < cLo.x || vHi.y < cLo.y || vHi.z < cLo.z || vLo.x > cHi.x || vLo.y > cHi.y || vLo.z > cHi.z) { continue; }
+          } else if (ctype == 1u) {
+            let thr = col.info.w + minGap + 1e-4;
+            let cLo = min(col.prevP0.xyz, col.p0.xyz) - vec3<f32>(thr);
+            let cHi = max(col.prevP0.xyz, col.p0.xyz) + vec3<f32>(thr);
+            if (vHi.x < cLo.x || vHi.y < cLo.y || vHi.z < cLo.z || vLo.x > cHi.x || vLo.y > cHi.y || vLo.z > cHi.z) { continue; }
+          }
           let sw = eval_swept_support(col, cur, d, minGap);
           if (sw.hit) {
             let sCur = eval_sdf_gap_normal(col, cur).w;
             let sPrev = sw.gapPrev - minGap;
             let targetS = select(minGap, max(minGap, sPrev * (1.0 - params.gamma)), sCur > minGap);
-            let sNext = dot(sw.normal, (cur + d) - sw.surfPt) - minGap;
+            let sNext = dot(sw.normal, endPt - sw.surfPt) - minGap;
             if (sNext < targetS) {
               let push = targetS - sNext;
               swSum = swSum + (push * push) * sw.normal;
               swW = swW + push;
+              if (swHits == 0u) { hN0 = sw.normal; hP0 = push; }
+              else if (swHits == 1u) { hN1 = sw.normal; hP1 = push; }
+              else if (swHits == 2u) { hN2 = sw.normal; hP2 = push; }
+              else if (swHits == 3u) { hN3 = sw.normal; hP3 = push; }
               swHits = swHits + 1u;
             }
           }
@@ -359,21 +382,28 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (swLen > 1e-8) {
               let u = swSum / swLen;
               var projW = 0.0;
-              for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
-                let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
-                let col = colliders[cIdx];
-                if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
-                if (!collider_moved(col)) { continue; }
-                let sw = eval_swept_support(col, cur, d, minGap);
-                if (sw.hit) {
-                  let sCur = eval_sdf_gap_normal(col, cur).w;
-                  let sPrev = sw.gapPrev - minGap;
-                  let targetS = select(minGap, max(minGap, sPrev * (1.0 - params.gamma)), sCur > minGap);
-                  let sNext = dot(sw.normal, (cur + d) - sw.surfPt) - minGap;
-                  if (sNext < targetS) {
-                    let push = targetS - sNext;
-                    let c = max(dot(sw.normal, u), 0.0);
-                    projW = projW + push * c * c;
+              if (swHits <= 4u) {
+                let c0 = max(dot(hN0, u), 0.0); projW = projW + hP0 * c0 * c0;
+                let c1 = max(dot(hN1, u), 0.0); projW = projW + hP1 * c1 * c1;
+                if (swHits >= 3u) { let c2 = max(dot(hN2, u), 0.0); projW = projW + hP2 * c2 * c2; }
+                if (swHits >= 4u) { let c3 = max(dot(hN3, u), 0.0); projW = projW + hP3 * c3 * c3; }
+              } else {
+                for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+                  let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+                  let col = colliders[cIdx];
+                  if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
+                  if (!collider_moved(col)) { continue; }
+                  let sw = eval_swept_support(col, cur, d, minGap);
+                  if (sw.hit) {
+                    let sCur = eval_sdf_gap_normal(col, cur).w;
+                    let sPrev = sw.gapPrev - minGap;
+                    let targetS = select(minGap, max(minGap, sPrev * (1.0 - params.gamma)), sCur > minGap);
+                    let sNext = dot(sw.normal, endPt - sw.surfPt) - minGap;
+                    if (sNext < targetS) {
+                      let push = targetS - sNext;
+                      let c = max(dot(sw.normal, u), 0.0);
+                      projW = projW + push * c * c;
+                    }
                   }
                 }
               }
@@ -388,10 +418,35 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
 
       if (dot(d, d) > 0.0) {
+        let dMax = length(d) + minGap + 1e-5;
         for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
           let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+          let cInfo = colliders[cIdx].info;
+          let cP0 = colliders[cIdx].p0;
+          if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+          let cP1 = colliders[cIdx].p1;
+          let ctype = u32(cInfo.x + 0.5);
+          if (ctype == 2u) {
+            let thr = cInfo.w + dMax;
+            let lo = min(cP0.xyz, cP1.xyz) - vec3<f32>(thr);
+            let hi = max(cP0.xyz, cP1.xyz) + vec3<f32>(thr);
+            if (cur.x < lo.x || cur.y < lo.y || cur.z < lo.z || cur.x > hi.x || cur.y > hi.y || cur.z > hi.z) { continue; }
+          } else if (ctype == 1u) {
+            let dv = cur - cP0.xyz;
+            let thr = cInfo.w + dMax;
+            if (dot(dv, dv) >= thr * thr) { continue; }
+          } else if (ctype == 0u) {
+            if (dot(cur, cP0.xyz) - cP1.x >= dMax) { continue; }
+          } else if (ctype == 3u) {
+            let dv = cur - cP0.xyz;
+            let thr = length(cP1.xyz) + dMax;
+            if (dot(dv, dv) >= thr * thr) { continue; }
+          } else {
+            let dv = cur - cP0.xyz;
+            let thr = sqrt(cInfo.w * cInfo.w + cP1.x * cP1.x) + dMax;
+            if (dot(dv, dv) >= thr * thr) { continue; }
+          }
           let col = colliders[cIdx];
-          if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
           let gn = eval_sdf_gap_normal(col, cur);
           let s0 = gn.w - minGap;
           let dn = dot(gn.xyz, d);

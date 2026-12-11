@@ -51,12 +51,21 @@ fn diff_prod(a: f32, b: f32, c: f32, d: f32) -> f32 {
   return fma(a, b, -cd) + fma(-c, d, cd);
 }
 
-fn segment_dist_sq(p: vec3<f32>, q: vec3<f32>, c: vec3<f32>, d: vec3<f32>, eps: f32) -> f32 {
+fn segment_dist_sq(p: vec3<f32>, q: vec3<f32>, c: vec3<f32>, d: vec3<f32>, eps: f32, rSq: f32) -> f32 {
   let u = q - p;
   let v = d - c;
   let r = p - c;
   let a = dot(u, u);
   let e = dot(v, v);
+  // Skew infinite-line separation early-out: skips diff_prod & branch cascade for separated crossing edges
+  let cr = cross(u, v);
+  let cr2 = dot(cr, cr);
+  if (cr2 > 1e-8 * a * e && cr2 > 1e-12) {
+    let rn = dot(r, cr);
+    if (rn * rn >= rSq * cr2 * 1.0001) {
+      return rSq;
+    }
+  }
   let f = dot(v, r);
   let cDot = dot(u, r);
   let b = dot(u, v);
@@ -114,10 +123,10 @@ fn test_ee_pair(
   filtLo: u32,
   filtHi: u32,
 ) {
+  // Early filter rejection skips random surfEdges + candPin loads for excluded cloth neighbors
+  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, e1)) { return; }
   let eb = surfEdges[e1];
   if (ea.x == eb.x || ea.x == eb.y || ea.y == eb.x || ea.y == eb.y) { return; }
-  // Early filter rejection skips random candPin loads + segment_dist_sq for excluded cloth neighbors
-  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, e1)) { return; }
   let vu = candPin[eb.x];
   let flags1 = bitcast<u32>(vu.w);
   if ((flags1 & 0x20000000u) != 0u) { return; }
@@ -131,7 +140,7 @@ fn test_ee_pair(
 
   let u = vu.xyz;
   let v = candPin[eb.y].xyz;
-  if (!(segment_dist_sq(p, q, u, v, params.edgeEps) < rSq)) { return; }
+  if (!(segment_dist_sq(p, q, u, v, params.edgeEps, rSq) < rSq)) { return; }
 
   let slot = atomicAdd(&counters[1], 1u);
   if (slot < params.eeCap) {

@@ -48,18 +48,23 @@ fn point_segment_sq(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
   return dot(diff, diff);
 }
 
-fn point_triangle_dist_sq(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> f32 {
+fn point_triangle_dist_sq(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, rSq: f32) -> f32 {
   let ab = b - a;
   let ac = c - a;
   let n = cross(ab, ac);
   let areaSq = dot(n, n);
   if (areaSq > 0.0) {
     let pa = p - a;
+    let pn = dot(pa, n);
+    // 6-FLOP infinite-plane slab early-out: if perpendicular plane distance >= r, triangle distance >= r
+    let planeDistSqScaled = pn * pn;
+    if (planeDistSqScaled >= rSq * areaSq * 1.0001) {
+      return rSq;
+    }
     let v = dot(cross(pa, ac), n) / areaSq;
     let w = dot(cross(ab, pa), n) / areaSq;
     if (v >= 0.0 && w >= 0.0 && (1.0 - v - w) >= 0.0) {
-      let diff = p - (a + v * ab + w * ac);
-      return dot(diff, diff);
+      return planeDistSqScaled / areaSq;
     }
   }
   let d0 = point_segment_sq(p, a, b);
@@ -97,6 +102,8 @@ fn test_vt_face(
   filtLo: u32,
   filtHi: u32,
 ) {
+  // Early filter rejection skips random surfFaces + candPin loads for excluded cloth neighbors
+  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, f)) { return; }
   let tri = surfFaces[f];
   if (tri.w == vBody) {
     if (!allowSelf) { return; }
@@ -104,8 +111,6 @@ fn test_vt_face(
     if (!filters_match(vFilter, fFilter)) { return; }
   }
   if (v == tri.x || v == tri.y || v == tri.z) { return; }
-  // Early filter rejection skips 3 random candPin loads + point_triangle_dist_sq for excluded neighbors
-  if (filtLo < filtHi && is_filtered_range(filtLo, filtHi, f)) { return; }
 
   let va = candPin[tri.x];
   let fFlags = bitcast<u32>(va.w);
@@ -114,7 +119,7 @@ fn test_vt_face(
   let a = va.xyz;
   let b = candPin[tri.y].xyz;
   let c = candPin[tri.z].xyz;
-  if (!(point_triangle_dist_sq(p, a, b, c) < rSq)) { return; }
+  if (!(point_triangle_dist_sq(p, a, b, c, rSq) < rSq)) { return; }
 
   let slot = atomicAdd(&counters[0], 1u);
   if (slot < params.vtCap) {
