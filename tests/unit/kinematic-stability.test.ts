@@ -2003,4 +2003,55 @@ describe('Kinematic stability, bounded deep contact, NaN containment & substep i
     expect(maxZ).toBeGreaterThan(0.015);
     world.dispose();
   });
+
+  it('carries tightly stacked 2-layer cloth folds (1.5 mm apart) ahead of a fast kinematic capsule without self-contact vetoing layer 1 into the capsule (cpu-ref)', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 180,
+      solverIterations: 5,
+      gravity: [0, 0, 0],
+      contact: {
+        dat: true,
+        selfContact: true,
+        analyticSurfaceContact: true,
+        refreshMode: 'dat-exact',
+        queryRadius: 0.014,
+        clothContactRadius: 0.002,
+        clothContactStiffness: 400,
+        bodyContactRadius: 0.004,
+        bodyContactStiffness: 0, // Pure DAT test: self-contact must NOT veto Layer 1 into the sweeping capsule!
+      },
+    });
+
+    // Two free cloth sheets separated by only 1.5 mm (tightly folded skirt hem):
+    // Layer 1 at z = 0.000, Layer 2 at z = +0.0015 (smaller than budgetRadius = 5.95 mm!)
+    const gA = createClothGrid({ width: 0.24, height: 0.24, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0.0], orientation: 'xy' });
+    const gB = createClothGrid({ width: 0.24, height: 0.24, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0.0015], orientation: 'xy' });
+    const sheetA = world.addCloth({ positions: gA.positions, triangles: gA.triangles, solverGroup: 0, material: ClothPresets.silk });
+    const sheetB = world.addCloth({ positions: gB.positions, triangles: gB.triangles, solverGroup: 1, material: ClothPresets.silk });
+
+    const r = 0.03;
+    const cap = world.addCollider({
+      type: 'capsule',
+      a: [-0.20, 0.5, -0.032],
+      b: [0.20, 0.5, -0.032],
+      radius: r,
+    });
+
+    // Single fast substep (+10 mm in +Z -> capsule front reaches z = +0.008 m):
+    // Without collider-driven carry in datPinSweep, Layer 1 gets truncated to ~1.2 mm by Layer 2
+    // (leaving Layer 1 at z ~ +0.0012 m, 6.8 mm INSIDE the capsule!) and didRefresh stays 0!
+    cap.setTransform([0, 0.5, -0.022]);
+    world.step(1);
+
+    const posA = await sheetA.readPositions();
+    const posB = await sheetB.readPositions();
+    // Center vertex (idx 4) of Layer 1 must be carried outside the capsule front (z >= +0.005 m),
+    // and Layer 2 must remain strictly in front of Layer 1 (zero layer piercing!)
+    const zA = posA[4 * 3 + 2]!;
+    const zB = posB[4 * 3 + 2]!;
+    expect(zA).toBeGreaterThan(0.005);
+    expect(zB).toBeGreaterThan(zA);
+    world.dispose();
+  });
 });

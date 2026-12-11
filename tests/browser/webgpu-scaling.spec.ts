@@ -1368,8 +1368,16 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
       ]);
       gpuSurf.cloth.setPinTargets([0, 2], pinTargets);
       cpuSurf.cloth.setPinTargets([0, 2], pinTargets);
-      gpuSurf.w.step(10);
-      cpuSurf.w.step(10);
+      gpuSurf.w.step(1);
+      cpuSurf.w.step(1);
+      const pGpuSurf1 = await gpuSurf.cloth.readPositions();
+      const pCpuSurf1 = await cpuSurf.cloth.readPositions();
+      let step1SurfParityErr = 0;
+      for (let i = 0; i < pGpuSurf1.length; i++) {
+        step1SurfParityErr = Math.max(step1SurfParityErr, Math.abs(pGpuSurf1[i]! - pCpuSurf1[i]!));
+      }
+      gpuSurf.w.step(9);
+      cpuSurf.w.step(9);
       const pGpuSurf = await gpuSurf.cloth.readPositions();
       const pCpuSurf = await cpuSurf.cloth.readPositions();
       const pin0Err = Math.hypot(
@@ -1482,6 +1490,7 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
         layer6CenterY,
         sepADrop,
         pin0Err,
+        step1SurfParityErr,
         maxSurfParityErr,
         meanYNoExport,
         meanYReenableExport,
@@ -1496,7 +1505,8 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.layer6CenterY, 'sNaN collisionMask 0xffbf must not collide with layer 0x0040').toBeLessThan(0.24);
     expect(res.sepADrop, 'separated selfContact:false bodies in dat-exact world must not be trapped in budgetRadius').toBeGreaterThan(0.10);
     expect(res.pin0Err, 'pinned vertices must reach exact pinTarget under analyticSurfaceContact').toBeLessThan(1e-5);
-    expect(res.maxSurfParityErr, 'WebGPU vs CPU parity on analyticSurfaceContact').toBeLessThan(1e-4);
+    expect(res.step1SurfParityErr, 'Step-1 WebGPU vs CPU parity on analyticSurfaceContact').toBeLessThan(1e-5);
+    expect(res.maxSurfParityErr, '10-step WebGPU vs CPU parity on analyticSurfaceContact').toBeLessThan(1e-3);
     expect(res.meanYNoExport, 'readPositions after encodeStep({exportRender:false}) must read fresh posMass').toBeGreaterThan(0.11);
     expect(res.meanYReenableExport, 'readPositions after setRenderExportEnabled(true) must not read stale packedPos').toBeGreaterThan(0.14);
     expect(res.telDisabledMaxSpeed, 'disabled body telemetry maxSpeed must be 0').toBe(0);

@@ -708,7 +708,7 @@ export function datProjectCpu(
   tetGuard?: CpuTetDatGuard | null,
   surfaceColliderProject?: (current: Float32Array, disp: Float32Array) => void,
   rigidDatTruncate?: (current: Float32Array, disp: Float32Array, fractions: Float32Array) => void,
-  pinSweepOptions?: { enable: boolean; clampPinBudget: boolean },
+  pinSweepOptions?: { enable: boolean; clampPinBudget: boolean; kinDriven?: Uint8Array },
 ): boolean {
   const N = current.length / 3;
   const disp = new Float32Array(N * 3);
@@ -733,6 +733,8 @@ export function datProjectCpu(
   // Moving pinned vertices are Dirichlet BCs (frac = 1.0) and cannot truncate behind a static separating plane;
   // carry adjacent free cloth ahead of their swept path so moving collars/cuffs never pierce free cloth layers.
   if (snapshot && pinSweepOptions?.enable) {
+    const kinDriven = pinSweepOptions.kinDriven;
+    const isDrv = (vid: number): boolean => pinned[vid] !== 0 || (kinDriven !== undefined && kinDriven[vid] !== 0);
     // On retry sweeps (clampPinBudget), cap pinned step to 0.75 * budgetRadius so free cloth has
     // 25% headroom inside budgetRadius for tangential sliding + clearance without being overtaken!
     const pinMaxStep = pinSweepOptions.clampPinBudget && budgetRadius > 0 ? budgetRadius * 0.75 : 0;
@@ -754,7 +756,7 @@ export function datProjectCpu(
     const pushNeg = new Float32Array(N * 3);
     let anyPush = false;
     const accumPush = (vid: number, nx: number, ny: number, nz: number, need: number) => {
-      if (need <= 0 || pinned[vid]) return;
+      if (need <= 0 || isDrv(vid)) return;
       const px = nx * need, py = ny * need, pz = nz * need;
       const o = vid * 3;
       if (px > pushPos[o]) pushPos[o] = px;
@@ -766,14 +768,16 @@ export function datProjectCpu(
       anyPush = true;
     };
 
-    // VT moving-pin sweep
+    // VT moving-pin / collider-driven sweep
     for (let pIdx = 0; pIdx < snapshot.vtCount; pIdx++) {
       const v: number = snapshot.vtPairs[pIdx * 2];
       const f: number = snapshot.vtPairs[pIdx * 2 + 1];
       const t0 = surfFaces[f * 4], t1 = surfFaces[f * 4 + 1], t2 = surfFaces[f * 4 + 2];
       const vPin = pinned[v] !== 0;
       const p0Pin = pinned[t0] !== 0, p1Pin = pinned[t1] !== 0, p2Pin = pinned[t2] !== 0;
-      if (vPin && p0Pin && p1Pin && p2Pin) continue;
+      const vDrv = isDrv(v);
+      const p0Drv = isDrv(t0), p1Drv = isDrv(t1), p2Drv = isDrv(t2);
+      if (vDrv && p0Drv && p1Drv && p2Drv) continue;
 
       const dvx = disp[v * 3], dvy = disp[v * 3 + 1], dvz = disp[v * 3 + 2];
       const dt0x = disp[t0 * 3], dt0y = disp[t0 * 3 + 1], dt0z = disp[t0 * 3 + 2];
@@ -783,9 +787,9 @@ export function datProjectCpu(
       const dt02 = dt0x * dt0x + dt0y * dt0y + dt0z * dt0z;
       const dt12 = dt1x * dt1x + dt1y * dt1y + dt1z * dt1z;
       const dt22 = dt2x * dt2x + dt2y * dt2y + dt2z * dt2z;
-      const anyPinOnV = vPin && dv2 > 0;
-      const anyPinOnT = (p0Pin && dt02 > 0) || (p1Pin && dt12 > 0) || (p2Pin && dt22 > 0);
-      if (!anyPinOnV && !anyPinOnT) continue;
+      const anyDrvOnV = vDrv && dv2 > 0;
+      const anyDrvOnT = (p0Drv && dt02 > 0) || (p1Drv && dt12 > 0) || (p2Drv && dt22 > 0);
+      if (!anyDrvOnV && !anyDrvOnT) continue;
 
       const pvx = current[v * 3], pvy = current[v * 3 + 1], pvz = current[v * 3 + 2];
       const p0x = current[t0 * 3], p0y = current[t0 * 3 + 1], p0z = current[t0 * 3 + 2];
@@ -844,37 +848,37 @@ export function datProjectCpu(
       const margin = Math.max(2.0 * eps, Math.min(best.gap * (1.0 - gamma), 2e-4));
       const nx = best.nx, ny = best.ny, nz = best.nz;
 
-      if (anyPinOnV && (!p0Pin || !p1Pin || !p2Pin)) {
+      if (anyDrvOnV && (!p0Drv || !p1Drv || !p2Drv)) {
         if (nx * evx + ny * evy + nz * evz < 0) {
           const vNextProj = nx * (pvx + evx) + ny * (pvy + evy) + nz * (pvz + evz);
-          if (!p0Pin) accumPush(t0, -nx, -ny, -nz, (nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z)) - (vNextProj - margin));
-          if (!p1Pin) accumPush(t1, -nx, -ny, -nz, (nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z)) - (vNextProj - margin));
-          if (!p2Pin) accumPush(t2, -nx, -ny, -nz, (nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z)) - (vNextProj - margin));
+          if (!p0Drv) accumPush(t0, -nx, -ny, -nz, (nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z)) - (vNextProj - margin));
+          if (!p1Drv) accumPush(t1, -nx, -ny, -nz, (nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z)) - (vNextProj - margin));
+          if (!p2Drv) accumPush(t2, -nx, -ny, -nz, (nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z)) - (vNextProj - margin));
         }
       }
-      if (!vPin && anyPinOnT) {
-        let pinMaxProj = -Infinity;
+      if (!vDrv && anyDrvOnT) {
+        let drvMaxProj = -Infinity;
         let approaching = false;
-        if (p0Pin) {
+        if (p0Drv) {
           if (nx * et0x + ny * et0y + nz * et0z > 0) approaching = true;
-          pinMaxProj = Math.max(pinMaxProj, nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z));
+          drvMaxProj = Math.max(drvMaxProj, nx * (p0x + et0x) + ny * (p0y + et0y) + nz * (p0z + et0z));
         }
-        if (p1Pin) {
+        if (p1Drv) {
           if (nx * et1x + ny * et1y + nz * et1z > 0) approaching = true;
-          pinMaxProj = Math.max(pinMaxProj, nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z));
+          drvMaxProj = Math.max(drvMaxProj, nx * (p1x + et1x) + ny * (p1y + et1y) + nz * (p1z + et1z));
         }
-        if (p2Pin) {
+        if (p2Drv) {
           if (nx * et2x + ny * et2y + nz * et2z > 0) approaching = true;
-          pinMaxProj = Math.max(pinMaxProj, nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z));
+          drvMaxProj = Math.max(drvMaxProj, nx * (p2x + et2x) + ny * (p2y + et2y) + nz * (p2z + et2z));
         }
         if (approaching) {
           const vEndProj = nx * (pvx + evx) + ny * (pvy + evy) + nz * (pvz + evz);
-          accumPush(v, nx, ny, nz, (pinMaxProj + margin) - vEndProj);
+          accumPush(v, nx, ny, nz, (drvMaxProj + margin) - vEndProj);
         }
       }
     }
 
-    // EE moving-pin sweep
+    // EE moving-pin / collider-driven sweep
     for (let pIdx = 0; pIdx < snapshot.eeCount; pIdx++) {
       const e0: number = snapshot.eePairs[pIdx * 2];
       const e1: number = snapshot.eePairs[pIdx * 2 + 1];
@@ -882,15 +886,17 @@ export function datProjectCpu(
       const b0 = surfEdges[e1 * 2], b1 = surfEdges[e1 * 2 + 1];
       const a0Pin = pinned[a0] !== 0, a1Pin = pinned[a1] !== 0;
       const b0Pin = pinned[b0] !== 0, b1Pin = pinned[b1] !== 0;
-      if (a0Pin && a1Pin && b0Pin && b1Pin) continue;
+      const a0Drv = isDrv(a0), a1Drv = isDrv(a1);
+      const b0Drv = isDrv(b0), b1Drv = isDrv(b1);
+      if (a0Drv && a1Drv && b0Drv && b1Drv) continue;
 
       const da0x = disp[a0 * 3], da0y = disp[a0 * 3 + 1], da0z = disp[a0 * 3 + 2];
       const da1x = disp[a1 * 3], da1y = disp[a1 * 3 + 1], da1z = disp[a1 * 3 + 2];
       const db0x = disp[b0 * 3], db0y = disp[b0 * 3 + 1], db0z = disp[b0 * 3 + 2];
       const db1x = disp[b1 * 3], db1y = disp[b1 * 3 + 1], db1z = disp[b1 * 3 + 2];
-      const anyPinOnA = (a0Pin && da0x * da0x + da0y * da0y + da0z * da0z > 0) || (a1Pin && da1x * da1x + da1y * da1y + da1z * da1z > 0);
-      const anyPinOnB = (b0Pin && db0x * db0x + db0y * db0y + db0z * db0z > 0) || (b1Pin && db1x * db1x + db1y * db1y + db1z * db1z > 0);
-      if (!anyPinOnA && !anyPinOnB) continue;
+      const anyDrvOnA = (a0Drv && da0x * da0x + da0y * da0y + da0z * da0z > 0) || (a1Drv && da1x * da1x + da1y * da1y + da1z * da1z > 0);
+      const anyDrvOnB = (b0Drv && db0x * db0x + db0y * db0y + db0z * db0z > 0) || (b1Drv && db1x * db1x + db1y * db1y + db1z * db1z > 0);
+      if (!anyDrvOnA && !anyDrvOnB) continue;
 
       const pa0x = current[a0 * 3], pa0y = current[a0 * 3 + 1], pa0z = current[a0 * 3 + 2];
       const pa1x = current[a1 * 3], pa1y = current[a1 * 3 + 1], pa1z = current[a1 * 3 + 2];
@@ -965,43 +971,43 @@ export function datProjectCpu(
       const margin = Math.max(2.0 * eps, Math.min(best.gap * (1.0 - gamma), 2e-4));
       const nx = best.nx, ny = best.ny, nz = best.nz;
 
-      if (anyPinOnA && (!b0Pin || !b1Pin)) {
+      if (anyDrvOnA && (!b0Drv || !b1Drv)) {
         let aMinProj = Infinity;
         let approaching = false;
-        if (a0Pin) {
+        if (a0Drv) {
           if (nx * ea0x + ny * ea0y + nz * ea0z < 0) approaching = true;
           aMinProj = Math.min(aMinProj, nx * (pa0x + ea0x) + ny * (pa0y + ea0y) + nz * (pa0z + ea0z));
         }
-        if (a1Pin) {
+        if (a1Drv) {
           if (nx * ea1x + ny * ea1y + nz * ea1z < 0) approaching = true;
           aMinProj = Math.min(aMinProj, nx * (pa1x + ea1x) + ny * (pa1y + ea1y) + nz * (pa1z + ea1z));
         }
         if (approaching) {
-          if (!b0Pin) accumPush(b0, -nx, -ny, -nz, (nx * (pb0x + eb0x) + ny * (pb0y + eb0y) + nz * (pb0z + eb0z)) - (aMinProj - margin));
-          if (!b1Pin) accumPush(b1, -nx, -ny, -nz, (nx * (pb1x + eb1x) + ny * (pb1y + eb1y) + nz * (pb1z + eb1z)) - (aMinProj - margin));
+          if (!b0Drv) accumPush(b0, -nx, -ny, -nz, (nx * (pb0x + eb0x) + ny * (pb0y + eb0y) + nz * (pb0z + eb0z)) - (aMinProj - margin));
+          if (!b1Drv) accumPush(b1, -nx, -ny, -nz, (nx * (pb1x + eb1x) + ny * (pb1y + eb1y) + nz * (pb1z + eb1z)) - (aMinProj - margin));
         }
       }
-      if (anyPinOnB && (!a0Pin || !a1Pin)) {
+      if (anyDrvOnB && (!a0Drv || !a1Drv)) {
         let bMaxProj = -Infinity;
         let approaching = false;
-        if (b0Pin) {
+        if (b0Drv) {
           if (nx * eb0x + ny * eb0y + nz * eb0z > 0) approaching = true;
           bMaxProj = Math.max(bMaxProj, nx * (pb0x + eb0x) + ny * (pb0y + eb0y) + nz * (pb0z + eb0z));
         }
-        if (b1Pin) {
+        if (b1Drv) {
           if (nx * eb1x + ny * eb1y + nz * eb1z > 0) approaching = true;
           bMaxProj = Math.max(bMaxProj, nx * (pb1x + eb1x) + ny * (pb1y + eb1y) + nz * (pb1z + eb1z));
         }
         if (approaching) {
-          if (!a0Pin) accumPush(a0, nx, ny, nz, (bMaxProj + margin) - (nx * (pa0x + ea0x) + ny * (pa0y + ea0y) + nz * (pa0z + ea0z)));
-          if (!a1Pin) accumPush(a1, nx, ny, nz, (bMaxProj + margin) - (nx * (pa1x + ea1x) + ny * (pa1y + ea1y) + nz * (pa1z + ea1z)));
+          if (!a0Drv) accumPush(a0, nx, ny, nz, (bMaxProj + margin) - (nx * (pa0x + ea0x) + ny * (pa0y + ea0y) + nz * (pa0z + ea0z)));
+          if (!a1Drv) accumPush(a1, nx, ny, nz, (bMaxProj + margin) - (nx * (pa1x + ea1x) + ny * (pa1y + ea1y) + nz * (pa1z + ea1z)));
         }
       }
     }
 
     if (anyPush) {
       for (let i = 0; i < N; i++) {
-        if (pinned[i]) continue;
+        if (isDrv(i)) continue;
         const o = i * 3;
         const dx = pushPos[o] - pushNeg[o];
         const dy = pushPos[o + 1] - pushNeg[o + 1];

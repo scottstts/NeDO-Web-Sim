@@ -215,15 +215,24 @@ fn dat_pin_sweep_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p0Pin = (bitcast<u32>(c0.w) & 1u) != 0u;
   let p1Pin = (bitcast<u32>(c1.w) & 1u) != 0u;
   let p2Pin = (bitcast<u32>(c2.w) & 1u) != 0u;
-  if (vPin && p0Pin && p1Pin && p2Pin) { return; }
 
-  let dv = dispBuf[v].xyz;
-  let dt0 = dispBuf[t0].xyz;
-  let dt1 = dispBuf[t1].xyz;
-  let dt2 = dispBuf[t2].xyz;
-  let anyPinOnV = vPin && dot(dv, dv) > 0.0;
-  let anyPinOnT = (p0Pin && dot(dt0, dt0) > 0.0) || (p1Pin && dot(dt1, dt1) > 0.0) || (p2Pin && dot(dt2, dt2) > 0.0);
-  if (!anyPinOnV && !anyPinOnT) { return; }
+  let dv4 = dispBuf[v];
+  let dt04 = dispBuf[t0];
+  let dt14 = dispBuf[t1];
+  let dt24 = dispBuf[t2];
+  let vDrv = vPin || (dv4.w > 0.5);
+  let p0Drv = p0Pin || (dt04.w > 0.5);
+  let p1Drv = p1Pin || (dt14.w > 0.5);
+  let p2Drv = p2Pin || (dt24.w > 0.5);
+  if (vDrv && p0Drv && p1Drv && p2Drv) { return; }
+
+  let dv = dv4.xyz;
+  let dt0 = dt04.xyz;
+  let dt1 = dt14.xyz;
+  let dt2 = dt24.xyz;
+  let anyDrvOnV = vDrv && dot(dv, dv) > 0.0;
+  let anyDrvOnT = (p0Drv && dot(dt0, dt0) > 0.0) || (p1Drv && dot(dt1, dt1) > 0.0) || (p2Drv && dot(dt2, dt2) > 0.0);
+  if (!anyDrvOnV && !anyDrvOnT) { return; }
 
   let pv = cv.xyz;
   let p0 = c0.xyz;
@@ -267,31 +276,31 @@ fn dat_pin_sweep_vt(@builtin(global_invocation_id) gid: vec3<u32>) {
   let margin = max(2.0 * eps, min(best.gap * (1.0 - params.gamma), 2e-4));
   let n = best.n;
 
-  if (anyPinOnV && (!p0Pin || !p1Pin || !p2Pin)) {
+  if (anyDrvOnV && (!p0Drv || !p1Drv || !p2Drv)) {
     if (dot(n, ev) < 0.0) {
       let vNextProj = dot(n, pv + ev);
-      if (!p0Pin) { accum_push(t0, -n, dot(n, p0 + et0) - (vNextProj - margin)); }
-      if (!p1Pin) { accum_push(t1, -n, dot(n, p1 + et1) - (vNextProj - margin)); }
-      if (!p2Pin) { accum_push(t2, -n, dot(n, p2 + et2) - (vNextProj - margin)); }
+      if (!p0Drv) { accum_push(t0, -n, dot(n, p0 + et0) - (vNextProj - margin)); }
+      if (!p1Drv) { accum_push(t1, -n, dot(n, p1 + et1) - (vNextProj - margin)); }
+      if (!p2Drv) { accum_push(t2, -n, dot(n, p2 + et2) - (vNextProj - margin)); }
     }
   }
-  if (!vPin && anyPinOnT) {
-    var pinMaxProj = -1e30;
+  if (!vDrv && anyDrvOnT) {
+    var drvMaxProj = -1e30;
     var approaching = false;
-    if (p0Pin) {
+    if (p0Drv) {
       if (dot(n, et0) > 0.0) { approaching = true; }
-      pinMaxProj = max(pinMaxProj, dot(n, p0 + et0));
+      drvMaxProj = max(drvMaxProj, dot(n, p0 + et0));
     }
-    if (p1Pin) {
+    if (p1Drv) {
       if (dot(n, et1) > 0.0) { approaching = true; }
-      pinMaxProj = max(pinMaxProj, dot(n, p1 + et1));
+      drvMaxProj = max(drvMaxProj, dot(n, p1 + et1));
     }
-    if (p2Pin) {
+    if (p2Drv) {
       if (dot(n, et2) > 0.0) { approaching = true; }
-      pinMaxProj = max(pinMaxProj, dot(n, p2 + et2));
+      drvMaxProj = max(drvMaxProj, dot(n, p2 + et2));
     }
     if (approaching) {
-      accum_push(v, n, (pinMaxProj + margin) - dot(n, pv + ev));
+      accum_push(v, n, (drvMaxProj + margin) - dot(n, pv + ev));
     }
   }
 }
@@ -316,15 +325,24 @@ fn dat_pin_sweep_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let a1Pin = (bitcast<u32>(ca1.w) & 1u) != 0u;
   let b0Pin = (bitcast<u32>(cb0.w) & 1u) != 0u;
   let b1Pin = (bitcast<u32>(cb1.w) & 1u) != 0u;
-  if (a0Pin && a1Pin && b0Pin && b1Pin) { return; }
 
-  let da0 = dispBuf[a0].xyz;
-  let da1 = dispBuf[a1].xyz;
-  let db0 = dispBuf[b0].xyz;
-  let db1 = dispBuf[b1].xyz;
-  let anyPinOnA = (a0Pin && dot(da0, da0) > 0.0) || (a1Pin && dot(da1, da1) > 0.0);
-  let anyPinOnB = (b0Pin && dot(db0, db0) > 0.0) || (b1Pin && dot(db1, db1) > 0.0);
-  if (!anyPinOnA && !anyPinOnB) { return; }
+  let da04 = dispBuf[a0];
+  let da14 = dispBuf[a1];
+  let db04 = dispBuf[b0];
+  let db14 = dispBuf[b1];
+  let a0Drv = a0Pin || (da04.w > 0.5);
+  let a1Drv = a1Pin || (da14.w > 0.5);
+  let b0Drv = b0Pin || (db04.w > 0.5);
+  let b1Drv = b1Pin || (db14.w > 0.5);
+  if (a0Drv && a1Drv && b0Drv && b1Drv) { return; }
+
+  let da0 = da04.xyz;
+  let da1 = da14.xyz;
+  let db0 = db04.xyz;
+  let db1 = db14.xyz;
+  let anyDrvOnA = (a0Drv && dot(da0, da0) > 0.0) || (a1Drv && dot(da1, da1) > 0.0);
+  let anyDrvOnB = (b0Drv && dot(db0, db0) > 0.0) || (b1Drv && dot(db1, db1) > 0.0);
+  if (!anyDrvOnA && !anyDrvOnB) { return; }
 
   let pa0 = ca0.xyz;
   let pa1 = ca1.xyz;
@@ -379,36 +397,36 @@ fn dat_pin_sweep_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
   let margin = max(2.0 * eps, min(best.gap * (1.0 - params.gamma), 2e-4));
   let n = best.n;
 
-  if (anyPinOnA && (!b0Pin || !b1Pin)) {
+  if (anyDrvOnA && (!b0Drv || !b1Drv)) {
     var aMinProj = 1e30;
     var approaching = false;
-    if (a0Pin) {
+    if (a0Drv) {
       if (dot(n, ea0) < 0.0) { approaching = true; }
       aMinProj = min(aMinProj, dot(n, pa0 + ea0));
     }
-    if (a1Pin) {
+    if (a1Drv) {
       if (dot(n, ea1) < 0.0) { approaching = true; }
       aMinProj = min(aMinProj, dot(n, pa1 + ea1));
     }
     if (approaching) {
-      if (!b0Pin) { accum_push(b0, -n, dot(n, pb0 + eb0) - (aMinProj - margin)); }
-      if (!b1Pin) { accum_push(b1, -n, dot(n, pb1 + eb1) - (aMinProj - margin)); }
+      if (!b0Drv) { accum_push(b0, -n, dot(n, pb0 + eb0) - (aMinProj - margin)); }
+      if (!b1Drv) { accum_push(b1, -n, dot(n, pb1 + eb1) - (aMinProj - margin)); }
     }
   }
-  if (anyPinOnB && (!a0Pin || !a1Pin)) {
+  if (anyDrvOnB && (!a0Drv || !a1Drv)) {
     var bMaxProj = -1e30;
     var approaching = false;
-    if (b0Pin) {
+    if (b0Drv) {
       if (dot(n, eb0) > 0.0) { approaching = true; }
       bMaxProj = max(bMaxProj, dot(n, pb0 + eb0));
     }
-    if (b1Pin) {
+    if (b1Drv) {
       if (dot(n, eb1) > 0.0) { approaching = true; }
       bMaxProj = max(bMaxProj, dot(n, pb1 + eb1));
     }
     if (approaching) {
-      if (!a0Pin) { accum_push(a0, n, (bMaxProj + margin) - dot(n, pa0 + ea0)); }
-      if (!a1Pin) { accum_push(a1, n, (bMaxProj + margin) - dot(n, pa1 + ea1)); }
+      if (!a0Drv) { accum_push(a0, n, (bMaxProj + margin) - dot(n, pa0 + ea0)); }
+      if (!a1Drv) { accum_push(a1, n, (bMaxProj + margin) - dot(n, pa1 + ea1)); }
     }
   }
 }
@@ -431,9 +449,10 @@ fn dat_pin_sweep_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let cur = candPin[i];
   let flags = bitcast<u32>(cur.w);
-  if ((flags & 0x8001u) != 0u) { return; }
+  let curDisp = dispBuf[i];
+  if ((flags & 0x8001u) != 0u || curDisp.w > 0.5) { return; }
 
-  let nextDisp = dispBuf[i].xyz + push;
+  let nextDisp = curDisp.xyz + push;
   dispBuf[i] = vec4<f32>(nextDisp, 0.0);
   proposed[i] = vec4<f32>(cur.xyz + nextDisp, 0.0);
 }

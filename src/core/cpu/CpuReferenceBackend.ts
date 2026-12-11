@@ -873,6 +873,7 @@ export function stepCpuReference(
 
   const target = new Float32Array(N * 3);
 
+  const predictKinDriven = new Uint8Array(N);
   const makeColliderProject = (isPredict: boolean) => (
     vid: number,
     cx: number, cy: number, cz: number,
@@ -1019,6 +1020,7 @@ export function stepCpuReference(
       }
 
       if (swW > 0) {
+        predictKinDriven[vid] = 1;
         // Persist post-clamp target so subsequent predict DAT sweeps (sw = 1, 2) never pull underground
         target[o] = cx + dx;
         target[o + 1] = cy + dy;
@@ -1537,6 +1539,7 @@ export function stepCpuReference(
             disp[i * 3 + 1] = dy;
             disp[i * 3 + 2] = dz;
             if (isPredict) {
+              predictKinDriven[i] = 1;
               target[i * 3] = curX + dx;
               target[i * 3 + 1] = curY + dy;
               target[i * 3 + 2] = curZ + dz;
@@ -1640,7 +1643,7 @@ export function stepCpuReference(
         tetGuard,
         sw === 0 ? surfaceColliderProjectPredict : surfaceColliderProjectIter,
         rigidDatTruncate,
-        { enable: hasSurface, clampPinBudget: sw < predictSweeps - 1 },
+        { enable: hasSurface, clampPinBudget: sw < predictSweeps - 1, kinDriven: predictKinDriven },
       );
       if (hasSurface && exactRefresh && needsRef) {
         refreshSnapshot(candidate);

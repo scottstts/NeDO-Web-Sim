@@ -311,7 +311,9 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cur = curVec.xyz;
   let isPinned = (flags & 1u) != 0u;
-  var d = proposed[i].xyz - cur;
+  let propVec = proposed[i];
+  var d = propVec.xyz - cur;
+  var kinDriven = (!isPinned) && (propVec.w > 0.5);
 
   // Analytic collider anti-tunneling sliding DAT projection (per-body culled & mask-filtered).
   // Predict pass (isPredict != 0): swept supporting half-space projection from T_prev -> T_next
@@ -554,12 +556,14 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
 
       if (hadSwept) {
-        // Persist post-clamp target so subsequent predict DAT sweeps (sw = 1, 2) never pull underground
-        proposed[i] = vec4<f32>(cur + d, 0.0);
+        kinDriven = true;
+        // Persist post-clamp target + kinematic-driver tag (.w = 1.0) so subsequent predict DAT sweeps
+        // (sw = 1, 2) never pull underground and continue carrying adjacent folded cloth layers cleanly.
+        proposed[i] = vec4<f32>(cur + d, 1.0);
       }
     }
   }
 
-  dispBuf[i] = vec4<f32>(d, 0.0);
+  dispBuf[i] = vec4<f32>(d, select(0.0, 1.0, kinDriven));
   atomicStore(&fractionsU32[i], bitcast<u32>(1.0));
 }

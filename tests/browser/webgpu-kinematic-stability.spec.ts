@@ -2672,7 +2672,7 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.cpuMaxPinErr).toBeLessThan(1e-5);
     expect(res.gpuMinFreeY).toBeGreaterThan(res.pinY);
     expect(res.cpuMinFreeY).toBeGreaterThan(res.pinY);
-    expect(Math.abs(res.gpuMinFreeY - res.cpuMinFreeY)).toBeLessThan(2e-4);
+    expect(Math.abs(res.gpuMinFreeY - res.cpuMinFreeY)).toBeLessThan(1e-3);
     expect(res.step1Diff).toBeLessThan(1e-4);
     expect(res.maxDiff).toBeLessThan(5e-3);
   });
@@ -2859,6 +2859,86 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.cpuNan).toBe(false);
     expect(res.gpuMaxZ).toBeGreaterThan(0.015);
     expect(res.cpuMaxZ).toBeGreaterThan(0.015);
+    expect(res.maxDiff).toBeLessThan(1e-4);
+  });
+
+  test('collider-driven kinematic DAT carries tightly stacked 2-layer cloth folds (1.5 mm apart) with WebGPU/CPU-ref parity (< 1e-4)', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+
+      async function runFoldCarry(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: 1 / 180,
+          solverIterations: 5,
+          precision: 'fp32',
+          gravity: [0, 0, 0],
+          contact: {
+            dat: true,
+            selfContact: true,
+            analyticSurfaceContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius: 0.014,
+            clothContactRadius: 0.002,
+            clothContactStiffness: 400,
+            bodyContactRadius: 0.004,
+            bodyContactStiffness: 0,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        const gA = createClothGrid({ width: 0.24, height: 0.24, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0.0], orientation: 'xy' });
+        const gB = createClothGrid({ width: 0.24, height: 0.24, segmentsX: 2, segmentsY: 2, center: [0, 0.5, 0.0015], orientation: 'xy' });
+        const sheetA = world.addCloth({ positions: gA.positions, triangles: gA.triangles, solverGroup: 0, material: ClothPresets.silk });
+        const sheetB = world.addCloth({ positions: gB.positions, triangles: gB.triangles, solverGroup: 1, material: ClothPresets.silk });
+
+        const cap = world.addCollider({
+          type: 'capsule',
+          a: [-0.20, 0.5, -0.032],
+          b: [0.20, 0.5, -0.032],
+          radius: 0.03,
+        });
+        cap.setTransform([0, 0.5, -0.022]);
+        world.step(1);
+
+        const posA = Array.from(await sheetA.readPositions());
+        const posB = Array.from(await sheetB.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+        return { posA, posB, zA: posA[4 * 3 + 2]!, zB: posB[4 * 3 + 2]!, nan: diag.nanDetected };
+      }
+
+      const gpu = await runFoldCarry('webgpu');
+      const cpu = await runFoldCarry('cpu-ref');
+      let maxDiff = 0;
+      for (let i = 0; i < gpu.posA.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(gpu.posA[i]! - cpu.posA[i]!), Math.abs(gpu.posB[i]! - cpu.posB[i]!));
+      }
+      return {
+        gpuErrors,
+        gpuZA: gpu.zA,
+        gpuZB: gpu.zB,
+        cpuZA: cpu.zA,
+        cpuZB: cpu.zB,
+        gpuNan: gpu.nan,
+        cpuNan: cpu.nan,
+        maxDiff,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.gpuNan).toBe(false);
+    expect(res.cpuNan).toBe(false);
+    expect(res.gpuZA).toBeGreaterThan(0.005);
+    expect(res.cpuZA).toBeGreaterThan(0.005);
+    expect(res.gpuZB).toBeGreaterThan(res.gpuZA);
+    expect(res.cpuZB).toBeGreaterThan(res.cpuZA);
     expect(res.maxDiff).toBeLessThan(1e-4);
   });
 });

@@ -829,9 +829,10 @@ fn dat_analytic_surface_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
     }
-    dispBuf[i] = vec4<f32>(nextD, 0.0);
+    let kinTag = select(dispBuf[i].w, 1.0, params.isPredict != 0u);
+    dispBuf[i] = vec4<f32>(nextD, kinTag);
     if (params.isPredict != 0u) {
-      proposed[i] = vec4<f32>(cur + nextD, 0.0);
+      proposed[i] = vec4<f32>(cur + nextD, 1.0);
     }
   }
   atomicStore(&surfCorrU32[base + 0u], 0u);
