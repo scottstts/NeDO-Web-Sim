@@ -200,9 +200,9 @@ To run reliably across Apple Silicon (Metal/Dawn), NVIDIA/AMD/Intel (D3D12/Vulka
 
 - **Strict `<= 8` storage buffers per compute shader** (WebGPU default `maxStorageBuffersPerShaderStage = 8`).
 - **All GNN weights packed into 1 single flat `weights` storage buffer** (`113,672` floats = `454,688 B` FP32 / `227,344 B` FP16 when `shader-f16` is supported and enabled, with `mlp0` `[96, 384]` repacked into 4 contiguous `[96, 96]` slices and `dir2` padded to `vec4` for 128-bit `vec4` tiled GEMM loads).
-- **2D Register-Tiled GNN Kernels** (`nnEncode` / `nnUpdate`, 100% standard baseline WGSL, `<= 10 KiB` threadgroup storage):
+- **2D Register-Tiled GNN Kernels** (`nnEncode` / `nnUpdate`, 100% standard baseline WGSL, `<= 12.5 KiB` threadgroup storage):
   - **FP32**: `4×8` register-tiled GEMM (`@workgroup_size(12, 8)`, `BM = 32` vertices/workgroup, `BK = 16`, padded `sW[16×25]` `vec4<f32>` staging to avoid bank conflicts).
-  - **F16** (`shader-f16`): `4×12` register-tiled GEMM (`@workgroup_size(8, 16)`, `BM = 64` vertices/workgroup, `BK = 12`, padded `sW[12×25]` `vec4<f16>` staging) for linear projections while keeping all LayerNorm statistics, residuals, GELU/SiLU/tanh activations, pooling, and outputs strictly in FP32.
+  - **F16** (`shader-f16`): `2×12` double-buffered register-tiled GEMM (`@workgroup_size(8, 16)`, `BM = 32` vertices/workgroup, `BK = 12`, ping-pong `sA[2×96]` + `sW[2×300]` `vec4<f16>` staging, halving live registers/thread to eliminate register spilling and cutting GEMM `workgroupBarrier()` count from `16` to `9`) for linear projections while keeping all LayerNorm statistics, residuals, GELU/SiLU/tanh activations, pooling, and outputs strictly in FP32.
 - **16-byte aligned `vec4<f32>` simulation buffers** (zero WGSL `vec3` stride bugs, 128-bit coalesced loads):
   - `posMass[N]`: `xyz = x_curr`, `w = mass`
   - `candPin[N]`: `xyz = x_cand`, `w = bitcast(flags)` (`bit 0 = pinned`, `bits 1..14 = groupId (up to 16,383 groups)`, `bit 15 = isInactive (sleeping/disabled)`, `bits 16..27 = bodyId (up to 4,096 bodies, validated at creation)`, `bit 28 = skipExport`, `bit 29 = isDisabled`, `bit 30 = selfContactEnabled`, `bit 31 = isSurf`; packed directly via `Uint32Array` buffer views so `0xff`-exponent bit patterns are preserved verbatim across all JS engines)

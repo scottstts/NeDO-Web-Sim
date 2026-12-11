@@ -230,14 +230,39 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
       let loopCount = select(cullCount, vParams.numColliders, isOverflow);
       for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
         let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+        let cInfo = colliders[cIdx].info;
+        let cP0 = colliders[cIdx].p0;
+        if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+        let cP1 = colliders[cIdx].p1;
+        let ctype = u32(cInfo.x + 0.5);
+        // Conservative per-vertex bounding reject skips full 112B collider load, sqrt, and quat_rotate for distant colliders
+        if (ctype == 2u) {
+          let thr = cInfo.w + r;
+          let lo = min(cP0.xyz, cP1.xyz) - vec3<f32>(thr);
+          let hi = max(cP0.xyz, cP1.xyz) + vec3<f32>(thr);
+          if (x.x < lo.x || x.y < lo.y || x.z < lo.z || x.x > hi.x || x.y > hi.y || x.z > hi.z) { continue; }
+        } else if (ctype == 1u) {
+          let d = x - cP0.xyz;
+          let thr = cInfo.w + r;
+          if (dot(d, d) >= thr * thr) { continue; }
+        } else if (ctype == 0u) {
+          if (dot(x, cP0.xyz) - cP1.x >= r) { continue; }
+        } else if (ctype == 3u) {
+          let d = x - cP0.xyz;
+          let thr = length(cP1.xyz) + r;
+          if (dot(d, d) >= thr * thr) { continue; }
+        } else {
+          let d = x - cP0.xyz;
+          let thr = sqrt(cInfo.w * cInfo.w + cP1.x * cP1.x) + r;
+          if (dot(d, d) >= thr * thr) { continue; }
+        }
         let col = colliders[cIdx];
-        if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
         let sdf = eval_collider_sdf(col, x);
         let pen = max(r - sdf.gap, 0.0);
         if (pen > 0.0) {
           let load = eval_contact_load(pen, r, k);
           total = total - load * sdf.normal;
-          let muF = min(vFric, col.info.z);
+          let muF = min(vFric, cInfo.z);
           if (muF > 0.0) {
             let rel = (x - prevX) - sdf.disp;
             total = total + friction_grad(rel, sdf.normal, muF * load, vParams.frictionSmooth);

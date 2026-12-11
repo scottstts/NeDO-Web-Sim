@@ -980,7 +980,7 @@ export class GpuSolverBackend {
     writeU32(uTet, [data.numTets, 0, 0, 0]);
     writeU32(uGather, [data.numVerts, 0, 0, 0]);
     writeU32(uNnReduce, [data.numVerts, data.numGroups, 0, 0]);
-    const nnVertsPerWg = this.precision === 'f16' ? 64 : 32;
+    const nnVertsPerWg = 32;
     const nnWgTotal = Math.ceil(data.numVerts / nnVertsPerWg);
     const wgStride = Math.min(nnWgTotal, MAX_WG_X);
     writeU32(uNnStage, [data.numVerts, data.numGroups, wgStride, POOL_BUCKETS]);
@@ -2330,7 +2330,7 @@ export class GpuSolverBackend {
     const constraintCount = Math.max(cfg.numSprings, cfg.numStitches);
     const constraintWg = Math.ceil(constraintCount / 64);
 
-    const nnVertsPerWg = this.precision === 'f16' ? 64 : 32;
+    const nnVertsPerWg = 32;
     const nnWgTotal = Math.ceil(res.numVerts / nnVertsPerWg);
     const nnWgX = Math.min(nnWgTotal, MAX_WG_X);
     const nnWgY = Math.ceil(nnWgTotal / MAX_WG_X);

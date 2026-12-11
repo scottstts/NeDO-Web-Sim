@@ -155,10 +155,36 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let isOverflow = cullCount == CULL_OVERFLOW;
     let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
     let loopCount = select(cullCount, params.numColliders, isOverflow);
+    // Normal-only projection strictly shrinks |d|, so dMax is a sound upper bound across the entire loop
+    let dMax = length(d) + minGap + 1e-5;
     for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
       let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+      let cInfo = colliders[cIdx].info;
+      let cP0 = colliders[cIdx].p0;
+      if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+      let cP1 = colliders[cIdx].p1;
+      let ctype = u32(cInfo.x + 0.5);
+      if (ctype == 2u) {
+        let thr = cInfo.w + dMax;
+        let lo = min(cP0.xyz, cP1.xyz) - vec3<f32>(thr);
+        let hi = max(cP0.xyz, cP1.xyz) + vec3<f32>(thr);
+        if (cur.x < lo.x || cur.y < lo.y || cur.z < lo.z || cur.x > hi.x || cur.y > hi.y || cur.z > hi.z) { continue; }
+      } else if (ctype == 1u) {
+        let dv = cur - cP0.xyz;
+        let thr = cInfo.w + dMax;
+        if (dot(dv, dv) >= thr * thr) { continue; }
+      } else if (ctype == 0u) {
+        if (dot(cur, cP0.xyz) - cP1.x >= dMax) { continue; }
+      } else if (ctype == 3u) {
+        let dv = cur - cP0.xyz;
+        let thr = length(cP1.xyz) + dMax;
+        if (dot(dv, dv) >= thr * thr) { continue; }
+      } else {
+        let dv = cur - cP0.xyz;
+        let thr = sqrt(cInfo.w * cInfo.w + cP1.x * cP1.x) + dMax;
+        if (dot(dv, dv) >= thr * thr) { continue; }
+      }
       let col = colliders[cIdx];
-      if (isOverflow && (col.info.y < 0.5 || !filters_match(bFilter, bitcast<u32>(col.p0.w)))) { continue; }
       let gn = eval_sdf_gap_normal(col, cur);
       let s0 = gn.w - minGap;
       let dn = dot(gn.xyz, d);
