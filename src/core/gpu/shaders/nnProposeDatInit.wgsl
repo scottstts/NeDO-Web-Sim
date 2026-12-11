@@ -157,13 +157,19 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loopCount = select(cullCount, params.numColliders, isOverflow);
     // Normal-only projection strictly shrinks |d|, so dMax is a sound upper bound across the entire loop
     let dMax = length(d) + minGap + 1e-5;
+    var hasPlane = false;
+    // Phase 0: non-plane colliders first (defers planes so no collider pushes vertices through a floor/wall plane)
     for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
       let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
       let cInfo = colliders[cIdx].info;
       let cP0 = colliders[cIdx].p0;
       if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
-      let cP1 = colliders[cIdx].p1;
       let ctype = u32(cInfo.x + 0.5);
+      if (ctype == 0u) {
+        hasPlane = true;
+        continue;
+      }
+      let cP1 = colliders[cIdx].p1;
       if (ctype == 2u) {
         let thr = cInfo.w + dMax;
         let lo = min(cP0.xyz, cP1.xyz) - vec3<f32>(thr);
@@ -173,8 +179,6 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dv = cur - cP0.xyz;
         let thr = cInfo.w + dMax;
         if (dot(dv, dv) >= thr * thr) { continue; }
-      } else if (ctype == 0u) {
-        if (dot(cur, cP0.xyz) - cP1.x >= dMax) { continue; }
       } else if (ctype == 3u) {
         let dv = cur - cP0.xyz;
         let thr = length(cP1.xyz) + dMax;
@@ -188,9 +192,30 @@ fn nn_propose_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       let gn = eval_sdf_gap_normal(col, cur);
       let s0 = gn.w - minGap;
       let dn = dot(gn.xyz, d);
-      if (s0 > 0.0 && s0 + dn < 0.0) {
-        let allowedDn = -s0 * params.gamma;
-        d = d + (allowedDn - dn) * gn.xyz;
+      if (s0 + dn < 0.0 && dn < 0.0) {
+        let allow = max(max(s0, 0.0) * params.gamma, 1e-4);
+        if (dn < -allow) {
+          d = d + ((-allow) - dn) * gn.xyz;
+        }
+      }
+    }
+    // Phase 1: plane boundaries (floors/walls) enforced last
+    if (hasPlane) {
+      for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+        let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+        let cInfo = colliders[cIdx].info;
+        if (u32(cInfo.x + 0.5) != 0u) { continue; }
+        let cP0 = colliders[cIdx].p0;
+        if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+        let n = cP0.xyz;
+        let s0 = dot(cur, n) - colliders[cIdx].p1.x - minGap;
+        let dn = dot(n, d);
+        if (s0 + dn < 0.0 && dn < 0.0) {
+          let allow = max(max(s0, 0.0) * params.gamma, 1e-4);
+          if (dn < -allow) {
+            d = d + ((-allow) - dn) * n;
+          }
+        }
       }
     }
   }

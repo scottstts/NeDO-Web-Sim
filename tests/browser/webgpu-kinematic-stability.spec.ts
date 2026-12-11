@@ -2676,4 +2676,189 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.step1Diff).toBeLessThan(1e-4);
     expect(res.maxDiff).toBeLessThan(5e-3);
   });
+
+  test('downward stepping capsule pinching cloth against static floor slides laterally with WebGPU/CPU-ref parity and zero floor tunnel', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+
+      async function runFloorPinch(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: 1 / 180,
+          solverIterations: 5,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          contact: {
+            dat: true,
+            selfContact: true,
+            analyticSurfaceContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius: 0.014,
+            bodyContactRadius: 0.008,
+            bodyContactStiffness: 1200,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        // Floor plane added FIRST (cIdx = 0) before stepping capsule (cIdx = 1)
+        world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+        const grid = createClothGrid({
+          width: 0.24,
+          height: 0.24,
+          segmentsX: 4,
+          segmentsY: 4,
+          center: [0.06, 0.004, 0],
+          orientation: 'xz',
+        });
+        const cloth = world.addCloth({
+          positions: grid.positions,
+          triangles: grid.triangles,
+          material: ClothPresets.silk,
+        });
+
+        const r = 0.025;
+        let cx = -0.054;
+        let cy = 0.033;
+        const cap = world.addCollider({
+          type: 'capsule',
+          a: [cx, cy, -0.06],
+          b: [cx, cy, 0.06],
+          radius: r,
+        });
+
+        for (let s = 0; s < 4; s++) {
+          cx -= 0.002;
+          cy = Math.max(r + 0.0005, cy - 0.006);
+          cap.setTransform([cx, cy, 0]);
+          world.step(1);
+        }
+
+        const pos = Array.from(await cloth.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+
+        let minY = Infinity;
+        let minCapGap = Infinity;
+        for (let i = 0; i < pos.length / 3; i++) {
+          const vx = pos[i * 3], vy = pos[i * 3 + 1], vz = pos[i * 3 + 2];
+          if (vy < minY) minY = vy;
+          const cz = Math.max(-0.06, Math.min(0.06, vz));
+          const gap = Math.hypot(vx - cx, vy - cy, vz - cz) - r;
+          if (gap < minCapGap) minCapGap = gap;
+        }
+        return { pos, minY, minCapGap, nan: diag.nanDetected };
+      }
+
+      const gpu = await runFloorPinch('webgpu');
+      const cpu = await runFloorPinch('cpu-ref');
+      let maxDiff = 0;
+      for (let i = 0; i < gpu.pos.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(gpu.pos[i] - cpu.pos[i]));
+      }
+      return {
+        gpuErrors,
+        gpuMinY: gpu.minY,
+        cpuMinY: cpu.minY,
+        gpuMinCapGap: gpu.minCapGap,
+        cpuMinCapGap: cpu.minCapGap,
+        gpuNan: gpu.nan,
+        cpuNan: cpu.nan,
+        maxDiff,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.gpuNan).toBe(false);
+    expect(res.cpuNan).toBe(false);
+    expect(res.gpuMinY).toBeGreaterThan(-0.002);
+    expect(res.cpuMinY).toBeGreaterThan(-0.002);
+    expect(res.gpuMinCapGap).toBeGreaterThan(-0.004);
+    expect(res.cpuMinCapGap).toBeGreaterThan(-0.004);
+    expect(res.maxDiff).toBeLessThan(2e-4);
+  });
+
+  test('diagonally sweeping small capsule across coarse triangle interior matches CPU-ref (< 1e-4) with zero skewering', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { createWorld, createClothGrid, ClothPresets } = window.__nedoHarness.Nedo;
+      const gpuErrors: string[] = [];
+
+      async function runDiagSweep(backend: 'webgpu' | 'cpu-ref') {
+        const world = await createWorld({
+          backend,
+          fixedDt: 1 / 180,
+          solverIterations: 1,
+          precision: 'fp32',
+          gravity: [0, 0, 0],
+          contact: {
+            dat: true,
+            selfContact: false,
+            analyticSurfaceContact: true,
+            refreshMode: 'dat-exact',
+            bodyContactRadius: 0.004,
+            bodyContactStiffness: 0,
+          },
+        });
+        const onErr = (e: Event) => gpuErrors.push(`${backend}:${(e as GPUUncapturedErrorEvent).error.message}`);
+        world.device?.addEventListener('uncapturederror', onErr);
+
+        const grid = createClothGrid({
+          width: 0.20,
+          height: 0.20,
+          segmentsX: 1,
+          segmentsY: 1,
+          center: [0, 0.5, 0],
+          orientation: 'xy',
+        });
+        const cloth = world.addCloth({
+          positions: grid.positions,
+          triangles: grid.triangles,
+          material: ClothPresets.silk,
+        });
+        const cap = world.addCollider({
+          type: 'capsule',
+          a: [-0.045, 0.48, -0.032],
+          b: [-0.045, 0.52, -0.032],
+          radius: 0.025,
+        });
+        cap.setTransform([0.040, 0.50, -0.004]);
+        world.step(1);
+
+        const pos = Array.from(await cloth.readPositions());
+        const diag = await world.readDiagnostics();
+        if (world.device) await world.device.queue.onSubmittedWorkDone();
+        world.device?.removeEventListener('uncapturederror', onErr);
+        world.dispose();
+
+        let maxZ = -Infinity;
+        for (let i = 0; i < pos.length / 3; i++) {
+          if (pos[i * 3 + 2] > maxZ) maxZ = pos[i * 3 + 2];
+        }
+        return { pos, maxZ, nan: diag.nanDetected };
+      }
+
+      const gpu = await runDiagSweep('webgpu');
+      const cpu = await runDiagSweep('cpu-ref');
+      let maxDiff = 0;
+      for (let i = 0; i < gpu.pos.length; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(gpu.pos[i] - cpu.pos[i]));
+      }
+      return { gpuErrors, gpuMaxZ: gpu.maxZ, cpuMaxZ: cpu.maxZ, gpuNan: gpu.nan, cpuNan: cpu.nan, maxDiff };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.gpuNan).toBe(false);
+    expect(res.cpuNan).toBe(false);
+    expect(res.gpuMaxZ).toBeGreaterThan(0.015);
+    expect(res.cpuMaxZ).toBeGreaterThan(0.015);
+    expect(res.maxDiff).toBeLessThan(1e-4);
+  });
 });

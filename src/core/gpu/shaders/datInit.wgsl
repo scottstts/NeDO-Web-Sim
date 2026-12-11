@@ -326,11 +326,16 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
       let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
       let loopCount = select(cullCount, params.numColliders, isOverflow);
 
+      var swPush = vec3<f32>(0.0);
+      var swPushLen = 0.0;
+      var swColMove = vec3<f32>(0.0);
+      var hadSwept = false;
       if (params.isPredict != 0u) {
         let endPt = cur + d;
         let vLo = min(cur, endPt);
         let vHi = max(cur, endPt);
         var swSum = vec3<f32>(0.0);
+        var swMoveSum = vec3<f32>(0.0);
         var swW = 0.0;
         var swHits = 0u;
         var hN0 = vec3<f32>(0.0); var hP0 = 0.0;
@@ -363,6 +368,12 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (sNext < targetS) {
               let push = targetS - sNext;
               swSum = swSum + (push * push) * sw.normal;
+              let cMove = select(
+                col.p0.xyz - col.prevP0.xyz,
+                0.5 * ((col.p0.xyz + col.p1.xyz) - (col.prevP0.xyz + col.prevP1.xyz)),
+                ctype == 2u,
+              );
+              swMoveSum = swMoveSum + push * cMove;
               swW = swW + push;
               if (swHits == 0u) { hN0 = sw.normal; hP0 = push; }
               else if (swHits == 1u) { hN1 = sw.normal; hP1 = push; }
@@ -410,22 +421,30 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
               effW = max(projW, 0.35 * swW);
             }
           }
-          d = d + swSum / effW;
-          // Persist pushed target so subsequent predict DAT sweeps (sw = 1, 2) continue outward
-          // instead of pulling the vertex back into the collider!
-          proposed[i] = vec4<f32>(cur + d, 0.0);
+          swPush = swSum / effW;
+          swPushLen = length(swPush);
+          swColMove = swMoveSum / swW;
+          hadSwept = true;
+          d = d + swPush;
         }
       }
 
       if (dot(d, d) > 0.0) {
         let dMax = length(d) + minGap + 1e-5;
+        var hasPlane = false;
+        // Phase 0: non-plane colliders first (defers planes to Phase 1 so no capsule/sphere/box/cylinder
+        // can push a vertex through an earlier-indexed floor or wall plane).
         for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
           let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
           let cInfo = colliders[cIdx].info;
           let cP0 = colliders[cIdx].p0;
           if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
-          let cP1 = colliders[cIdx].p1;
           let ctype = u32(cInfo.x + 0.5);
+          if (ctype == 0u) {
+            hasPlane = true;
+            continue;
+          }
+          let cP1 = colliders[cIdx].p1;
           if (ctype == 2u) {
             let thr = cInfo.w + dMax;
             let lo = min(cP0.xyz, cP1.xyz) - vec3<f32>(thr);
@@ -435,8 +454,6 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dv = cur - cP0.xyz;
             let thr = cInfo.w + dMax;
             if (dot(dv, dv) >= thr * thr) { continue; }
-          } else if (ctype == 0u) {
-            if (dot(cur, cP0.xyz) - cP1.x >= dMax) { continue; }
           } else if (ctype == 3u) {
             let dv = cur - cP0.xyz;
             let thr = length(cP1.xyz) + dMax;
@@ -450,11 +467,95 @@ fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
           let gn = eval_sdf_gap_normal(col, cur);
           let s0 = gn.w - minGap;
           let dn = dot(gn.xyz, d);
-          if (s0 > 0.0 && s0 + dn < 0.0) {
-            let allowedDn = -s0 * params.gamma;
-            d = d + (allowedDn - dn) * gn.xyz;
+          if (params.isPredict != 0u) {
+            let isStaticCol = !collider_moved(col);
+            let effGap = select(s0, select(gn.w, s0, s0 > 0.0), isStaticCol);
+            if ((effGap > 0.0 && effGap + dn < 0.0) || (isStaticCol && effGap <= 0.0 && dn < 0.0)) {
+              let allowedDn = select(0.0, -effGap * params.gamma, effGap > 0.0);
+              let blocked = allowedDn - dn;
+              d = d + blocked * gn.xyz;
+              if (swPushLen > 1e-7 && isStaticCol) {
+                let swDot = dot(swPush, gn.xyz);
+                if (swDot < -0.25 * swPushLen) {
+                  let swTan = swPush - swDot * gn.xyz;
+                  let tLen = length(swTan);
+                  if (tLen > 0.08 * swPushLen) {
+                    let addT = min(blocked, swPushLen - tLen);
+                    if (addT > 0.0) {
+                      d = d + (addT / tLen) * swTan;
+                    }
+                  } else {
+                    let mvTan = swColMove - dot(swColMove, gn.xyz) * gn.xyz;
+                    let mvLen = length(mvTan);
+                    if (mvLen > 1e-6) {
+                      let addT = min(blocked, mvLen);
+                      d = d + (addT / mvLen) * mvTan;
+                    }
+                  }
+                }
+              }
+            }
+          } else if (s0 + dn < 0.0 && dn < 0.0) {
+            let allow = max(max(s0, 0.0) * params.gamma, 1e-4);
+            if (dn < -allow) {
+              d = d + ((-allow) - dn) * gn.xyz;
+            }
           }
         }
+        // Phase 1: plane boundaries (floors/walls) enforced last
+        if (hasPlane) {
+          for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+            let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+            let cInfo = colliders[cIdx].info;
+            if (u32(cInfo.x + 0.5) != 0u) { continue; }
+            let cP0 = colliders[cIdx].p0;
+            if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+            let col = colliders[cIdx];
+            let n = cP0.xyz;
+            let gap = dot(cur, n) - col.p1.x;
+            let s0 = gap - minGap;
+            let dn = dot(n, d);
+            if (params.isPredict != 0u) {
+              let isStaticCol = !collider_moved(col);
+              let effGap = select(s0, select(gap, s0, s0 > 0.0), isStaticCol);
+              if ((effGap > 0.0 && effGap + dn < 0.0) || (isStaticCol && effGap <= 0.0 && dn < 0.0)) {
+                let allowedDn = select(0.0, -effGap * params.gamma, effGap > 0.0);
+                let blocked = allowedDn - dn;
+                d = d + blocked * n;
+                if (swPushLen > 1e-7 && isStaticCol) {
+                  let swDot = dot(swPush, n);
+                  if (swDot < -0.25 * swPushLen) {
+                    let swTan = swPush - swDot * n;
+                    let tLen = length(swTan);
+                    if (tLen > 0.08 * swPushLen) {
+                      let addT = min(blocked, swPushLen - tLen);
+                      if (addT > 0.0) {
+                        d = d + (addT / tLen) * swTan;
+                      }
+                    } else {
+                      let mvTan = swColMove - dot(swColMove, n) * n;
+                      let mvLen = length(mvTan);
+                      if (mvLen > 1e-6) {
+                        let addT = min(blocked, mvLen);
+                        d = d + (addT / mvLen) * mvTan;
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (s0 + dn < 0.0 && dn < 0.0) {
+              let allow = max(max(s0, 0.0) * params.gamma, 1e-4);
+              if (dn < -allow) {
+                d = d + ((-allow) - dn) * n;
+              }
+            }
+          }
+        }
+      }
+
+      if (hadSwept) {
+        // Persist post-clamp target so subsequent predict DAT sweeps (sw = 1, 2) never pull underground
+        proposed[i] = vec4<f32>(cur + d, 0.0);
       }
     }
   }

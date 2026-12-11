@@ -1871,4 +1871,136 @@ describe('Kinematic stability, bounded deep contact, NaN containment & substep i
 
     world.dispose();
   });
+
+  it('slides cloth laterally out from under a stepping capsule pinching against a static floor without trapping (cpu-ref)', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 180,
+      solverIterations: 5,
+      gravity: [0, -9.81, 0],
+      contact: {
+        dat: true,
+        selfContact: true,
+        analyticSurfaceContact: true,
+        refreshMode: 'dat-exact',
+        queryRadius: 0.014,
+        bodyContactRadius: 0.008,
+        bodyContactStiffness: 1200,
+      },
+    });
+
+    // Static floor at y = 0
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+
+    // Cloth hem resting on the floor (y = 0.004 m)
+    const grid = createClothGrid({
+      width: 0.24,
+      height: 0.24,
+      segmentsX: 4,
+      segmentsY: 4,
+      center: [0.06, 0.004, 0],
+      orientation: 'xz',
+    });
+    const cloth = world.addCloth({
+      positions: grid.positions,
+      triangles: grid.triangles,
+      material: ClothPresets.silk,
+    });
+
+    // Foot/toe capsule (r = 0.025 m) stepping straight down from above onto the cloth edge on the floor
+    // (normal at cloth edge (-0.060, 0.004) points ~(-0.24, -0.97, 0), pushing down into the static floor!)
+    const r = 0.025;
+    let cx = -0.054;
+    let cy = 0.033;
+    const cap = world.addCollider({
+      type: 'capsule',
+      a: [cx, cy, -0.06],
+      b: [cx, cy, 0.06],
+      radius: r,
+    });
+
+    // Descend down to touch the floor (cy = r + 0.0005 -> bottom = +0.5 mm) while nudging slightly -X
+    for (let s = 0; s < 4; s++) {
+      cx -= 0.002;
+      cy = Math.max(r + 0.0005, cy - 0.006);
+      cap.setTransform([cx, cy, 0]);
+      world.step(1);
+    }
+
+    const pos = await cloth.readPositions();
+    let minY = Infinity;
+    let minCapGap = Infinity;
+    for (let i = 0; i < pos.length / 3; i++) {
+      const vx = pos[i * 3], vy = pos[i * 3 + 1], vz = pos[i * 3 + 2];
+      if (vy < minY) minY = vy;
+      const cz = Math.max(-0.06, Math.min(0.06, vz));
+      const gap = Math.hypot(vx - cx, vy - cy, vz - cz) - r;
+      if (gap < minCapGap) minCapGap = gap;
+    }
+
+    expect(minY).toBeGreaterThan(-0.002);
+    expect(minCapGap).toBeGreaterThan(-0.004);
+    world.dispose();
+  });
+
+  it('prevents a diagonally sweeping small capsule from skewering a coarse triangle interior when barycentric contact shifts across the face (cpu-ref)', async () => {
+    // Coarse vertical cloth sheet (10 cm triangles) hit by a short small-radius capsule (r = 0.025 m, len = 0.04 m)
+    // sweeping diagonally (+4.5 cm tangentially along X while moving +3.0 cm through Z in 1 substep):
+    // at t_prev the closest point sBary_prev is near x = -0.025 (left edge), which is OUTSIDE the shifted capsule
+    // at t_next (x = +0.020), while the new closest point bary_next on the same triangle is deep inside the capsule!
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      fixedDt: 1 / 180,
+      solverIterations: 1,
+      gravity: [0, 0, 0],
+      contact: {
+        dat: true,
+        selfContact: false,
+        analyticSurfaceContact: true,
+        refreshMode: 'dat-exact',
+        bodyContactRadius: 0.004,
+        bodyContactStiffness: 0, // Pure DAT test (zero penalty force) so DAT alone must prevent skewering!
+      },
+    });
+
+    const grid = createClothGrid({
+      width: 0.20,
+      height: 0.20,
+      segmentsX: 1,
+      segmentsY: 1,
+      center: [0, 0.5, 0],
+      orientation: 'xy',
+    });
+    const cloth = world.addCloth({
+      positions: grid.positions,
+      triangles: grid.triangles,
+      material: ClothPresets.silk,
+    });
+
+    const r = 0.025;
+    const cap = world.addCollider({
+      type: 'capsule',
+      a: [-0.045, 0.48, -0.032],
+      b: [-0.045, 0.52, -0.032],
+      radius: r,
+    });
+
+    // Single diagonal sweep: +0.085 m along X (tangent to triangle) and +0.028 m along Z (past z = 0 surface into -0.004 m)
+    // Old sBary_prev at x=-0.045 is 0.085 m away from new capsule at x=+0.040 -> outside!
+    // New bary_next at x=+0.040 is at z=0 while capsule surface reaches z=+0.021 -> 21 mm penetration if missed!
+    cap.setTransform([0.040, 0.50, -0.004]);
+    world.step(1);
+
+    const pos = await cloth.readPositions();
+    // Measure minimum Z of the triangle interior at the capsule's X=+0.040, Y=0.50 center
+    // Every triangle overlapping (0.040, 0.50) must have been pushed forward to z >= -0.004 + r - 0.003 = +0.018 m!
+    let maxZ = -Infinity;
+    for (let i = 0; i < pos.length / 3; i++) {
+      if (pos[i * 3 + 2] > maxZ) maxZ = pos[i * 3 + 2];
+    }
+    // Check signed gap of triangle plane around (0.040, 0.50) to capsule center (0.040, 0.50, -0.004):
+    // Since vertices on right half must move to z >= +0.021, maxZ must be > 0.015 (before fix: ~0.000!)
+    expect(maxZ).toBeGreaterThan(0.015);
+    world.dispose();
+  });
 });

@@ -566,15 +566,21 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
           let deltaDn = targetS - sNext;
           // Proportional distribution so tilted triangles clear 100% of deltaDn at ePt without
           // pushing vertices that are already outside the supporting half-space.
-          let r0 = select(0.0, max(0.0, targetS - (dot(pN, end0 - sPt) - minGap)), free0 && sBary.x > 0.0);
-          let r1 = select(0.0, max(0.0, targetS - (dot(pN, end1 - sPt) - minGap)), free1 && sBary.y > 0.0);
-          let r2 = select(0.0, max(0.0, targetS - (dot(pN, end2 - sPt) - minGap)), free2 && sBary.z > 0.0);
+          // Smooth collar fade for near-zero barycentric weights (bary < 0.02) so FP32/FP64 epsilon
+          // weights on far vertices never receive 100% of deltaDn after weighted averaging, while
+          // keeping 100% exact clearance across edges, faces, and tilted triangles.
+          let m0 = clamp(sBary.x * 50.0, 0.0, 1.0);
+          let m1 = clamp(sBary.y * 50.0, 0.0, 1.0);
+          let m2 = clamp(sBary.z * 50.0, 0.0, 1.0);
+          let r0 = select(0.0, m0 * max(0.0, targetS - (dot(pN, end0 - sPt) - minGap)), free0 && sBary.x > 0.0);
+          let r1 = select(0.0, m1 * max(0.0, targetS - (dot(pN, end1 - sPt) - minGap)), free1 && sBary.y > 0.0);
+          let r2 = select(0.0, m2 * max(0.0, targetS - (dot(pN, end2 - sPt) - minGap)), free2 && sBary.z > 0.0);
           let rBary = sBary.x * r0 + sBary.y * r1 + sBary.z * r2;
           if (rBary > 1e-9) {
             let sc = min(deltaDn / rBary, 1.0);
-            if (r0 > 0.0) { let dv = r0 * sc; accum_vert_corr(t0, sBary.x * dv, dv * pN); }
-            if (r1 > 0.0) { let dv = r1 * sc; accum_vert_corr(t1, sBary.y * dv, dv * pN); }
-            if (r2 > 0.0) { let dv = r2 * sc; accum_vert_corr(t2, sBary.z * dv, dv * pN); }
+            if (r0 > 0.0) { let dv = r0 * sc; if (dv > 1e-9) { accum_vert_corr(t0, sBary.x * dv, dv * pN); } }
+            if (r1 > 0.0) { let dv = r1 * sc; if (dv > 1e-9) { accum_vert_corr(t1, sBary.y * dv, dv * pN); } }
+            if (r2 > 0.0) { let dv = r2 * sc; if (dv > 1e-9) { accum_vert_corr(t2, sBary.z * dv, dv * pN); } }
           }
         }
         continue;
@@ -651,27 +657,111 @@ fn dat_analytic_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
 
+    if (isPredict && moved && (ctype == 2u || ctype == 1u) && gap < minGap) {
+      // Secondary swept-CCD fallback at the post-move closest point `bary`: catches diagonal/tangential
+      // sweeps across coarse triangles where the old closest point `sBary_prev` missed the shifted
+      // collider at T_next while the new closest point `bary` penetrated it.
+      let curPt = bary.x * p0 + bary.y * p1 + bary.z * p2;
+      let endPt = bary.x * end0 + bary.y * end1 + bary.z * end2;
+      var prevC = col.prevP0.xyz;
+      var curC = col.p0.xyz;
+      var tC = 0.0;
+      if (ctype == 2u) {
+        let pAb = col.prevP1.xyz - col.prevP0.xyz;
+        let pAbSq = dot(pAb, pAb);
+        let tP = select(0.0, clamp(dot(curPt - col.prevP0.xyz, pAb) / pAbSq, 0.0, 1.0), pAbSq > 1e-12);
+        prevC = col.prevP0.xyz + tP * pAb;
+        let cAb = col.p1.xyz - col.p0.xyz;
+        let cAbSq = dot(cAb, cAb);
+        tC = select(0.0, clamp(dot(endPt - col.p0.xyz, cAb) / cAbSq, 0.0, 1.0), cAbSq > 1e-12);
+        curC = col.p0.xyz + tC * cAb;
+      }
+      let rVec = curPt - prevC;
+      let dPrev = length(rVec);
+      let gapPrev2 = dPrev - col.info.w;
+      if (gapPrev2 > -0.5 * col.info.w) {
+        let dRel = (endPt - curPt) - (curC - prevC);
+        var pN = normal;
+        if (gapPrev2 > minGap) {
+          let thr = col.info.w + minGap;
+          let qa = dot(dRel, dRel);
+          let qb = dot(rVec, dRel);
+          let qc = dot(rVec, rVec) - thr * thr;
+          var tauHit = 0.0;
+          if (qa > 1e-12 && qc > 0.0) {
+            let disc = max(qb * qb - qa * qc, 0.0);
+            tauHit = clamp((-qb - sqrt(disc)) / qa, 0.0, 1.0);
+          }
+          let hitVec = rVec + tauHit * dRel;
+          let hLen = length(hitVec);
+          if (hLen > 1e-6) { pN = hitVec / hLen; }
+        } else if (dPrev > 1e-6) {
+          pN = rVec / dPrev;
+        }
+        if (ctype == 2u) {
+          let cAb = col.p1.xyz - col.p0.xyz;
+          let cAbSq = dot(cAb, cAb);
+          if (cAbSq > 1e-12 && tC > 1e-4 && tC < 0.9999) {
+            let curAxis = cAb / sqrt(cAbSq);
+            let nPerp = pN - dot(pN, curAxis) * curAxis;
+            let nPerpLen = length(nPerp);
+            if (nPerpLen > 1e-3) { pN = nPerp / nPerpLen; }
+          }
+        }
+        let sPt = curC + pN * col.info.w;
+        let sNext = dot(pN, endPt - sPt) - minGap;
+        let targetS = minGap;
+        let hitCond = select((sNext < gapPrev2 - 1e-4), (sNext < targetS), (gapPrev2 > minGap));
+        if (hitCond && sNext < targetS) {
+          let deltaDn = targetS - sNext;
+          let m0 = clamp(bary.x * 50.0, 0.0, 1.0);
+          let m1 = clamp(bary.y * 50.0, 0.0, 1.0);
+          let m2 = clamp(bary.z * 50.0, 0.0, 1.0);
+          let r0 = select(0.0, m0 * max(0.0, targetS - (dot(pN, end0 - sPt) - minGap)), free0 && bary.x > 0.0);
+          let r1 = select(0.0, m1 * max(0.0, targetS - (dot(pN, end1 - sPt) - minGap)), free1 && bary.y > 0.0);
+          let r2 = select(0.0, m2 * max(0.0, targetS - (dot(pN, end2 - sPt) - minGap)), free2 && bary.z > 0.0);
+          let rBary = bary.x * r0 + bary.y * r1 + bary.z * r2;
+          if (rBary > 1e-9) {
+            let sc = min(deltaDn / rBary, 1.0);
+            if (r0 > 0.0) { let dv = r0 * sc; if (dv > 1e-9) { accum_vert_corr(t0, bary.x * dv, dv * pN); } }
+            if (r1 > 0.0) { let dv = r1 * sc; if (dv > 1e-9) { accum_vert_corr(t1, bary.y * dv, dv * pN); } }
+            if (r2 > 0.0) { let dv = r2 * sc; if (dv > 1e-9) { accum_vert_corr(t2, bary.z * dv, dv * pN); } }
+          }
+        }
+        continue;
+      }
+    }
+
     let s0 = gap - minGap;
     let dp = bary.x * d0 + bary.y * d1 + bary.z * d2;
     let dn = dot(normal, dp);
     var deltaDn = 0.0;
     var allowedDn = 0.0;
-    if (s0 > 0.0 && s0 + dn < 0.0) {
-      allowedDn = -s0 * params.gamma;
-      deltaDn = allowedDn - dn;
+    if (isPredict) {
+      if (s0 > 0.0 && s0 + dn < 0.0) {
+        allowedDn = -s0 * params.gamma;
+        deltaDn = allowedDn - dn;
+      }
+    } else if (s0 + dn < 0.0 && dn < 0.0) {
+      let allow = max(max(s0, 0.0) * params.gamma, 1e-4);
+      if (dn < -allow) {
+        allowedDn = -allow;
+        deltaDn = allowedDn - dn;
+      }
     }
     if (deltaDn > 0.0) {
-      if (free0 && bary.x > 0.0) {
-        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d0)));
-        if (dv > 0.0) { accum_vert_corr(t0, bary.x * dv, dv * normal); }
-      }
-      if (free1 && bary.y > 0.0) {
-        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d1)));
-        if (dv > 0.0) { accum_vert_corr(t1, bary.y * dv, dv * normal); }
-      }
-      if (free2 && bary.z > 0.0) {
-        let dv = min(deltaDn, max(0.0, allowedDn - dot(normal, d2)));
-        if (dv > 0.0) { accum_vert_corr(t2, bary.z * dv, dv * normal); }
+      let m0 = clamp(bary.x * 50.0, 0.0, 1.0);
+      let m1 = clamp(bary.y * 50.0, 0.0, 1.0);
+      let m2 = clamp(bary.z * 50.0, 0.0, 1.0);
+      let r0 = select(0.0, m0 * max(0.0, allowedDn - dot(normal, d0)), free0 && bary.x > 0.0);
+      let r1 = select(0.0, m1 * max(0.0, allowedDn - dot(normal, d1)), free1 && bary.y > 0.0);
+      let r2 = select(0.0, m2 * max(0.0, allowedDn - dot(normal, d2)), free2 && bary.z > 0.0);
+      let rBary = bary.x * r0 + bary.y * r1 + bary.z * r2;
+      if (rBary > 1e-9) {
+        let sc = min(deltaDn / rBary, 1.0);
+        if (r0 > 0.0) { let dv = r0 * sc; if (dv > 1e-9) { accum_vert_corr(t0, bary.x * dv, dv * normal); } }
+        if (r1 > 0.0) { let dv = r1 * sc; if (dv > 1e-9) { accum_vert_corr(t1, bary.y * dv, dv * normal); } }
+        if (r2 > 0.0) { let dv = r2 * sc; if (dv > 1e-9) { accum_vert_corr(t2, bary.z * dv, dv * normal); } }
       }
     }
   }
@@ -689,10 +779,59 @@ fn dat_analytic_surface_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cx = bitcast<f32>(atomicLoad(&surfCorrU32[base + 0u]));
     let cy = bitcast<f32>(atomicLoad(&surfCorrU32[base + 1u]));
     let cz = bitcast<f32>(atomicLoad(&surfCorrU32[base + 2u]));
-    let nextD = dispBuf[i].xyz + vec3<f32>(cx, cy, cz) / wSum;
+    let corr = vec3<f32>(cx, cy, cz) / wSum;
+    let cpLen = length(corr);
+    var nextD = dispBuf[i].xyz + corr;
+    let curVec = candPin[i];
+    let cur = curVec.xyz;
+    let flags = bitcast<u32>(curVec.w);
+    // Re-enforce static plane colliders so downward triangle-surface pushes never drive vertices underground
+    if (params.numColliders > 0u) {
+      let bIdx = (flags >> 16u) & 0x0fffu;
+      let cullBase = bIdx * CULL_STRIDE;
+      let cullCount = bodyCull[cullBase];
+      if (cullCount != 0u) {
+        let minGap = 1e-5;
+        let isOverflow = cullCount == CULL_OVERFLOW;
+        let bFilter = select(0xffffffffu, bodyCull[cullBase + 1u], isOverflow);
+        let loopCount = select(cullCount, params.numColliders, isOverflow);
+        for (var kIdx = 0u; kIdx < loopCount; kIdx = kIdx + 1u) {
+          let cIdx = select(bodyCull[cullBase + 2u + kIdx], kIdx, isOverflow);
+          let cInfo = colliders[cIdx].info;
+          if (u32(cInfo.x + 0.5) != 0u) { continue; }
+          let cP0 = colliders[cIdx].p0;
+          if (isOverflow && (cInfo.y < 0.5 || !filters_match(bFilter, bitcast<u32>(cP0.w)))) { continue; }
+          let col = colliders[cIdx];
+          if (collider_moved(col)) { continue; }
+          let n = cP0.xyz;
+          let gap = dot(cur, n) - col.p1.x;
+          let s0 = gap - minGap;
+          let effGap = select(gap, s0, s0 > 0.0);
+          let dn = dot(n, nextD);
+          if ((effGap > 0.0 && effGap + dn < 0.0) || (effGap <= 0.0 && dn < 0.0)) {
+            let allowedDn = select(0.0, -effGap * params.gamma, effGap > 0.0);
+            let blocked = allowedDn - dn;
+            nextD = nextD + blocked * n;
+            if (params.isPredict != 0u && cpLen > 1e-7) {
+              let cpDot = dot(corr, n);
+              if (cpDot < -0.25 * cpLen) {
+                let cpTan = corr - cpDot * n;
+                let tLen = length(cpTan);
+                if (tLen > 0.08 * cpLen) {
+                  let addT = min(blocked, cpLen - tLen);
+                  if (addT > 0.0) {
+                    nextD = nextD + (addT / tLen) * cpTan;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     dispBuf[i] = vec4<f32>(nextD, 0.0);
     if (params.isPredict != 0u) {
-      proposed[i] = vec4<f32>(candPin[i].xyz + nextD, 0.0);
+      proposed[i] = vec4<f32>(cur + nextD, 0.0);
     }
   }
   atomicStore(&surfCorrU32[base + 0u], 0u);

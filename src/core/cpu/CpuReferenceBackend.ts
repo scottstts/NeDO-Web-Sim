@@ -885,6 +885,7 @@ export function stepCpuReference(
 
     if (isPredict) {
       let swX = 0, swY = 0, swZ = 0, swW = 0, swHits = 0;
+      let swMvX = 0, swMvY = 0, swMvZ = 0;
       for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
         const col = state.colliders[cIdx];
         if (!col.enabled || !colliderFilterMatches(vid, col)) continue;
@@ -900,11 +901,25 @@ export function stepCpuReference(
             swX += push * push * sw.nx;
             swY += push * push * sw.ny;
             swZ += push * push * sw.nz;
+            const cmx = col.type === 'capsule'
+              ? 0.5 * ((col.p0[0] + col.p1[0]) - (col.prevP0[0] + col.prevP1[0]))
+              : col.p0[0] - col.prevP0[0];
+            const cmy = col.type === 'capsule'
+              ? 0.5 * ((col.p0[1] + col.p1[1]) - (col.prevP0[1] + col.prevP1[1]))
+              : col.p0[1] - col.prevP0[1];
+            const cmz = col.type === 'capsule'
+              ? 0.5 * ((col.p0[2] + col.p1[2]) - (col.prevP0[2] + col.prevP1[2]))
+              : col.p0[2] - col.prevP0[2];
+            swMvX += push * cmx;
+            swMvY += push * cmy;
+            swMvZ += push * cmz;
             swW += push;
             swHits++;
           }
         }
       }
+      let swPushX = 0, swPushY = 0, swPushZ = 0, swPushLen = 0;
+      let swColMvX = 0, swColMvY = 0, swColMvZ = 0;
       if (swW > 0) {
         let effW = swW;
         if (swHits >= 2) {
@@ -933,29 +948,107 @@ export function stepCpuReference(
           }
         }
         const invW = 1.0 / effW;
-        dx += swX * invW;
-        dy += swY * invW;
-        dz += swZ * invW;
-        // Mirror datInit.wgsl: persist swept-pushed target for subsequent predict DAT sweeps (sw = 1, 2)
+        swPushX = swX * invW;
+        swPushY = swY * invW;
+        swPushZ = swZ * invW;
+        swPushLen = Math.hypot(swPushX, swPushY, swPushZ);
+        swColMvX = swMvX / swW;
+        swColMvY = swMvY / swW;
+        swColMvZ = swMvZ / swW;
+        dx += swPushX;
+        dy += swPushY;
+        dz += swPushZ;
+      }
+
+      if (dx * dx + dy * dy + dz * dz > 0) {
+        // Two-phase static clamp: non-plane colliders first, then plane boundaries (floors/walls)
+        // last so no capsule/sphere/box/cylinder can ever push a vertex through an earlier-indexed floor plane!
+        for (let phase = 0; phase < 2; phase++) {
+          for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+            const col = state.colliders[cIdx];
+            if (!col.enabled) continue;
+            if ((col.type === 'plane') !== (phase === 1)) continue;
+            if (!colliderFilterMatches(vid, col)) continue;
+            const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
+            const s0 = sdf.gap - minGap;
+            const isStaticCol = !colliderMovedCpu(col);
+            const effGap = isStaticCol ? (s0 > 0 ? s0 : sdf.gap) : s0;
+            const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
+            if ((effGap > 0 && effGap + dn < 0) || (isStaticCol && effGap <= 0 && dn < 0)) {
+              const allowedDn = effGap > 0 ? -effGap * datGamma : 0;
+              const blocked = allowedDn - dn;
+              dx += blocked * sdf.nx;
+              dy += blocked * sdf.ny;
+              dz += blocked * sdf.nz;
+              // Tangent-preserving floor/wall pinch slide: if a moving collider pushes into a static
+              // collider (e.g. foot stepping onto cloth on floor), glide laterally along the static surface
+              // instead of trapping the vertex inside the moving collider.
+              if (swPushLen > 1e-7 && isStaticCol) {
+                const swDot = swPushX * sdf.nx + swPushY * sdf.ny + swPushZ * sdf.nz;
+                if (swDot < -0.25 * swPushLen) {
+                  const tx = swPushX - swDot * sdf.nx;
+                  const ty = swPushY - swDot * sdf.ny;
+                  const tz = swPushZ - swDot * sdf.nz;
+                  const tLen = Math.hypot(tx, ty, tz);
+                  if (tLen > 0.08 * swPushLen) {
+                    const addT = Math.min(blocked, swPushLen - tLen);
+                    if (addT > 0) {
+                      const invT = addT / tLen;
+                      dx += tx * invT;
+                      dy += ty * invT;
+                      dz += tz * invT;
+                    }
+                  } else {
+                    const mvDot = swColMvX * sdf.nx + swColMvY * sdf.ny + swColMvZ * sdf.nz;
+                    const mtx = swColMvX - mvDot * sdf.nx;
+                    const mty = swColMvY - mvDot * sdf.ny;
+                    const mtz = swColMvZ - mvDot * sdf.nz;
+                    const mvLen = Math.hypot(mtx, mty, mtz);
+                    if (mvLen > 1e-6) {
+                      const invM = Math.min(blocked, mvLen) / mvLen;
+                      dx += mtx * invM;
+                      dy += mty * invM;
+                      dz += mtz * invM;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (swW > 0) {
+        // Persist post-clamp target so subsequent predict DAT sweeps (sw = 1, 2) never pull underground
         target[o] = cx + dx;
         target[o + 1] = cy + dy;
         target[o + 2] = cz + dz;
       }
+      disp[o] = dx;
+      disp[o + 1] = dy;
+      disp[o + 2] = dz;
+      return;
     }
 
     if (dx * dx + dy * dy + dz * dz > 0) {
-      for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
-        const col = state.colliders[cIdx];
-        if (!col.enabled) continue;
-        if (!colliderFilterMatches(vid, col)) continue;
-        const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
-        const s0 = sdf.gap - minGap;
-        const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
-        if (s0 > 0 && s0 + dn < 0) {
-          const push = (-s0 * datGamma) - dn;
-          dx += push * sdf.nx;
-          dy += push * sdf.ny;
-          dz += push * sdf.nz;
+      for (let phase = 0; phase < 2; phase++) {
+        for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+          const col = state.colliders[cIdx];
+          if (!col.enabled) continue;
+          if ((col.type === 'plane') !== (phase === 1)) continue;
+          if (!colliderFilterMatches(vid, col)) continue;
+          const sdf = evalAnalyticColliderSDF(col, cx, cy, cz);
+          const s0 = sdf.gap - minGap;
+          const dn = sdf.nx * dx + sdf.ny * dy + sdf.nz * dz;
+          if (s0 + dn < 0 && dn < 0) {
+            const allow = Math.max(Math.max(s0, 0) * datGamma, 1e-4);
+            if (dn < -allow) {
+              const push = (-allow) - dn;
+              dx += push * sdf.nx;
+              dy += push * sdf.ny;
+              dz += push * sdf.nz;
+            }
+          }
         }
       }
     }
@@ -1138,23 +1231,35 @@ export function stepCpuReference(
                 const sNext = pnx * (ex - sx) + pny * (ey - sy) + pnz * (ez - sz) - minGap;
                 if (sNext < targetS) {
                   const deltaDn = targetS - sNext;
-                  const r0 = free0 && bu > 0 ? Math.max(0, targetS - (pnx * (end0x - sx) + pny * (end0y - sy) + pnz * (end0z - sz) - minGap)) : 0;
-                  const r1 = free1 && bv > 0 ? Math.max(0, targetS - (pnx * (end1x - sx) + pny * (end1y - sy) + pnz * (end1z - sz) - minGap)) : 0;
-                  const r2 = free2 && bw > 0 ? Math.max(0, targetS - (pnx * (end2x - sx) + pny * (end2y - sy) + pnz * (end2z - sz) - minGap)) : 0;
+                  const m0 = Math.min(1, Math.max(0, bu * 50));
+                  const m1 = Math.min(1, Math.max(0, bv * 50));
+                  const m2 = Math.min(1, Math.max(0, bw * 50));
+                  const r0 = free0 && bu > 0 ? m0 * Math.max(0, targetS - (pnx * (end0x - sx) + pny * (end0y - sy) + pnz * (end0z - sz) - minGap)) : 0;
+                  const r1 = free1 && bv > 0 ? m1 * Math.max(0, targetS - (pnx * (end1x - sx) + pny * (end1y - sy) + pnz * (end1z - sz) - minGap)) : 0;
+                  const r2 = free2 && bw > 0 ? m2 * Math.max(0, targetS - (pnx * (end2x - sx) + pny * (end2y - sy) + pnz * (end2z - sz) - minGap)) : 0;
                   const rBary = bu * r0 + bv * r1 + bw * r2;
                   if (rBary > 1e-9) {
                     const sc = Math.min(deltaDn / rBary, 1.0);
                     if (r0 > 0) {
-                      const dv = r0 * sc; const w = bu * dv; const b = t0 * 4;
-                      corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      const dv = r0 * sc;
+                      if (dv > 1e-9) {
+                        const w = bu * dv; const b = t0 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
                     }
                     if (r1 > 0) {
-                      const dv = r1 * sc; const w = bv * dv; const b = t1 * 4;
-                      corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      const dv = r1 * sc;
+                      if (dv > 1e-9) {
+                        const w = bv * dv; const b = t1 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
                     }
                     if (r2 > 0) {
-                      const dv = r2 * sc; const w = bw * dv; const b = t2 * 4;
-                      corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      const dv = r2 * sc;
+                      if (dv > 1e-9) {
+                        const w = bw * dv; const b = t2 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
                     }
                   }
                 }
@@ -1216,6 +1321,116 @@ export function stepCpuReference(
                 }
               }
             }
+            if (isPredict && moved && (col.type === 'capsule' || col.type === 'sphere') && gap < minGap) {
+              // Secondary swept-CCD fallback at the post-move closest point (bu, bv, bw)
+              const curPtX = bu * p0x + bv * p1x + bw * p2x;
+              const curPtY = bu * p0y + bv * p1y + bw * p2y;
+              const curPtZ = bu * p0z + bv * p1z + bw * p2z;
+              const end0x = p0x + d0x, end0y = p0y + d0y, end0z = p0z + d0z;
+              const end1x = p1x + d1x, end1y = p1y + d1y, end1z = p1z + d1z;
+              const end2x = p2x + d2x, end2y = p2y + d2y, end2z = p2z + d2z;
+              const endPtX = bu * end0x + bv * end1x + bw * end2x;
+              const endPtY = bu * end0y + bv * end1y + bw * end2y;
+              const endPtZ = bu * end0z + bv * end1z + bw * end2z;
+              let prevCx = col.prevP0[0], prevCy = col.prevP0[1], prevCz = col.prevP0[2];
+              let curCx = col.p0[0], curCy = col.p0[1], curCz = col.p0[2];
+              let tC = 0;
+              if (col.type === 'capsule') {
+                const pAbx = col.prevP1[0] - col.prevP0[0], pAby = col.prevP1[1] - col.prevP0[1], pAbz = col.prevP1[2] - col.prevP0[2];
+                const pAbSq = pAbx * pAbx + pAby * pAby + pAbz * pAbz;
+                const tP = pAbSq > 1e-12
+                  ? Math.max(0, Math.min(1, ((curPtX - col.prevP0[0]) * pAbx + (curPtY - col.prevP0[1]) * pAby + (curPtZ - col.prevP0[2]) * pAbz) / pAbSq))
+                  : 0;
+                prevCx = col.prevP0[0] + tP * pAbx;
+                prevCy = col.prevP0[1] + tP * pAby;
+                prevCz = col.prevP0[2] + tP * pAbz;
+                const cAbx = col.p1[0] - col.p0[0], cAby = col.p1[1] - col.p0[1], cAbz = col.p1[2] - col.p0[2];
+                const cAbSq = cAbx * cAbx + cAby * cAby + cAbz * cAbz;
+                tC = cAbSq > 1e-12
+                  ? Math.max(0, Math.min(1, ((endPtX - col.p0[0]) * cAbx + (endPtY - col.p0[1]) * cAby + (endPtZ - col.p0[2]) * cAbz) / cAbSq))
+                  : 0;
+                curCx = col.p0[0] + tC * cAbx;
+                curCy = col.p0[1] + tC * cAby;
+                curCz = col.p0[2] + tC * cAbz;
+              }
+              const rx = curPtX - prevCx, ry = curPtY - prevCy, rz = curPtZ - prevCz;
+              const dPrev = Math.hypot(rx, ry, rz);
+              const gapPrev2 = dPrev - col.radius;
+              if (gapPrev2 > -0.5 * col.radius) {
+                const dRelX = (endPtX - curPtX) - (curCx - prevCx);
+                const dRelY = (endPtY - curPtY) - (curCy - prevCy);
+                const dRelZ = (endPtZ - curPtZ) - (curCz - prevCz);
+                let pnx = nx, pny = ny, pnz = nz;
+                if (gapPrev2 > minGap) {
+                  const thr = col.radius + minGap;
+                  const qa = dRelX * dRelX + dRelY * dRelY + dRelZ * dRelZ;
+                  const qb = rx * dRelX + ry * dRelY + rz * dRelZ;
+                  const qc = rx * rx + ry * ry + rz * rz - thr * thr;
+                  let tauHit = 0;
+                  if (qa > 1e-12 && qc > 0) {
+                    const disc = Math.max(qb * qb - qa * qc, 0);
+                    tauHit = Math.max(0, Math.min(1, (-qb - Math.sqrt(disc)) / qa));
+                  }
+                  const hx = rx + tauHit * dRelX, hy = ry + tauHit * dRelY, hz = rz + tauHit * dRelZ;
+                  const hLen = Math.hypot(hx, hy, hz);
+                  if (hLen > 1e-6) { pnx = hx / hLen; pny = hy / hLen; pnz = hz / hLen; }
+                } else if (dPrev > 1e-6) {
+                  pnx = rx / dPrev; pny = ry / dPrev; pnz = rz / dPrev;
+                }
+                if (col.type === 'capsule') {
+                  const cAbx = col.p1[0] - col.p0[0], cAby = col.p1[1] - col.p0[1], cAbz = col.p1[2] - col.p0[2];
+                  const cAbSq = cAbx * cAbx + cAby * cAby + cAbz * cAbz;
+                  if (cAbSq > 1e-12 && tC > 1e-4 && tC < 0.9999) {
+                    const invC = 1 / Math.sqrt(cAbSq);
+                    const ax = cAbx * invC, ay = cAby * invC, az = cAbz * invC;
+                    const proj = pnx * ax + pny * ay + pnz * az;
+                    const npx = pnx - proj * ax, npy = pny - proj * ay, npz = pnz - proj * az;
+                    const npLen = Math.hypot(npx, npy, npz);
+                    if (npLen > 1e-3) { pnx = npx / npLen; pny = npy / npLen; pnz = npz / npLen; }
+                  }
+                }
+                const sx = curCx + pnx * col.radius, sy = curCy + pny * col.radius, sz = curCz + pnz * col.radius;
+                const sNext = pnx * (endPtX - sx) + pny * (endPtY - sy) + pnz * (endPtZ - sz) - minGap;
+                const targetS = minGap;
+                const hitCond = gapPrev2 > minGap ? sNext < targetS : sNext < gapPrev2 - 1e-4;
+                if (hitCond && sNext < targetS) {
+                  const deltaDn = targetS - sNext;
+                  const m0 = Math.min(1, Math.max(0, bu * 50));
+                  const m1 = Math.min(1, Math.max(0, bv * 50));
+                  const m2 = Math.min(1, Math.max(0, bw * 50));
+                  const r0 = free0 && bu > 0 ? m0 * Math.max(0, targetS - (pnx * (end0x - sx) + pny * (end0y - sy) + pnz * (end0z - sz) - minGap)) : 0;
+                  const r1 = free1 && bv > 0 ? m1 * Math.max(0, targetS - (pnx * (end1x - sx) + pny * (end1y - sy) + pnz * (end1z - sz) - minGap)) : 0;
+                  const r2 = free2 && bw > 0 ? m2 * Math.max(0, targetS - (pnx * (end2x - sx) + pny * (end2y - sy) + pnz * (end2z - sz) - minGap)) : 0;
+                  const rBary = bu * r0 + bv * r1 + bw * r2;
+                  if (rBary > 1e-9) {
+                    const sc = Math.min(deltaDn / rBary, 1.0);
+                    if (r0 > 0) {
+                      const dv = r0 * sc;
+                      if (dv > 1e-9) {
+                        const w = bu * dv; const b = t0 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
+                    }
+                    if (r1 > 0) {
+                      const dv = r1 * sc;
+                      if (dv > 1e-9) {
+                        const w = bv * dv; const b = t1 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
+                    }
+                    if (r2 > 0) {
+                      const dv = r2 * sc;
+                      if (dv > 1e-9) {
+                        const w = bw * dv; const b = t2 * 4;
+                        corrBuf[b] += w * dv * pnx; corrBuf[b + 1] += w * dv * pny; corrBuf[b + 2] += w * dv * pnz; corrBuf[b + 3] += w;
+                      }
+                    }
+                  }
+                }
+                continue;
+              }
+            }
+
             const s0 = gap - minGap;
             const dpx = bu * d0x + bv * d1x + bw * d2x;
             const dpy = bu * d0y + bv * d1y + bw * d2y;
@@ -1223,30 +1438,48 @@ export function stepCpuReference(
             const dn = nx * dpx + ny * dpy + nz * dpz;
             let allowedDn = 0;
             let deltaDn = 0;
-            if (s0 > 0 && s0 + dn < 0) {
-              allowedDn = -s0 * datGamma;
-              deltaDn = allowedDn - dn;
+            if (isPredict) {
+              if (s0 > 0 && s0 + dn < 0) {
+                allowedDn = -s0 * datGamma;
+                deltaDn = allowedDn - dn;
+              }
+            } else if (s0 + dn < 0 && dn < 0) {
+              const allow = Math.max(Math.max(s0, 0) * datGamma, 1e-4);
+              if (dn < -allow) {
+                allowedDn = -allow;
+                deltaDn = allowedDn - dn;
+              }
             }
             if (deltaDn > 0) {
-              if (free0 && bu > 0) {
-                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d0x + ny * d0y + nz * d0z)));
-                if (dv > 0) {
-                  const w = bu * dv; const b = t0 * 4;
-                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+              const m0 = Math.min(1, Math.max(0, bu * 50));
+              const m1 = Math.min(1, Math.max(0, bv * 50));
+              const m2 = Math.min(1, Math.max(0, bw * 50));
+              const r0 = free0 && bu > 0 ? m0 * Math.max(0, allowedDn - (nx * d0x + ny * d0y + nz * d0z)) : 0;
+              const r1 = free1 && bv > 0 ? m1 * Math.max(0, allowedDn - (nx * d1x + ny * d1y + nz * d1z)) : 0;
+              const r2 = free2 && bw > 0 ? m2 * Math.max(0, allowedDn - (nx * d2x + ny * d2y + nz * d2z)) : 0;
+              const rBary = bu * r0 + bv * r1 + bw * r2;
+              if (rBary > 1e-9) {
+                const sc = Math.min(deltaDn / rBary, 1.0);
+                if (r0 > 0) {
+                  const dv = r0 * sc;
+                  if (dv > 1e-9) {
+                    const w = bu * dv; const b = t0 * 4;
+                    corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                  }
                 }
-              }
-              if (free1 && bv > 0) {
-                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d1x + ny * d1y + nz * d1z)));
-                if (dv > 0) {
-                  const w = bv * dv; const b = t1 * 4;
-                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                if (r1 > 0) {
+                  const dv = r1 * sc;
+                  if (dv > 1e-9) {
+                    const w = bv * dv; const b = t1 * 4;
+                    corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                  }
                 }
-              }
-              if (free2 && bw > 0) {
-                const dv = Math.min(deltaDn, Math.max(0, allowedDn - (nx * d2x + ny * d2y + nz * d2z)));
-                if (dv > 0) {
-                  const w = bw * dv; const b = t2 * 4;
-                  corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                if (r2 > 0) {
+                  const dv = r2 * sc;
+                  if (dv > 1e-9) {
+                    const w = bw * dv; const b = t2 * 4;
+                    corrBuf[b] += w * dv * nx; corrBuf[b + 1] += w * dv * ny; corrBuf[b + 2] += w * dv * nz; corrBuf[b + 3] += w;
+                  }
                 }
               }
             }
@@ -1256,13 +1489,57 @@ export function stepCpuReference(
           const wSum = corrBuf[i * 4 + 3];
           if (wSum > 0) {
             const invW = 1 / wSum;
-            disp[i * 3] += corrBuf[i * 4] * invW;
-            disp[i * 3 + 1] += corrBuf[i * 4 + 1] * invW;
-            disp[i * 3 + 2] += corrBuf[i * 4 + 2] * invW;
+            const cpx = corrBuf[i * 4] * invW;
+            const cpy = corrBuf[i * 4 + 1] * invW;
+            const cpz = corrBuf[i * 4 + 2] * invW;
+            let dx = disp[i * 3] + cpx;
+            let dy = disp[i * 3 + 1] + cpy;
+            let dz = disp[i * 3 + 2] + cpz;
+            const cpLen = Math.hypot(cpx, cpy, cpz);
+            const curX = current[i * 3], curY = current[i * 3 + 1], curZ = current[i * 3 + 2];
+            // Re-enforce static plane colliders so downward triangle-surface pushes never drive vertices underground
+            for (let cIdx = 0; cIdx < state.colliders.length; cIdx++) {
+              const col = state.colliders[cIdx];
+              if (!col.enabled || col.type !== 'plane' || colliderMovedCpu(col)) continue;
+              if (!colliderFilterMatches(i, col)) continue;
+              const nx = col.p0[0], ny = col.p0[1], nz = col.p0[2];
+              const gap = (curX * nx + curY * ny + curZ * nz) - col.p1[0];
+              const s0 = gap - minGap;
+              const effGap = s0 > 0 ? s0 : gap;
+              const dn = nx * dx + ny * dy + nz * dz;
+              if ((effGap > 0 && effGap + dn < 0) || (effGap <= 0 && dn < 0)) {
+                const allowedDn = effGap > 0 ? -effGap * datGamma : 0;
+                const blocked = allowedDn - dn;
+                dx += blocked * nx;
+                dy += blocked * ny;
+                dz += blocked * nz;
+                if (isPredict && cpLen > 1e-7) {
+                  const cpDot = cpx * nx + cpy * ny + cpz * nz;
+                  if (cpDot < -0.25 * cpLen) {
+                    const tx = cpx - cpDot * nx;
+                    const ty = cpy - cpDot * ny;
+                    const tz = cpz - cpDot * nz;
+                    const tLen = Math.hypot(tx, ty, tz);
+                    if (tLen > 0.08 * cpLen) {
+                      const addT = Math.min(blocked, cpLen - tLen);
+                      if (addT > 0) {
+                        const invT = addT / tLen;
+                        dx += tx * invT;
+                        dy += ty * invT;
+                        dz += tz * invT;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            disp[i * 3] = dx;
+            disp[i * 3 + 1] = dy;
+            disp[i * 3 + 2] = dz;
             if (isPredict) {
-              target[i * 3] = current[i * 3] + disp[i * 3];
-              target[i * 3 + 1] = current[i * 3 + 1] + disp[i * 3 + 1];
-              target[i * 3 + 2] = current[i * 3 + 2] + disp[i * 3 + 2];
+              target[i * 3] = curX + dx;
+              target[i * 3 + 1] = curY + dy;
+              target[i * 3 + 2] = curZ + dz;
             }
           }
         }
