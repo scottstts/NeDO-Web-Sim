@@ -132,6 +132,24 @@ function normalizeVec3(v: Vec3Tuple): [number, number, number] {
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
+function validateResetSnapshot(
+  values: Float32Array | undefined,
+  field: 'positions' | 'velocities',
+  expected: number,
+): void {
+  if (values === undefined) return;
+  if (values.length !== expected) {
+    throw new ConfigValidationError(
+      `DeformableBody.reset ${field} length (${values.length}) must equal vertexCount * 3 (${expected}).`,
+    );
+  }
+  for (let i = 0; i < expected; i++) {
+    if (!Number.isFinite(values[i])) {
+      throw new ConfigValidationError(`DeformableBody.reset ${field}[${i}] must be finite (got ${values[i]}).`);
+    }
+  }
+}
+
 function validateCollisionBits(val: number | undefined, name: string): number {
   if (val === undefined) return 0xffff;
   if (!Number.isInteger(val) || val < 0 || val > 0xffff) {
@@ -2640,6 +2658,10 @@ export class NedoWorld implements World {
 
       reset(positions?: Float32Array, velocities?: Float32Array) {
         if (rec.disposed || world._isDisposed) return;
+        // Validate both snapshots before changing the body, even if a topology rebuild is pending.
+        const expected = rec.vertexCount * 3;
+        validateResetSnapshot(positions, 'positions', expected);
+        validateResetSnapshot(velocities, 'velocities', expected);
         rec.stateEpoch = (rec.stateEpoch + 1) >>> 0;
         rec.aabbGpuEpoch = -1;
         if (world.sleepingCfg.enabled && world.cpuState) {

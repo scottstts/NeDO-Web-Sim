@@ -1017,7 +1017,12 @@ export interface DeformableBody {
   /** Creates a non-blocking triple-buffered MAP_READ stream for zero-stall CPU gameplay coupling. */
   createReadbackStream(options?: BodyReadbackStreamOptions): BodyReadbackStream;
 
-  /** Resets body positions, velocities, and NeDO optimizer history. */
+  /**
+   * Resets positions (meters), velocities (m/s), and NeDO optimizer history.
+   * Each supplied snapshot must contain exactly `vertexCount * 3` finite values.
+   * Invalid snapshots throw `ConfigValidationError` without changing the state.
+   * Defaults to rest positions and zero velocities.
+   */
   reset(positions?: Float32Array, velocities?: Float32Array): void;
 }
 

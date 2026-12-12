@@ -377,6 +377,7 @@ const syncGroup = createThreeSyncGroup({
 // Live spawn / recycle with zero topology rebuild (leave an air gap from active bodies):
 function spawnPooled(idx: number, positions: Float32Array, velocities: Float32Array) {
   pool[idx].body.setEnabled(true);
+  // Each supplied snapshot must have vertexCount * 3 finite values.
   pool[idx].body.reset(positions, velocities); // wakes any sleepers resting on its old AABB
   pool[idx].mesh.visible = true;
 }
